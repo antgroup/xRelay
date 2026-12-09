@@ -1,0 +1,89 @@
+name: Linux CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Install clang-format 22.1.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format-18 python3-venv
+          python3 -m venv "$RUNNER_TEMP/clang-format-venv"
+          "$RUNNER_TEMP/clang-format-venv/bin/pip" install --disable-pip-version-check clang-format==22.1.1
+
+      - name: Check source notices and changed-line formatting
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            base="$PR_BASE"
+          elif [[ "$EVENT_NAME" == push && "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            base="$PUSH_BEFORE"
+          fi
+          if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if git rev-parse HEAD^ >/dev/null 2>&1; then
+              base=HEAD^
+            else
+              echo "Initial commit: checking source notices and accepting the existing format baseline."
+              base=HEAD
+            fi
+          fi
+          CLANG_FORMAT="$RUNNER_TEMP/clang-format-venv/bin/clang-format" ./scripts/check_source.sh "$base" HEAD
+
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      JOBS: "2"
+      RELAY_JOBS: "2"
+      RELAY_TEST_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Require a public xquic source
+        run: |
+          xquic_url=$(git config -f .gitmodules --get submodule.third_party/xquic.url || true)
+          case "$xquic_url" in
+            https://github.com/*)
+              ;;
+            *)
+              echo "::error file=.gitmodules::xquic needs an accessible public HTTPS GitHub URL."
+              exit 1
+              ;;
+          esac
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git golang perl patch openssl python3 iproute2
+
+      - name: Set up Node.js for WS/WSS clients
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Build and run unit and integration tests
+        run: ./scripts/run_ci.sh --integration

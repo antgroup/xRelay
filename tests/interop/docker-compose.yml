@@ -1,0 +1,109 @@
+services:
+  runtime:
+    image: ${XRELAY_IMAGE:-xrelay:local}
+    platform: linux/amd64
+
+  object-forwarding-test:
+    image: ${OPENMOQ_INTEROP_IMAGE:-ghcr.io/openmoq/moq-interop:v0.1.1}
+    platform: linux/amd64
+    profiles:
+      - object-forwarding
+    depends_on:
+      - runtime
+    working_dir: /results
+    volumes:
+      - type: bind
+        source: ../../build_test_result/interop
+        target: /results
+        bind:
+          create_host_path: true
+      - type: bind
+        source: ./run-object-forwarding-and-save-report.sh
+        target: /opt/xrelay/run-object-forwarding-and-save-report.sh
+        read_only: true
+    entrypoint:
+      - /bin/bash
+      - /opt/xrelay/run-object-forwarding-and-save-report.sh
+    command:
+      - https://runtime:8800
+      - ${XRELAY_MOQT_DRAFT:-14}
+      - Q
+
+  protocol-control-cloudflare:
+    image: ${MOQ_RUNNER_DRAFT14_CLIENT_IMAGE:-ghcr.io/englishm/moq-interop-runner-moq-test-client-draft-14@sha256:abce51ccc86a6773ac007a43f74e3d667a0a7fc8f654ab54bf8b76bf52ffb4f8}
+    platform: linux/amd64
+    profiles:
+      - protocol-control-cloudflare
+    depends_on:
+      - runtime
+    working_dir: /results
+    environment:
+      PROTOCOL_CLIENT: cloudflare
+      RELAY_URL: moqt://runtime:8800
+      TLS_DISABLE_VERIFY: "1"
+    volumes:
+      - type: bind
+        source: ../../build_test_result/interop
+        target: /results
+        bind:
+          create_host_path: true
+      - type: bind
+        source: ./run-protocol-control-and-save-report.sh
+        target: /opt/xrelay/run-protocol-control-and-save-report.sh
+        read_only: true
+    entrypoint:
+      - /bin/bash
+      - /opt/xrelay/run-protocol-control-and-save-report.sh
+
+  protocol-control-aiomoqt:
+    image: ${AIOMOQT_INTEROP_IMAGE:-ghcr.io/gmarzot/aiomoqt@sha256:07bf0c979b88817ea11392cc7f8d6eb2c6fad221c1f777f4401e58ae4b3f4b7e}
+    platform: linux/amd64
+    profiles:
+      - protocol-control-aiomoqt
+    depends_on:
+      - runtime
+    working_dir: /results
+    environment:
+      PROTOCOL_CLIENT: aiomoqt
+      RELAY_URL: moqt://runtime:8800
+      TLS_DISABLE_VERIFY: "1"
+    volumes:
+      - type: bind
+        source: ../../build_test_result/interop
+        target: /results
+        bind:
+          create_host_path: true
+      - type: bind
+        source: ./run-protocol-control-and-save-report.sh
+        target: /opt/xrelay/run-protocol-control-and-save-report.sh
+        read_only: true
+    entrypoint:
+      - /bin/bash
+      - /opt/xrelay/run-protocol-control-and-save-report.sh
+
+  protocol-control-moxygen:
+    image: ${MOXYGEN_INTEROP_IMAGE:-ghcr.io/facebookexperimental/moxygen-interop-client@sha256:90d5f61c480c1aaf8110cd856a44b05aeff0c972355c4ae56951034be865616d}
+    platform: linux/amd64
+    profiles:
+      - protocol-control-moxygen
+    depends_on:
+      - runtime
+    working_dir: /results
+    environment:
+      PROTOCOL_CLIENT: moxygen
+      RELAY_URL: moqt://runtime:8800
+      TLS_DISABLE_VERIFY: "1"
+      MOQT_VERSIONS: "14"
+    volumes:
+      - type: bind
+        source: ../../build_test_result/interop
+        target: /results
+        bind:
+          create_host_path: true
+      - type: bind
+        source: ./run-protocol-control-and-save-report.sh
+        target: /opt/xrelay/run-protocol-control-and-save-report.sh
+        read_only: true
+    entrypoint:
+      - /bin/bash
+      - /opt/xrelay/run-protocol-control-and-save-report.sh

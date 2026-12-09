@@ -1,0 +1,30 @@
+# Build and test output
+/build/
+/build_deps/
+/build_test_result/
+/build_asan/
+/build_unit_test/
+/build_integration_tests/
+/build_public_*/
+/mybuild_*_tests/
+/src/Version.c
+
+# In-source CMake output
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+/Makefile
+
+# Local runtime files and release archives
+/cert/
+/etc/relay.cfg
+/log/
+/run/
+/*.tar.gz
+
+# Local development tools
+/.vscode/
+/.omc/
+/.claude/
+/.codefuse/
+/remote-claude/

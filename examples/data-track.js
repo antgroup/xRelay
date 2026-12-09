@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT
+"use strict";
+
+const path = require("node:path");
+const {setTimeout: delay} = require("node:timers/promises");
+const {Client, MoqType} = require("../tests/integration/transport/WebSocketMoqClient.js");
+const {nativeWebSocketClass} = require("../tests/integration/transport/WebSocketMoqClientTest.Native.js");
+
+const alias = 1n;
+
+async function main() {
+  const [role, endpoint] = process.argv.slice(2);
+  if (!["quic", "ws"].includes(role) || process.argv.length > 4) {
+    throw new Error("Usage: node examples/data-track.js quic [quic://host:port] | ws [ws(s)://host:port/path]");
+  }
+
+  const quic = role === "quic";
+  const track = {namespace: ["demo", role], name: "data"};
+  const peerNamespace = ["demo", quic ? "ws" : "quic"];
+  const url = new URL(endpoint || (quic ? "quic://127.0.0.1:8800" : "wss://127.0.0.1:8801/ws"));
+  const options = {};
+  if (quic) {
+    if (url.protocol !== "quic:" || !url.port) throw new Error("The QUIC client needs a quic://host:port endpoint");
+    const binary = path.resolve(__dirname, "../build/src/quic_server/native_moq_client");
+    options.WebSocketClass = nativeWebSocketClass([binary, url.hostname, url.port, url.hostname]);
+  } else if (!["ws:", "wss:"].includes(url.protocol)) {
+    throw new Error("The WS client needs a ws:// or wss:// endpoint");
+  }
+
+  const client = new Client();
+  let stopping = false;
+  function stop() {
+    stopping = true;
+    client.close();
+  }
+  function fail(error) {
+    console.error(error.message);
+    process.exitCode = 1;
+    stop();
+  }
+  client.on(event => {
+    if (event.kind === "control" && event.type === MoqType.PUBLISH) {
+      const wanted = event.track.name === "data" && event.track.namespace.length === 2 &&
+        event.track.namespace.every((part, index) => part === peerNamespace[index]);
+      client.acknowledgePublish(event, wanted).catch(fail);
+    } else if (event.kind === "control" && event.type === MoqType.SUBSCRIBE) {
+      client.acknowledgeSubscribe(event, alias).catch(fail);
+    } else if (event.kind === "object" && event.objectKind === "subgroup") {
+      const text = Buffer.from(event.payload).toString("utf8");
+      console.log(`received group=${event.group} object=${event.object} ${JSON.stringify(text)}`);
+    } else if (event.kind === "error") {
+      fail(new Error(event.message));
+    } else if (event.kind === "closed" && !stopping) {
+      console.error(`Relay connection closed (code ${event.code})`);
+      process.exitCode = 1;
+    }
+  });
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  try {
+    await client.connect(url.href, options);
+    await client.subscribeNamespace(peerNamespace);
+    await client.publish(track, alias);
+    console.log(`Publishing demo/${role}/data and following ${peerNamespace.join("/")}/data`);
+    for (let group = 1n; !stopping && client.state === "READY"; group++) {
+      const text = `${new Date().toISOString()} this is ${role} client`;
+      await client.sendObject({trackAlias: alias, group, payload: Buffer.from(text)});
+      console.log(`sent group=${group} object=0 ${JSON.stringify(text)}`);
+      await delay(1000);
+    }
+  } catch (error) {
+    stop();
+    throw error;
+  }
+}
+
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "MStream.h"
+#include "MoqCallback.h"
+#include "QServerDef.h"
+#include "reactor/Reactor.h"
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <sys/types.h>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+class MConnection;
+struct MoqSignalInfo;
+
+struct ConnStats
+{
+    uint64_t srttUs = 0;
+    uint64_t minRttUs = 0;
+    uint32_t lostCount = 0;
+    uint32_t sendCount = 0;
+    uint32_t recvCount = 0;
+    uint64_t quicInflightBytes = 0;
+    bool fecEnabled = false;
+    uint32_t fecSendPackets = 0;
+    uint32_t fecRecoverPackets = 0;
+    std::string remoteAddr;
+    std::string localAddr;
+};
+
+typedef uint64_t DatagramId;
+
+/**
+ * @brief Stream statistics collected at close.
+ */
+struct StreamCloseStats
+{
+    StreamId streamId = 0;
+    uint64_t lifetimeUs = 0;       // Total lifetime from creation to close, in microseconds.
+    uint64_t closeDurationUs = 0;  // Time from sending FIN/calling CloseXqc to the xquic close callback, in microseconds.
+};
+
+
+class QuicStreamObserver {
+public:
+    QuicStreamObserver() {}
+    virtual ~QuicStreamObserver() {}
+    virtual void onData(MConnection* conn, StreamId streamId, const uint8_t* data, size_t len, bool end) = 0;
+};
+
+class MConnectionObserver {
+public:
+    virtual ~MConnectionObserver() = default;
+
+    virtual void onStreamCreate(MConnection* conn, StreamId streamId) {}
+    virtual void onError(MConnection* conn, MConnectionError e) {}
+    virtual void onStreamClose(MConnection* conn, StreamId streamId, const StreamCloseStats& stats) {}
+    virtual void onDatagramRead(MConnection* conn, const uint8_t* data, size_t len, uint64_t unixTs) {}
+    virtual void onDatagramWrite(MConnection* conn) {}
+    virtual void onDatagramLost(MConnection* conn, DatagramId dgramId) {}
+    virtual void onDatagramAcked(MConnection* conn, DatagramId dgramId) {}
+    virtual void onMaxStreamsUpdate(MConnection* conn, MCStreamType type, uint64_t maxStreams) {}
+};
+
+class MoqControlStream;
+class MoqMediaStream;
+class QServiceObserver;
+
+/**
+ * @brief Abstract QUIC connection interface.
+ *
+ * Stream management model (similar to QService connection management):
+ * - OpenStream() creates a stream asynchronously and returns an application StreamId.
+ * - Actual creation runs on the Reactor thread and is reported through onStreamCreate.
+ * - SendStream/CloseStream/SetStreamObserver identify streams by StreamId.
+ *
+ * Thread safety:
+ * - All stream operations (OpenStream/CloseStream/SendStream/SetStreamObserver)
+ *   automatically post to the Reactor thread when called from another thread.
+ * - Calls from the Reactor thread execute directly to avoid queue overhead.
+ */
+class MConnection : private MediaCallback {
+public:
+    explicit MConnection(uint64_t connId);
+    virtual ~MConnection();
+    void setIngressObserver(QServiceObserver* observer)
+    {
+        ingressObserver_ = observer;
+    }
+    // Called by the owner-side observer when it cannot enqueue a decoded event.
+    void rejectIngress()
+    {
+        admitted_ = false;
+    }
+    size_t signalWireBytes() const
+    {
+        return signalWireBytes_;
+    }
+    bool ingressStreamCreate(StreamId id, MCStreamType type, CreateDir direction, size_t streamLimit);
+    bool ingressStreamClose(StreamId id);
+    void bindInboundAlias(uint64_t alias, uint64_t publication);
+    void unbindInboundAlias(uint64_t alias, uint64_t publication);
+    void scanIdleStreams(std::chrono::steady_clock::time_point now);
+    bool ingressData(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool beforeSetup);
+    bool ingressDatagram(const uint8_t* bytes, size_t size, bool beforeSetup);
+
+    virtual void setObserver(MConnectionObserver* obs) = 0;
+    virtual MConnectionObserver* getObserver() = 0;
+
+    /**
+     * @brief Open an outgoing stream on this connection.
+     *
+     * @param stype Desired stream type.
+     * @return Application stream ID, or 0 on failure.
+     *
+     * Create and register a QuicStreamImpl shell, then post activation to the Reactor thread.
+     * Return StreamId synchronously; report successful activation through onStreamCreate.
+     */
+    StreamId openStream(const MCStreamType stype);
+    bool openStreamWithId(StreamId streamId, MCStreamType type);
+
+    /**
+     * @brief Close a stream by its application stream ID.
+     *
+     * Calls from outside the Reactor thread are posted for asynchronous execution.
+     */
+    void closeStream(StreamId streamId);
+
+    // ---- Stream operations (identified by StreamId) ----
+
+    /**
+     * @brief Send data on the specified stream.
+     *
+     * Calls from outside the Reactor thread copy the data and post it for asynchronous execution,
+     * returning len if queued successfully, or -1 if enqueueing fails.
+     * Calls on the Reactor thread execute synchronously and return the actual send result.
+     */
+    ssize_t relaySubgroupBegin(SubgroupHeader header);
+    ssize_t relayObjectHeader(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
+    ssize_t relayObjectStatus(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
+    ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin);
+    ssize_t relayEndOfStream(const SubgroupHeader& subgroup);
+    ssize_t relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
+    ssize_t relayFetchStreamBegin(uint64_t requestId);
+    ssize_t relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object);
+    ssize_t relayFetchObjectPayload(uint64_t requestId, const uint8_t* data, size_t size, bool fin);
+    ssize_t relayFetchStreamEnd(uint64_t requestId);
+    void relayFetchAbort(uint64_t requestId);
+    uint64_t subgroupCount(uint64_t alias) const;
+    void releaseSubgroups(uint64_t alias);
+
+    ssize_t sendStream(StreamId streamId, const uint8_t* data, size_t len, bool end);
+
+    /**
+     * @brief Set the stream's data observer.
+     *
+     * Calls from outside the Reactor thread are posted for asynchronous execution.
+     */
+    void setStreamObserver(StreamId streamId, QuicStreamObserver* observer);
+
+    MCStreamType getStreamType(StreamId streamId);
+
+    CreateDir getStreamCreateDir(StreamId streamId);
+
+    virtual void close() = 0;
+    virtual bool isClosed() = 0;
+    virtual QuicEngineType engineType() = 0;
+    virtual QuicConnType transType() = 0;
+    virtual std::string transTypeName() = 0;
+    virtual std::string getCidString() = 0;
+
+    virtual uint64_t getConnId()
+    {
+        return id_;
+    }
+
+    void setConnId(uint64_t connId)
+    {
+        id_ = connId;
+    }
+
+    /**
+     * @brief Set the Reactor used to dispatch asynchronous operations across threads.
+     *
+     * Must be set before the first OpenStream call.
+     */
+    void setReactor(Reactor* reactor)
+    {
+        reactor_ = reactor;
+    }
+
+    Reactor* getReactor() const
+    {
+        return reactor_;
+    }
+
+    /**
+     * @brief Post a task to the Reactor thread.
+     *
+     * @param task Task to execute.
+     * @return true if queued; false if no Reactor is set or submission fails.
+     *
+     * Always use the Reactor's cross-thread queue, even when called on the Reactor thread.
+     */
+    bool runInReactor(std::function<void()> task);
+
+    virtual DatagramId sendDataGram(const uint8_t* data, size_t size) = 0;
+    virtual size_t getDatagramMss() = 0;
+    virtual bool canCreateNewOutgoingStream(MCStreamType t) = 0;
+
+    virtual ConnStats getConnStats()
+    {
+        return {};
+    }
+
+    void setUserData(void* data)
+    {
+        userData_ = data;
+    }
+
+    void* getUserData() const
+    {
+        return userData_;
+    }
+
+    /**
+     * @brief Register a stream with the connection.
+     */
+    void registerStream(MStream* stream);
+
+    /**
+     * @brief Unregister a stream from the connection.
+     */
+    void unregisterStream(MStream* stream);
+
+    void markAllStreamsClosedFromCallback();
+
+    // Reactor-thread check; derived from the registered stream queues on enqueue only.
+    bool canBufferStreamBytes(size_t bytes);
+
+    /**
+     * @brief Allocate an application stream ID.
+     */
+    StreamId allocateStreamId()
+    {
+        StreamId sid = nextStreamId_.fetch_add(1);
+        if (sid == 0) {
+            sid = nextStreamId_.fetch_add(1);
+        }
+        return sid;
+    }
+
+protected:
+    virtual MStream* doCreateStreamShell(MCStreamType stype) = 0;
+    virtual bool doActivateStream(MStream* shell) = 0;
+    virtual void doCloseStream(MStream* stream) = 0;
+
+    MStream* getStreamInternal(StreamId streamId);
+
+private:
+    void onConnectionError() override {}
+    void onSubgroupBegin(const SubgroupHeader& subgroup, const SubgroupOptions& options) override;
+    void onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
+    void onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
+    void onObjectPayload(const SubgroupHeader& subgroup,
+                         const SubgroupObjectHeader& object,
+                         const uint8_t* data,
+                         size_t size,
+                         bool complete,
+                         bool fin) override;
+    void onEndOfStream(const SubgroupHeader& subgroup) override;
+    void onFetchStreamBegin(uint64_t request, uint64_t streamId) override;
+    void onFetchObjectHeader(uint64_t request, uint64_t streamId, const FetchObjectHeader& object) override;
+    void onFetchObjectStatus(uint64_t request, uint64_t streamId, const FetchObjectHeader& object) override;
+    void onFetchObjectPayload(uint64_t request,
+                              uint64_t streamId,
+                              const FetchObjectHeader& object,
+                              const uint8_t* data,
+                              size_t size,
+                              bool complete,
+                              bool fin) override;
+    void onFetchStreamEnd(uint64_t request, uint64_t streamId) override;
+
+    void setSignalStream(StreamId id);
+    bool dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool before);
+    bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
+    bool prepareInboundSubgroup(const SubgroupHeader& header, bool atObjectBoundary);
+    static constexpr size_t kRecvStreamIdleMaxCount = 300;
+    static constexpr auto kRecvStreamIdleTimeout = std::chrono::seconds(30);
+    struct InboundStream
+    {
+        std::unique_ptr<MoqMediaStream> parser;
+        std::optional<uint64_t> publication;
+        std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
+    };
+    std::unique_ptr<MoqControlStream> controlStream_;
+    std::optional<StreamId> signalStreamId_;
+    std::unordered_map<StreamId, InboundStream> incomingMedia_;
+    std::unordered_map<uint64_t, uint64_t> inboundAliases_;
+    bool ingressDead_ = false;
+    bool webSocketSetupReceived_ = false;
+    // MoqMediaStream invokes its callbacks synchronously on the transport owner.
+    StreamId activeMediaStream_ = 0;
+    QServiceObserver* ingressObserver_ = nullptr;
+    size_t signalWireBytes_ = 0;
+    bool beforeSetup_ = false;
+    bool admitted_ = true;
+
+    // Execute CloseStream on the Reactor thread.
+    void doCloseStreamInternal(StreamId streamId);
+    // Execute SendStream on the Reactor thread.
+    ssize_t doSendStreamInternal(StreamId streamId, const uint8_t* data, size_t len, bool end);
+    // Execute SetStreamObserver on the Reactor thread.
+    void doSetStreamObserverInternal(StreamId streamId, QuicStreamObserver* observer);
+
+    ssize_t relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin);
+
+    std::map<uint64_t, StreamId> fetchSendStreams_;  // stream ID 0 records an accepted payload FIN
+    std::map<SubgroupKey, StreamId> subgroups_;
+    std::map<uint64_t, uint64_t> subgroupCounts_;
+    uint64_t id_;
+    void* userData_ = nullptr;
+
+    // Shared with queued tasks so releasing a discarded task never touches a
+    // destroyed connection. Charge metadata as well as payload (including FIN).
+    std::shared_ptr<std::atomic<size_t>> queuedSendBytes_ = std::make_shared<std::atomic<size_t>>(0);
+    Reactor* reactor_ = nullptr;
+    std::atomic<uint64_t> nextStreamId_{1};
+    std::mutex streamMtx_;
+    std::unordered_map<StreamId, MStream*> streams_;
+};

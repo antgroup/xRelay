@@ -1,0 +1,16 @@
+[submodule "third_party/boringssl"]
+	path = third_party/boringssl
+	url = https://github.com/google/boringssl.git
+[submodule "third_party/xquic"]
+	path = third_party/xquic
+	url = https://github.com/alibaba/xquic.git
+	branch = main
+[submodule "third_party/gtest"]
+	path = third_party/gtest
+	url = https://github.com/google/googletest.git
+[submodule "third_party/libwebsockets"]
+	path = third_party/libwebsockets
+	url = https://github.com/warmcat/libwebsockets.git
+[submodule "third_party/libconfig"]
+	path = third_party/libconfig
+	url = https://github.com/hyperrealm/libconfig.git
