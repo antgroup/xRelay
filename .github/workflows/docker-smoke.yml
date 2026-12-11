@@ -1,0 +1,60 @@
+name: Docker smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Prepare Docker build sources
+        run: |
+          ./scripts/prepare_xquic.sh
+          ./scripts/prepare_libwebsockets.sh
+
+      - name: Build the linux/amd64 runtime image
+        run: |
+          docker build --platform linux/amd64 --target runtime \
+            --build-arg "XRELAY_GIT_SHA=$GITHUB_SHA" \
+            --tag xrelay:smoke .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' xrelay:smoke)" = linux/amd64
+
+      - name: Run the container smoke test
+        run: |
+          trap '
+            docker logs xrelay-smoke || true
+            docker rm -f xrelay-smoke-client xrelay-smoke >/dev/null 2>&1 || true
+          ' EXIT
+
+          docker run --detach --name xrelay-smoke xrelay:smoke
+          port_hex=$(printf '%04X' 8800)
+          for attempt in {1..30}; do
+            if docker exec xrelay-smoke grep -Eq "^[[:space:]]*[0-9]+:[[:space:]]+[[:xdigit:]]+:${port_hex}[[:space:]]" /proc/net/udp; then
+              break
+            fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' xrelay-smoke)" != true || "$attempt" == 30 ]]; then
+              echo "::error::Relay did not bind UDP port 8800"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          timeout 60s docker run --rm --name xrelay-smoke-client \
+            --network container:xrelay-smoke \
+            --entrypoint /opt/xrelay/bin/stress_pubsub_client \
+            xrelay:smoke -a 127.0.0.1 -p 8800 -d 10 \
+            -n tenantId_test/appId_test/smoke/uid_test -t smoke \
+            | tee "$RUNNER_TEMP/xrelay-smoke.log"
+          grep -Fx 'SELF_CHECK: PASS' "$RUNNER_TEMP/xrelay-smoke.log"
