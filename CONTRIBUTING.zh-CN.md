@@ -12,6 +12,16 @@
 - 不要把证书、私钥、内部地址、构建产物或未经授权的第三方源码加入提交。
 - 安全漏洞请按 [安全策略](SECURITY.zh-CN.md) 私密报告，勿发布为公开 Issue。
 
+## 提交消息
+
+修复缺陷时使用 `fix(scope): ...`，新增功能时使用 `feat(scope): ...`。
+`scope` 填写受影响的模块或领域，标题用简短的英文说明改动。
+
+```text
+fix(moq): prefer exact namespace publishers
+feat(interop): add WebTransport coverage
+```
+
 ## 构建与验证
 
 在 Linux 上按[快速开始](docs/GettingStarted.zh-CN.md)安装依赖并构建。xquic 和其他源码依赖均从公开仓库获取，

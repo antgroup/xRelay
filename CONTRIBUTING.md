@@ -21,6 +21,16 @@ expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 - Report vulnerabilities privately following the [security policy](SECURITY.md),
   rather than opening a public issue.
 
+## Commit messages
+
+Use `fix(scope): ...` for bug fixes and `feat(scope): ...` for new functionality.
+Use the affected module or area as the scope, and write a short English summary.
+
+```text
+fix(moq): prefer exact namespace publishers
+feat(interop): add WebTransport coverage
+```
+
 ## Build and validation
 
 Install dependencies and build on Linux following the [quick start](docs/GettingStarted.md).
