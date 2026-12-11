@@ -25,6 +25,12 @@ Transport workers decode MoQ control messages and media objects. QService delive
 
 ![xRelay architecture showing how signaling and media move between transport workers and the MoQ relay](docs/xrelay-architecture.drawio.png)
 
+## Roadmap
+
+- **MoQ Transport draft-22.** Upgrade the protocol and verify session setup, publish/subscribe, and object forwarding with independent MoQ clients.
+- **Ready-to-run container images.** Publish versioned xRelay runtime images to GitHub Container Registry (GHCR) so users can start xRelay directly with Docker.
+- **Performance benchmarks.** Publish reproducible benchmarks for object forwarding throughput and resource usage as the number of subscribers grows.
+
 ## Documentation
 
 - [Configuration and deployment](docs/GettingStarted.md#configuration-and-deployment) — listeners, TLS and access controls. Deploy behind a trusted network boundary because xRelay accepts clients without authentication.

@@ -25,6 +25,12 @@ xRelay 实现了 MoQ Transport draft-14 的部分语义。在原生 QUIC 上，�
 
 ![xRelay 整体架构，展示信令和媒体数据在传输线程与 MoQ 层之间的收发路径](docs/xrelay-architecture.drawio.png)
 
+## 路线图
+
+- **升级至 MoQ Transport draft-22。** 使用独立的 MoQ 客户端验证会话建立、发布订阅和对象转发。
+- **发布容器运行镜像。** 将带版本标签的 xRelay 运行镜像发布到 GitHub Container Registry（GHCR），方便用户直接用 Docker 启动。
+- **公开性能基准。** 提供可复现的基准测试，记录不同订阅者数量下的对象转发吞吐和资源占用。
+
 ## 文档
 
 - [配置与部署](docs/GettingStarted.zh-CN.md#配置与部署)：配置监听、TLS 和访问范围。xRelay 接受未经鉴权的客户端连接，部署时应限制在可信网络范围内。
