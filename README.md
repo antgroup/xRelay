@@ -30,6 +30,7 @@ Transport workers decode MoQ control messages and media objects. QService delive
 - **MoQ Transport draft-22.** Upgrade the protocol and verify session setup, publish/subscribe, and object forwarding with independent MoQ clients.
 - **Ready-to-run container images.** Publish versioned xRelay runtime images to GitHub Container Registry (GHCR) so users can start xRelay directly with Docker.
 - **Performance benchmarks.** Publish reproducible benchmarks for object forwarding throughput and resource usage as the number of subscribers grows.
+- **Large-scale relay networking.** Discover source relays through a shared control plane and forward MoQ objects between xRelay nodes.
 
 ## Documentation
 
