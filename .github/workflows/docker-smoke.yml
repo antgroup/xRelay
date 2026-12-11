@@ -63,7 +63,10 @@ jobs:
           grep -Fx 'SELF_CHECK: PASS' "$RUNNER_TEMP/xrelay-smoke.log"
 
       - name: Run draft-14 protocol-control interoperability
-        run: ./tests/interop/run-protocol-control-matrix.sh
+        run: |
+          # External test images use different user IDs for the shared report directory.
+          install -d -m 1777 build_test_result/interop
+          ./tests/interop/run-protocol-control-matrix.sh
 
       - name: Run OpenMOQ object forwarding
         if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
