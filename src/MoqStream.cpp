@@ -365,8 +365,9 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
     size_t left = wpos_ - rpos_;
     // MOQ_LOG_INFO("{}[process] wpos:{} rpos:{} buf size:{},fin:{}", logPreffix_, wpos, rpos, buf_len, fin);
     int ret = 0;
-    bool endOfStream = fin == 1;
-    while (connError_ == ErrorCode::NO_ERROR && wpos_ - rpos_ > 0) {
+    finReceived_ |= fin == 1;
+    const bool endOfStream = finReceived_;
+    while (connError_ == ErrorCode::NO_ERROR && (wpos_ - rpos_ > 0 || parseState_ == ParseState::WAIT_ALIAS)) {
         switch (parseState_) {
             case ParseState::STREAM_HEADER_TYPE: {
                 uint64_t type = 0;
@@ -398,6 +399,12 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                     break;
                 }
                 rpos_ += ret;
+                parseState_ = ParseState::WAIT_ALIAS;
+                break;
+            }
+            case ParseState::WAIT_ALIAS: {
+                if (mediaObs_ && !mediaObs_->canStartSubgroup(subgroupHeader_))
+                    return ErrorCode::NO_ERROR;
                 parseState_ = ParseState::MULTI_OBJECT_HEADER;
                 if (subgroupOptions_.subgroupIdFormat != SubgroupIDFormat::FirstObject) {
                     if (mediaObs_) {

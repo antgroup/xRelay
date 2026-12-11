@@ -495,7 +495,14 @@ bool MConnection::ingressStreamCreate(StreamId id, MCStreamType type, CreateDir 
 
 void MConnection::scanIdleStreams(std::chrono::steady_clock::time_point now)
 {
-    if (ingressDead_ || isClosed() || incomingMedia_.size() <= kRecvStreamIdleMaxCount)
+    if (ingressDead_ || isClosed())
+        return;
+    expireWaitingSubgroups(now);
+    if (!admitted_) {
+        close();
+        return;
+    }
+    if (incomingMedia_.size() <= kRecvStreamIdleMaxCount)
         return;
     std::vector<StreamId> idle;
     for (const auto& [stream, media] : incomingMedia_) {
@@ -514,16 +521,24 @@ void MConnection::setSignalStream(StreamId id)
     controlStream_ = std::make_unique<MoqControlStream>(kRelayMoqVersion);
 }
 
-bool MConnection::ingressStreamClose(StreamId id)
+bool MConnection::ingressStreamClose(StreamId id, std::function<bool()> notifyClose)
 {
     std::optional<uint64_t> interruptedFetch;
     if (auto it = incomingMedia_.find(id); it != incomingMedia_.end()) {
-        const auto& parser = *it->second.parser;
-        if (parser.streamType_ == StreamType::FETCH_HEADER && parser.parseState_ != MoqMediaStream::ParseState::FETCH_HEADER &&
-            parser.parseState_ != MoqMediaStream::ParseState::STREAM_FIN_DELIVERED)
-            interruptedFetch = parser.fetchRequestId_;
+        auto& media = it->second;
+        const auto* parser = media.parser.get();
+        if (parser && parser->parseState_ == MoqMediaStream::ParseState::WAIT_ALIAS && parser->finReceived_ &&
+            std::chrono::steady_clock::now() < media.aliasDeadline && !ingressDead_ && admitted_) {
+            // QUIC may release the stream immediately after FIN. Keep the unread MoQ bytes until the alias resolves.
+            media.deferredClose = std::move(notifyClose);
+            return true;
+        }
+        if (parser && parser->streamType_ == StreamType::FETCH_HEADER && parser->parseState_ != MoqMediaStream::ParseState::FETCH_HEADER &&
+            parser->parseState_ != MoqMediaStream::ParseState::STREAM_FIN_DELIVERED)
+            interruptedFetch = parser->fetchRequestId_;
         incomingMedia_.erase(it);
     }
+    waitingSubgroups_.erase(id);
     if (signalStreamId_ == id) {
         ingressDead_ = true;
         signalStreamId_.reset();
@@ -531,6 +546,8 @@ bool MConnection::ingressStreamClose(StreamId id)
     }
     if (interruptedFetch && !ingressDead_ && admitted_ && ingressObserver_)
         ingressObserver_->onFetchStreamInterrupted(id_, id, *interruptedFetch);
+    if (admitted_ && notifyClose && !notifyClose())
+        rejectIngress();
     return admitted_;
 }
 
@@ -544,6 +561,29 @@ bool MConnection::ingressViolation(StreamId id, bool before, const char* reason,
 void MConnection::bindInboundAlias(uint64_t alias, uint64_t publication)
 {
     inboundAliases_.insert_or_assign(alias, publication);
+    const std::vector<StreamId> waiting(waitingSubgroups_.begin(), waitingSubgroups_.end());
+    for (const StreamId stream : waiting) {
+        if (!waitingSubgroups_.count(stream))
+            continue;
+        auto& media = incomingMedia_.at(stream);
+        if (media.parser->subgroupHeader_.trackAlias.value != alias)
+            continue;
+        if (std::chrono::steady_clock::now() >= media.aliasDeadline) {
+            discardWaitingSubgroup(stream);
+        }
+        else {
+            waitingSubgroups_.erase(stream);
+            media.aliasDeadline = {};
+            if (!ingressData(stream, nullptr, 0, false, media.beforeSetup))
+                rejectIngress();
+            if (media.deferredClose)
+                ingressStreamClose(stream, std::move(*media.deferredClose));
+        }
+        if (!admitted_) {
+            close();
+            return;
+        }
+    }
 }
 
 void MConnection::unbindInboundAlias(uint64_t alias, uint64_t publication)
@@ -552,19 +592,38 @@ void MConnection::unbindInboundAlias(uint64_t alias, uint64_t publication)
         inboundAliases_.erase(it);
 }
 
-bool MConnection::prepareInboundSubgroup(const SubgroupHeader& header, bool atObjectBoundary)
+bool MConnection::canStartSubgroup(const SubgroupHeader& subgroup) const
 {
-    auto& stream = incomingMedia_.at(activeMediaStream_);
-    auto binding = inboundAliases_.find(header.trackAlias.value);
-    if (binding == inboundAliases_.end())
-        return false;
-    if (stream.publication)
-        return *stream.publication == binding->second;
-    // The header or a partial Object arrived before the application bound this alias.
-    if (!atObjectBoundary)
-        return false;
-    onSubgroupBegin(header, stream.parser->subgroupOptions_);
-    return true;
+    return inboundAliases_.count(subgroup.trackAlias.value) != 0;
+}
+
+bool MConnection::ownsInboundSubgroup(const SubgroupHeader& header) const
+{
+    const auto& stream = incomingMedia_.at(activeMediaStream_);
+    const auto binding = inboundAliases_.find(header.trackAlias.value);
+    return binding != inboundAliases_.end() && stream.publication == binding->second;
+}
+
+void MConnection::expireWaitingSubgroups(std::chrono::steady_clock::time_point now)
+{
+    const std::vector<StreamId> waiting(waitingSubgroups_.begin(), waitingSubgroups_.end());
+    for (const StreamId stream : waiting) {
+        if (waitingSubgroups_.count(stream) && now >= incomingMedia_.at(stream).aliasDeadline)
+            discardWaitingSubgroup(stream);
+    }
+}
+
+void MConnection::discardWaitingSubgroup(StreamId id)
+{
+    waitingSubgroups_.erase(id);
+    auto& media = incomingMedia_.at(id);
+    media.parser.reset();
+    if (media.deferredClose) {
+        ingressStreamClose(id, std::move(*media.deferredClose));
+    }
+    else {
+        closeStream(id);
+    }
 }
 
 bool MConnection::dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool before)
@@ -689,10 +748,31 @@ bool MConnection::ingressData(StreamId id, const uint8_t* bytes, size_t size, bo
         ingressObserver_->onStreamData(id_, id, bytes, size, fin, before);
         return admitted_;
     }
-    it->second.lastActive = std::chrono::steady_clock::now();
+    auto& media = it->second;
+    if (!media.parser)
+        return admitted_;
+    const auto now = std::chrono::steady_clock::now();
+    if (waitingSubgroups_.count(id) && (now >= media.aliasDeadline || size > MEDIA_BUFFER_NAX_LEN - (media.parser->wpos_ - media.parser->rpos_))) {
+        discardWaitingSubgroup(id);
+        return admitted_;
+    }
+    media.lastActive = now;
     activeMediaStream_ = id;
     beforeSetup_ = before;
-    const auto code = it->second.parser->process(bytes, size, fin);
+    const auto code = media.parser->process(bytes, size, fin);
+    if (media.parser->parseState_ == MoqMediaStream::ParseState::WAIT_ALIAS && !waitingSubgroups_.count(id)) {
+        if (waitingSubgroups_.size() == kMaxWaitingSubgroups)
+            expireWaitingSubgroups(now);
+        if (!admitted_ || isClosed())
+            return admitted_;
+        if (waitingSubgroups_.size() == kMaxWaitingSubgroups) {
+            discardWaitingSubgroup(id);
+            return admitted_;
+        }
+        media.aliasDeadline = now + kAliasWait;
+        media.beforeSetup = before;
+        waitingSubgroups_.insert(id);
+    }
     return admitted_ && ((code != ErrorCode::PROTOCOL_VIOLATION && code != ErrorCode::INTERNAL_ERROR) ||
                          ingressViolation(id, before, code == ErrorCode::INTERNAL_ERROR ? "internal_error" : "protocol_violation", 1000));
 }
@@ -739,7 +819,7 @@ void MConnection::onSubgroupBegin(const SubgroupHeader& subgroup, const Subgroup
 
 void MConnection::onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
 {
-    if (!prepareInboundSubgroup(subgroup, true))
+    if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
         ingressObserver_->onObjectHeader(id_, activeMediaStream_, subgroup, object, beforeSetup_);
@@ -747,7 +827,7 @@ void MConnection::onObjectHeader(const SubgroupHeader& subgroup, const SubgroupO
 
 void MConnection::onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
 {
-    if (!prepareInboundSubgroup(subgroup, true))
+    if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
         ingressObserver_->onObjectStatus(id_, activeMediaStream_, subgroup, object, beforeSetup_);
@@ -760,7 +840,7 @@ void MConnection::onObjectPayload(const SubgroupHeader& subgroup,
                                   bool complete,
                                   bool fin)
 {
-    if (!prepareInboundSubgroup(subgroup, false))
+    if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
         ingressObserver_->onObjectPayload(id_, activeMediaStream_, subgroup, object, data, size, complete, fin, beforeSetup_);
@@ -768,7 +848,7 @@ void MConnection::onObjectPayload(const SubgroupHeader& subgroup,
 
 void MConnection::onEndOfStream(const SubgroupHeader& subgroup)
 {
-    if (!prepareInboundSubgroup(subgroup, false))
+    if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
         ingressObserver_->onEndOfStream(id_, activeMediaStream_, subgroup, beforeSetup_);

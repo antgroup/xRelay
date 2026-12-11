@@ -835,6 +835,20 @@ size_t Track::removeSubscribers(const SubscriberFilter& filter, const Subscriber
     return removed;
 }
 
+void Track::rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error)
+{
+    const auto rejected = std::remove_if(subscribers_.begin(), subscribers_.end(), [&](const TrackSubscriber& subscriber) {
+        if (subscriber.isNamespaceSubscribe || subscriber.haveSentSubOk || subscriber.haveSentSubError)
+            return false;
+        Subscribe subscribe;
+        subscribe.fullTrackName = fullTrackName;
+        subscribe.requestId = subscriber.requestId;
+        subscriber.session->onSubscribeRestore(subscribe, error);
+        return true;
+    });
+    subscribers_.erase(rejected, subscribers_.end());
+}
+
 void Track::clearSubscribers()
 {
     MOQ_LOG_INFO("[Track][clear_subscribers] ns:{} track:{} clearing {} subscribers", trackNamespace_.describe(), trackId_, subscribers_.size());

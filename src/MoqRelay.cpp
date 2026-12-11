@@ -324,9 +324,27 @@ std::shared_ptr<MediaCallback> MoqRelay::onSubscribeOk(MoqSession* session, cons
     publisherExtInfo.forward = subscribe.forward;
     auto track = namespaceManager_.setTrackPublisher(publish, session, publisherExtInfo);
     if (track) {
+        pendingSubscriptions_.erase(fullTrackName);
         track->notifyPublisherForward();
     }
+    else {
+        onSubscribeError(session, fullTrackName, RequestErrorCode::TRACK_NOT_EXIST);
+    }
     return track;
+}
+
+void MoqRelay::onSubscribeError(MoqSession* session, const FullTrackName& fullTrackName, RequestErrorCode error)
+{
+    auto pending = pendingSubscriptions_.find(fullTrackName);
+    if (pending == pendingSubscriptions_.end() || !pending->second.upstreams.erase(session))
+        return;
+    pending->second.timedOut |= error == RequestErrorCode::TIMEOUT;
+    if (!pending->second.upstreams.empty())
+        return;
+
+    const auto result = pending->second.timedOut ? RequestErrorCode::TIMEOUT : error;
+    pendingSubscriptions_.erase(pending);
+    namespaceManager_.rejectPendingSubscribers(fullTrackName, result);
 }
 
 RequestErrorCode MoqRelay::onUnSubscribeNamespace(MoqSession* session, const TrackNamespace& trackNamespace)
@@ -379,7 +397,7 @@ void MoqRelay::onSubscribe(MoqSession* session, const Subscribe& subscribe)
     MoqSession* trackPublisher = namespaceManager_.queryPublisher(subscribe.fullTrackName);
     const std::vector<MoqSession*> namespacePublishers =
         trackPublisher ? std::vector<MoqSession*>{} : namespaceManager_.queryNamespacePublishers(subscribe.fullTrackName.trackNamespace);
-    if (!trackPublisher && namespacePublishers.empty()) {
+    if (!trackPublisher && namespacePublishers.empty() && !pendingSubscriptions_.count(subscribe.fullTrackName)) {
         session->onSubscribeRestore(subscribe, RequestErrorCode::TRACK_NOT_EXIST);
         return;
     }
@@ -390,14 +408,16 @@ void MoqRelay::onSubscribe(MoqSession* session, const Subscribe& subscribe)
         return;
     }
 
-    if (!namespacePublishers.empty()) {
-        bool forwarded = false;
+    if (!trackPublisher) {
+        auto& pending = pendingSubscriptions_[subscribe.fullTrackName];
         for (MoqSession* namespacePublisher : namespacePublishers) {
             Subscribe upstreamSubscribe = subscribe;
             upstreamSubscribe.forward = true;
-            forwarded = namespacePublisher->sendSubscribe(std::move(upstreamSubscribe)) || forwarded;
+            if (namespacePublisher->sendSubscribe(std::move(upstreamSubscribe)))
+                pending.upstreams.insert(namespacePublisher);
         }
-        if (!forwarded) {
+        if (pending.upstreams.empty()) {
+            pendingSubscriptions_.erase(subscribe.fullTrackName);
             SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
             namespaceManager_.removeSubscribers(subscribe.fullTrackName, SubscriberFilter::byRequest(session, subscribe.requestId), event);
             session->onSubscribeRestore(subscribe, RequestErrorCode::TRACK_NOT_EXIST);

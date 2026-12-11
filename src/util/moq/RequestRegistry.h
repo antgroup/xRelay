@@ -77,6 +77,24 @@ public:
         return entry;
     }
 
+    template <typename Predicate>
+    std::vector<Entry> takePendingIf(Predicate matches)
+    {
+        std::vector<Entry> taken;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = pendingById_.begin(); it != pendingById_.end();) {
+            if (!matches(it->second.context)) {
+                ++it;
+                continue;
+            }
+            if (it->second.dedupKey)
+                requestIdByKey_.erase(*it->second.dedupKey);
+            taken.push_back(std::move(it->second));
+            it = pendingById_.erase(it);
+        }
+        return taken;
+    }
+
     std::optional<Entry> find(const RequestId& requestId) const
     {
         std::lock_guard<std::mutex> lock(mutex_);

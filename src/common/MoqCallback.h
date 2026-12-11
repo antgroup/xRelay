@@ -14,6 +14,10 @@ public:
 class MediaCallback : public Callback {
 public:
     ~MediaCallback() override = default;
+    virtual bool canStartSubgroup(const SubgroupHeader&) const
+    {
+        return true;
+    }
     virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options) {}
     virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header) {}
     virtual void onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header) {}

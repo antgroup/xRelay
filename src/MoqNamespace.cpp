@@ -475,6 +475,22 @@ size_t MoqNamespaceManager::removeSubscribers(const FullTrackName& fullTrackName
     return removedCount;
 }
 
+void MoqNamespaceManager::rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error)
+{
+    std::lock_guard<std::shared_mutex> lk(mu_);
+    const auto& path = fullTrackName.trackNamespace.trackNamespace;
+    auto* node = findNodeUnlocked(path);
+    if (!node)
+        return;
+    if (auto track = node->getTrack(fullTrackName.trackName)) {
+        track->rejectPendingSubscribers(fullTrackName, error);
+        if (track->empty()) {
+            node->eraseTrack(fullTrackName.trackName);
+            pruneEmptyUpwardsUnlock(path);
+        }
+    }
+}
+
 void MoqNamespaceManager::publishExistingTracksToSubscriber(const TrackNamespace& trackNamespace, MoqSession* session)
 {
     std::lock_guard<std::shared_mutex> lk(mu_);
@@ -599,6 +615,11 @@ std::vector<MoqSession*> MoqNamespaceManager::queryNamespacePublishers(const Tra
             }
         }
     };
+    if (const auto* exact = findNodeUnlocked(trackNamespace.trackNamespace)) {
+        appendPublishers(exact);
+        if (!publishers.empty())
+            return publishers;
+    }
     appendPublishers(current);
     for (const auto& segment : trackNamespace.trackNamespace) {
         current = current->getChild(segment);

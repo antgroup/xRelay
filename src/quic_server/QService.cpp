@@ -331,11 +331,15 @@ public:
     }
     void updateInboundAlias(uint64_t id, const std::function<void(MConnection&)>& update)
     {
+        auto apply = [update](MConnection& conn) {
+            ReceiveScope receive(conn);
+            update(conn);
+        };
         if (auto ws = webSocket(id)) {
-            if (!ws->submit(id, {}, [update](auto& conn, const auto&) { update(conn); }))
+            if (!ws->submit(id, {}, [apply](auto& conn, const auto&) { apply(conn); }))
                 closeConnection(id);
         }
-        else if (!submit(id, update))
+        else if (!submit(id, std::move(apply)))
             closeConnection(id);
     }
     ssize_t sendStream(uint64_t id, StreamId stream, const uint8_t* data, size_t size, bool end) override {
@@ -1061,11 +1065,10 @@ bool QServiceImpl::startWebSocket()
     observer.onStreamClose = [this](MConnection& conn, StreamId stream, uint64_t lifetime, uint64_t duration, WebSocketServer::Receipt receipt) {
         ReceiveScope receive(conn, receipt);
         const auto id = conn.getConnId();
-        if (!conn.ingressStreamClose(stream))
-            return false;
-        return emit([id, stream, lifetime, duration, receipt](QServiceObserver& obs) {
-            StreamCloseStats stats; stats.streamId = stream; stats.lifetimeUs = lifetime; stats.closeDurationUs = duration;
-            obs.onStreamClose(id, stream, stats);
+        return conn.ingressStreamClose(stream, [this, id, stream, lifetime, duration, receipt] {
+            return emit([id, stream, lifetime, duration, receipt](QServiceObserver& obs) {
+                obs.onStreamClose(id, stream, StreamCloseStats{stream, lifetime, duration});
+            });
         });
     };
     observer.onDatagram = [this](MConnection& conn, const uint8_t* data, size_t size, WebSocketServer::Receipt receipt) {
@@ -1107,11 +1110,11 @@ void Owner::onStreamCreate(MConnection* conn, StreamId stream) {
 }
 void Owner::onStreamClose(MConnection* conn, StreamId stream, const StreamCloseStats& stats) {
     ReceiveScope receive(*conn);
-    if (!conn->ingressStreamClose(stream)) {
+    if (!conn->ingressStreamClose(stream, [service = service, id = conn->getConnId(), stream, stats] {
+            return service->emit([id, stream, stats](QServiceObserver& obs) { obs.onStreamClose(id, stream, stats); });
+        })) {
         conn->close();
-        return;
     }
-    if (!service->emit([id = conn->getConnId(), stream, stats](QServiceObserver& obs) { obs.onStreamClose(id, stream, stats); })) conn->close();
 }
 void Owner::onData(MConnection* conn, StreamId stream, const uint8_t* data, size_t size, bool end) {
     ReceiveScope receive(*conn);

@@ -42,6 +42,7 @@ public:
     bool addNamespaceSubscriber(const SubscribeNamespace& subscribeNamespace, MoqSession* sub, const SubscribeExtInfo& subscribeExtInfo);
     bool isNamespaceSubscriber(const FullTrackName& fullTrackName, MoqSession* sub) const;
     size_t removeSubscribers(const FullTrackName& fullTrackName, const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
+    void rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error);
 
     void publishExistingTracksToSubscriber(const TrackNamespace& trackNamespace, MoqSession* session);
     void publishNewTrackToSubscribers(const std::shared_ptr<Track>& track, const Publish& publish);

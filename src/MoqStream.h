@@ -93,6 +93,7 @@ public:
     enum class ParseState {
         STREAM_HEADER_TYPE,
         OBJECT_STREAM,
+        WAIT_ALIAS,
         FETCH_HEADER,
         MULTI_OBJECT_HEADER,
         OBJECT_PAYLOAD,
@@ -107,6 +108,7 @@ public:
     StreamType streamType_ = StreamType::SUBGROUP_HEADER_SG;
     SubgroupOptions subgroupOptions_;
     bool subgroupBeginDelivered_ = false;
+    bool finReceived_ = false;
     std::string logPreffix_;
     uint8_t buffer_[MEDIA_BUFFER_NAX_LEN] = {0};
     uint32_t rpos_ = 0;

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <sys/types.h>
 #include <tuple>
@@ -106,7 +107,7 @@ public:
         return signalWireBytes_;
     }
     bool ingressStreamCreate(StreamId id, MCStreamType type, CreateDir direction, size_t streamLimit);
-    bool ingressStreamClose(StreamId id);
+    bool ingressStreamClose(StreamId id, std::function<bool()> notifyClose = {});
     void bindInboundAlias(uint64_t alias, uint64_t publication);
     void unbindInboundAlias(uint64_t alias, uint64_t publication);
     void scanIdleStreams(std::chrono::steady_clock::time_point now);
@@ -268,6 +269,7 @@ protected:
 
 private:
     void onConnectionError() override {}
+    bool canStartSubgroup(const SubgroupHeader& subgroup) const override;
     void onSubgroupBegin(const SubgroupHeader& subgroup, const SubgroupOptions& options) override;
     void onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
     void onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
@@ -293,18 +295,26 @@ private:
     void setSignalStream(StreamId id);
     bool dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool before);
     bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
-    bool prepareInboundSubgroup(const SubgroupHeader& header, bool atObjectBoundary);
+    bool ownsInboundSubgroup(const SubgroupHeader& header) const;
+    void expireWaitingSubgroups(std::chrono::steady_clock::time_point now);
+    void discardWaitingSubgroup(StreamId id);
     static constexpr size_t kRecvStreamIdleMaxCount = 300;
     static constexpr auto kRecvStreamIdleTimeout = std::chrono::seconds(30);
+    static constexpr size_t kMaxWaitingSubgroups = 8;
+    static constexpr auto kAliasWait = std::chrono::milliseconds(250);
     struct InboundStream
     {
         std::unique_ptr<MoqMediaStream> parser;
         std::optional<uint64_t> publication;
         std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point aliasDeadline{};
+        std::optional<std::function<bool()>> deferredClose;
+        bool beforeSetup = false;
     };
     std::unique_ptr<MoqControlStream> controlStream_;
     std::optional<StreamId> signalStreamId_;
     std::unordered_map<StreamId, InboundStream> incomingMedia_;
+    std::set<StreamId> waitingSubgroups_;
     std::unordered_map<uint64_t, uint64_t> inboundAliases_;
     bool ingressDead_ = false;
     bool webSocketSetupReceived_ = false;

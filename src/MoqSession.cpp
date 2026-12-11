@@ -71,6 +71,9 @@ void MoqSession::clearTrack()
     MOQ_LOG_INFO("{}[clearTrack] start", logPreffix_);
     if (sObs_) {
         sObs_->clearTrack(this);
+        for (const auto& pending : requests_.takePendingIf([](const auto& context) { return std::holds_alternative<SubscribeContext>(context); })) {
+            sObs_->onSubscribeError(this, std::get<SubscribeContext>(pending.context).subscribe.fullTrackName, RequestErrorCode::TRACK_NOT_EXIST);
+        }
     }
     pubNodeMap_.clear();
     subNodeMap_.clear();
@@ -587,6 +590,11 @@ void MoqSession::onRequestTimeout(uint64_t requestId)
         return;
     }
     MOQ_LOG_WARN("{}[onRequestTimeout] requestId:{} key:{}", logPreffix_, requestId, timedOut->dedupKey.value_or(""));
+    if (const auto* subscribe = std::get_if<SubscribeContext>(&timedOut->context)) {
+        if (sObs_)
+            sObs_->onSubscribeError(this, subscribe->subscribe.fullTrackName, RequestErrorCode::TIMEOUT);
+        return;
+    }
     if (const auto* fetch = std::get_if<FetchRequestContext>(&timedOut->context)) {
         RequestError error;
         error.requestId = requestId;
@@ -1332,6 +1340,8 @@ void MoqSession::onRequestError(const RequestError& error, const MoqMsgType& typ
     if (const auto* context = std::get_if<SubscribeContext>(&failed->context)) {
         MOQ_LOG_INFO("{}[onRequestError] subscribe failed, requestId:{} ftn:{}", logPreffix_, error.requestId,
                      context->subscribe.fullTrackName.describe());
+        if (sObs_)
+            sObs_->onSubscribeError(this, context->subscribe.fullTrackName, error.errorCode);
         return;
     }
     if (const auto* context = std::get_if<FetchRequestContext>(&failed->context)) {

@@ -800,6 +800,80 @@ TEST_F(StandaloneRelayTest, MultipleNamespacePublishersReceiveUpstreamSubscribe)
     EXPECT_EQ(1u, subscriber->getSubTrack().size());
 }
 
+TEST_F(StandaloneRelayTest, ExactNamespacePublishersExcludePrefixesAndCanSucceedAfterOneRejects)
+{
+    auto prefixPublisher = connect();
+    auto firstPublisher = connect();
+    auto secondPublisher = connect();
+    PublishNamespace announcement;
+    announcement.requestId = 2;
+    announcement.trackNamespace = TrackNamespace({"tenant", "app"});
+    prefixPublisher->onPublishNamespace(announcement);
+    announcement.trackNamespace = name_.trackNamespace;
+    firstPublisher->onPublishNamespace(announcement);
+    secondPublisher->onPublishNamespace(announcement);
+
+    auto subscriber = connect();
+    const Subscribe subscribe = subscription();
+    service_.writes.clear();
+    subscriber->onSubscribe(subscribe);
+    EXPECT_FALSE(prefixPublisher->requests_.find(1));
+    ASSERT_TRUE(firstPublisher->requests_.find(1));
+    ASSERT_TRUE(secondPublisher->requests_.find(1));
+
+    firstPublisher->onRequestError({1, RequestErrorCode::TRACK_NOT_EXIST, ""}, MoqMsgType::SUBSCRIBE_ERROR);
+    EXPECT_TRUE(outgoingSignals(subscriber).empty());
+
+    SubscribeOk ok;
+    ok.requestId = 1;
+    ok.trackAlias = TrackAlias(7);
+    ok.groupOrder = GroupOrder::OldestFirst;
+    secondPublisher->onSubscribeOk(ok);
+    const auto signals = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, signals.size());
+    ASSERT_EQ(MoqMsgType::SUBSCRIBE_OK, signals.front().type);
+    EXPECT_EQ(subscribe.requestId, std::get<SubscribeOk>(signals.front().content).requestId);
+}
+
+TEST_F(StandaloneRelayTest, PendingSubscriptionFailsOnceAfterAllUpstreamsFail)
+{
+    auto disconnectedPublisher = connect();
+    auto timedOutPublisher = connect();
+    PublishNamespace announcement;
+    announcement.requestId = 2;
+    announcement.trackNamespace = name_.trackNamespace;
+    disconnectedPublisher->onPublishNamespace(announcement);
+    timedOutPublisher->onPublishNamespace(announcement);
+
+    std::function<void()> expire;
+    timedOutPublisher->requestScheduler_ = [&](auto delay, auto callback) {
+        EXPECT_EQ(std::chrono::seconds(10), delay);
+        expire = std::move(callback);
+        return true;
+    };
+    auto subscriber = connect();
+    const Subscribe subscribe = subscription();
+    service_.writes.clear();
+    subscriber->onSubscribe(subscribe);
+    ASSERT_TRUE(expire);
+    ASSERT_TRUE(disconnectedPublisher->requests_.find(1));
+
+    relay_->onConnectionDestroy(disconnectedPublisher->getConnId());
+    EXPECT_FALSE(disconnectedPublisher->requests_.find(1));
+    EXPECT_TRUE(outgoingSignals(subscriber).empty());
+    expire();
+    expire();
+
+    const auto signals = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, signals.size());
+    ASSERT_EQ(MoqMsgType::SUBSCRIBE_ERROR, signals.front().type);
+    const auto& error = std::get<RequestError>(signals.front().content);
+    EXPECT_EQ(subscribe.requestId, error.requestId);
+    EXPECT_EQ(RequestErrorCode::TIMEOUT, error.errorCode);
+    EXPECT_TRUE(subscriber->getSubTrack().empty());
+    EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
+}
+
 TEST_F(StandaloneRelayTest, PublishNamespaceDoneWithdrawsOnlySendingPublisher)
 {
     auto firstPublisher = connect();
@@ -1107,7 +1181,7 @@ TEST_F(StandaloneRelayTest, ObjectCursorStartsAtAbsoluteIdAndTracksDownstreamGap
     EXPECT_EQ(writes[2].data, (std::vector<uint8_t>{3, 1}));
 }
 
-TEST_F(StandaloneRelayTest, InboundSubgroupResumesAtObjectBoundaryAndStaysBoundToPublication)
+TEST_F(StandaloneRelayTest, InboundSubgroupResumesFromFirstObjectAndStaysBoundToPublication)
 {
     struct Receiver : QServiceObserver
     {
@@ -1152,12 +1226,16 @@ TEST_F(StandaloneRelayTest, InboundSubgroupResumesAtObjectBoundaryAndStaysBoundT
     ASSERT_GT(size, 0);
     wire[size++] = 11;
     ASSERT_TRUE(conn.ingressData(6, wire, size, false, false));
-    conn.bindInboundAlias(3, 1);
-    wire[0] = 12;
-    ASSERT_TRUE(conn.ingressData(6, wire, 1, false, false));
     EXPECT_TRUE(receiver.publications.empty());
     EXPECT_TRUE(receiver.objects.empty());
     EXPECT_TRUE(receiver.payload.empty());
+
+    conn.bindInboundAlias(3, 1);
+    EXPECT_EQ(receiver.publications, (std::vector<uint64_t>{1}));
+    EXPECT_EQ(receiver.objects, (std::vector<uint64_t>{0}));
+    EXPECT_EQ(receiver.payload, (std::vector<uint8_t>{11}));
+    wire[0] = 12;
+    ASSERT_TRUE(conn.ingressData(6, wire, 1, false, false));
 
     object.payloadLength = 1;
     size = writer.writeSubgroupObjectHeader(wire, sizeof(wire), subgroup, object);
@@ -1165,18 +1243,71 @@ TEST_F(StandaloneRelayTest, InboundSubgroupResumesAtObjectBoundaryAndStaysBoundT
     wire[size++] = 21;
     ASSERT_TRUE(conn.ingressData(6, wire, size, false, false));
     EXPECT_EQ(receiver.publications, (std::vector<uint64_t>{1}));
-    EXPECT_EQ(receiver.objects, (std::vector<uint64_t>{1}));
-    EXPECT_EQ(receiver.payload, (std::vector<uint8_t>{21}));
+    EXPECT_EQ(receiver.objects, (std::vector<uint64_t>{0, 1}));
+    EXPECT_EQ(receiver.payload, (std::vector<uint8_t>{11, 12, 21}));
 
     conn.bindInboundAlias(3, 2);
     conn.unbindInboundAlias(3, 1);
     ASSERT_TRUE(conn.ingressData(6, wire, size, true, false));
-    EXPECT_EQ(receiver.objects.size(), 1u);
+    EXPECT_EQ(receiver.objects.size(), 2u);
     ASSERT_TRUE(conn.ingressStreamCreate(10, MCUniStream, CreateDir::Passive, 4));
     const auto headerSize = writer.writeSubgroupHeader(wire, sizeof(wire), subgroup);
     ASSERT_GT(headerSize, 0);
     ASSERT_TRUE(conn.ingressData(10, wire, headerSize, false, false));
     EXPECT_EQ(receiver.publications, (std::vector<uint64_t>{1, 2}));
+}
+
+TEST_F(StandaloneRelayTest, CompleteSubgroupWaitsForAliasThroughTransportClose)
+{
+    struct Receiver : QServiceObserver
+    {
+        void onConnectionCreate(uint64_t, ConnectionType) override {}
+        void onConnectionDestroy(uint64_t) override {}
+        void onObjectHeader(uint64_t, StreamId, const SubgroupHeader&, const SubgroupObjectHeader& object, bool) override
+        {
+            EXPECT_EQ(0u, object.objectId);
+            events.emplace_back("object");
+        }
+        void onEndOfStream(uint64_t, StreamId, const SubgroupHeader&, bool) override
+        {
+            events.emplace_back("fin");
+        }
+        std::vector<std::string> events;
+    } receiver;
+
+    for (const bool expire : {false, true}) {
+        SCOPED_TRACE(expire);
+        receiver.events.clear();
+        StandaloneTestConnection conn(100);
+        conn.setIngressObserver(&receiver);
+        ASSERT_TRUE(conn.ingressStreamCreate(6, MCUniStream, CreateDir::Passive, 4));
+
+        MoqMsgWriter writer;
+        writer.setVersion(kRelayMoqVersion);
+        SubgroupHeader subgroup{};
+        subgroup.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
+        subgroup.trackAlias = TrackAlias(3);
+        uint8_t wire[64]{};
+        const auto headerSize = writer.writeSubgroupHeader(wire, sizeof(wire), subgroup);
+        ASSERT_GT(headerSize, 0);
+        SubgroupObjectHeader object{};
+        object.payloadLength = 1;
+        const auto objectSize = writer.writeSubgroupObjectHeader(wire + headerSize, sizeof(wire) - headerSize, subgroup, object);
+        ASSERT_GT(objectSize, 0);
+        wire[headerSize + objectSize] = 42;
+        ASSERT_TRUE(conn.ingressData(6, wire, headerSize + objectSize + 1, true, false));
+        ASSERT_TRUE(conn.ingressStreamClose(6, [&] {
+            receiver.events.emplace_back("close");
+            return true;
+        }));
+        EXPECT_TRUE(receiver.events.empty());
+
+        if (expire)
+            conn.scanIdleStreams(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        conn.bindInboundAlias(3, 1);
+        const auto expected = expire ? std::vector<std::string>{"close"} : std::vector<std::string>{"object", "fin", "close"};
+        EXPECT_EQ(expected, receiver.events);
+    }
 }
 
 TEST_F(StandaloneRelayTest, WebSocketControlFinStopsFurtherOwnerIngress)

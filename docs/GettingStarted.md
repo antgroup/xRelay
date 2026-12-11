@@ -90,8 +90,10 @@ Standalone, Relative Joining and Absolute Joining Fetch use a publisher connecte
 
 For a specific track, wait for publication to succeed before subscribing. A
 namespace subscription can be established first and receive later local
-publications. A specific track subscription or Fetch returns `TRACK_NOT_EXIST`
-when its publisher is absent from this relay.
+publications. For a track with no known publisher, the relay tries publishers
+that announced the exact namespace, or falls back to matching prefixes if
+there is no exact match. A subscription is rejected if all selected publishers
+fail. A Fetch requires a known track publisher.
 
 ## Client access and protocol versions
 

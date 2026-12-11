@@ -45,6 +45,7 @@ public:
     virtual void onSubscribeUpdate(MoqSession* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) = 0;
     virtual RequestErrorCode onUnSubscribe(MoqSession* session, const FullTrackName& fullTrackName, uint64_t requestId) = 0;
     virtual std::shared_ptr<MediaCallback> onSubscribeOk(MoqSession* session, const SubscribeOk& ok, const Subscribe& subscribe) = 0;
+    virtual void onSubscribeError(MoqSession* session, const FullTrackName& fullTrackName, RequestErrorCode error) = 0;
     virtual void onSubscribeNamespace(MoqSession* session, const SubscribeNamespace& subscribeNamespace) = 0;
     virtual RequestErrorCode onUnSubscribeNamespace(MoqSession* session, const TrackNamespace& trackNamespace) = 0;
     virtual void onSubscribeNamespaceOk(MoqSession* session, const SubscribeNamespace& subscribeNamespace) = 0;

@@ -17,6 +17,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <type_traits>
@@ -128,6 +129,7 @@ public:
     virtual void onSubscribeUpdate(MoqSession* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) override;
     virtual RequestErrorCode onUnSubscribe(MoqSession* session, const FullTrackName& fullTrackName, uint64_t requestId) override;
     virtual std::shared_ptr<MediaCallback> onSubscribeOk(MoqSession* session, const SubscribeOk& ok, const Subscribe& subscribe) override;
+    void onSubscribeError(MoqSession* session, const FullTrackName& fullTrackName, RequestErrorCode error) override;
     virtual void onSubscribeNamespace(MoqSession* session, const SubscribeNamespace& subscribeNamespace) override;
     virtual RequestErrorCode onUnSubscribeNamespace(MoqSession* session, const TrackNamespace& trackNamespace) override;
     virtual void onSubscribeNamespaceOk(MoqSession* session, const SubscribeNamespace& subscribeNamespace) override;
@@ -154,6 +156,12 @@ private:
 
     // Namespaces
     MoqNamespaceManager namespaceManager_;
+    struct PendingSubscribe
+    {
+        std::set<MoqSession*> upstreams;
+        bool timedOut = false;
+    };
+    std::map<FullTrackName, PendingSubscribe> pendingSubscriptions_;
 
     // Connection records
     std::map<uint64_t, std::shared_ptr<MoqSession>> connMap_;
