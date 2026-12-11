@@ -1,4 +1,4 @@
-name: Docker smoke test
+name: Docker smoke and interoperability
 
 on:
   workflow_dispatch:
@@ -10,6 +10,8 @@ jobs:
   docker-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      XRELAY_IMAGE: xrelay:smoke
     defaults:
       run:
         shell: bash
@@ -28,17 +30,18 @@ jobs:
         run: |
           docker build --platform linux/amd64 --target runtime \
             --build-arg "XRELAY_GIT_SHA=$GITHUB_SHA" \
-            --tag xrelay:smoke .
-          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' xrelay:smoke)" = linux/amd64
+            --tag "$XRELAY_IMAGE" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$XRELAY_IMAGE")" = linux/amd64
 
       - name: Run the container smoke test
+        id: smoke
         run: |
           trap '
             docker logs xrelay-smoke || true
             docker rm -f xrelay-smoke-client xrelay-smoke >/dev/null 2>&1 || true
           ' EXIT
 
-          docker run --detach --name xrelay-smoke xrelay:smoke
+          docker run --detach --name xrelay-smoke "$XRELAY_IMAGE"
           port_hex=$(printf '%04X' 8800)
           for attempt in {1..30}; do
             if docker exec xrelay-smoke grep -Eq "^[[:space:]]*[0-9]+:[[:space:]]+[[:xdigit:]]+:${port_hex}[[:space:]]" /proc/net/udp; then
@@ -54,7 +57,22 @@ jobs:
           timeout 60s docker run --rm --name xrelay-smoke-client \
             --network container:xrelay-smoke \
             --entrypoint /opt/xrelay/bin/stress_pubsub_client \
-            xrelay:smoke -a 127.0.0.1 -p 8800 -d 10 \
+            "$XRELAY_IMAGE" -a 127.0.0.1 -p 8800 -d 10 \
             -n tenantId_test/appId_test/smoke/uid_test -t smoke \
             | tee "$RUNNER_TEMP/xrelay-smoke.log"
           grep -Fx 'SELF_CHECK: PASS' "$RUNNER_TEMP/xrelay-smoke.log"
+
+      - name: Run draft-14 protocol-control interoperability
+        run: ./tests/interop/run-protocol-control-matrix.sh
+
+      - name: Run OpenMOQ object forwarding
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        run: |
+          docker compose -f tests/interop/docker-compose.yml \
+            --profile object-forwarding up \
+            --abort-on-container-exit --exit-code-from object-forwarding-test
+          test -s build_test_result/interop/object-forwarding-report.txt
+
+      - name: Clean up interoperability containers
+        if: ${{ always() && steps.smoke.outcome == 'success' }}
+        run: docker compose -f tests/interop/docker-compose.yml --profile object-forwarding down
