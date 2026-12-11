@@ -12,6 +12,15 @@
 - 不要把证书、私钥、内部地址、构建产物或未经授权的第三方源码加入提交。
 - 安全漏洞请按 [安全策略](SECURITY.zh-CN.md) 私密报告，勿发布为公开 Issue。
 
+## 分支命名
+
+建议从最新的 `main` 创建工作分支，并按改动类型选用以下前缀。
+
+- `dev/<feature>` 用于新增功能。
+- `fix/<function-or-module>` 用于修复缺陷。
+- `perf/<optimization>` 用于性能优化。
+- `doc/<documentation>` 用于文档改动。
+
 ## 提交消息
 
 修复缺陷时使用 `fix(scope): ...`，新增功能时使用 `feat(scope): ...`。

@@ -21,6 +21,15 @@ expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 - Report vulnerabilities privately following the [security policy](SECURITY.md),
   rather than opening a public issue.
 
+## Branch names
+
+Start from an up-to-date `main`. Choose a recommended prefix based on the change.
+
+- `dev/<feature>` for a new feature.
+- `fix/<function-or-module>` for a bug fix.
+- `perf/<optimization>` for a performance improvement.
+- `doc/<documentation>` for a documentation change.
+
 ## Commit messages
 
 Use `fix(scope): ...` for bug fixes and `feat(scope): ...` for new functionality.
