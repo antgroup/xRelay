@@ -31,6 +31,7 @@ SET(QSERVICE_SRC
         MConnection.cpp
         ../MoqStream.cpp
         ../MoqMessage.cpp
+        ../MoqWire.cpp
         QuicStream.h
         util/Socket.cpp
         util/Util.cpp

@@ -75,10 +75,12 @@ target_include_directories(relay_test_logger_objects PRIVATE ${RELAY_TEST_INCLUD
 add_executable(relay_protocol_tests
     FetchControlTest.cpp
     BizCodecTest.cpp
+    MoqWireTest.cpp
     SubscribeUpdateCodecTest.cpp
     NamespaceControlCodecTest.cpp
     MediaObjectCodecTest.cpp
     ${PROJECT_ROOT}/src/MoqMessage.cpp
+    ${PROJECT_ROOT}/src/MoqWire.cpp
     ${PROJECT_ROOT}/src/biz/MoqBizParser.cpp
     ${PROJECT_ROOT}/src/MoqStream.cpp
     ${PROJECT_ROOT}/src/quic_server/util/Util.cpp
