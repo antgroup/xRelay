@@ -21,6 +21,11 @@ the fixes for [TLS ticket key rotation](https://github.com/alibaba/xquic/pull/13
 and [cached transport parameter parsing](https://github.com/alibaba/xquic/pull/1322).
 The smoke client uses xquic and Relay's MoQ codecs directly.
 
+The [interoperability tests](../tests/interop/README.md) use aiomoqt and
+aiopquic pinned in the [Docker workflow](../.github/workflows/docker-smoke.yml).
+The [native QUIC runner](../tests/interop/run-quic.sh) pins the linux/amd64
+client images for moq-go, moqx and moxygen by SHA-256 digest.
+
 `scripts/prepare_libwebsockets.sh` exports the pinned source into
 `build_deps/libwebsockets-src` and records its revision in `.xrelay-source`.
 WS/WSS links against the same BoringSSL as QUIC/WebTransport.
