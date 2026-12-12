@@ -3,7 +3,7 @@
 // WebSocketMoqClient.js; only opaque bytes cross this process over a framed pipe.
 // stdin:  u32be length + WebSocketCodec envelope; EOF requests connection close.
 // stdout: the same framing; one zero-length record means QUIC handshake complete.
-// These envelopes are local IPC only. Network traffic is native QUIC (moq-00).
+// These envelopes are local IPC only. Network traffic is native QUIC (moqt-22).
 #include "QService.h"
 #include "reactor/Reactor.h"
 #include "websocket/WebSocketCodec.h"
@@ -325,7 +325,7 @@ int main(int argc, char** argv)
     connection.serverPort = static_cast<int>(port);
     if (argc == 4)
         connection.serverHost = argv[3];
-    connection.alpn = "moq-00";
+    connection.alpn = "moqt-22";
     if (!invoke(*client, [&] {
             if (!client->connect(connection))
                 fail("QUIC Connect rejected");

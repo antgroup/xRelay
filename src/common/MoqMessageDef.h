@@ -3,66 +3,14 @@
 #define MOQ_INTER_COMMON_H
 
 #include "MoqCode.h"
-#include "QuicUtil.h"
 #include <chrono>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
-
-enum class MoqMsgType : uint64_t {
-    // Reserved
-    RESERVED_SETUP_V00 = 0x01,
-    RESERVED_CLIENT_SETUP_LE_V10 = 0x40,
-    RESERVED_SERVER_SETUP_LE_V10 = 0x41,
-
-    // Core control messages
-    CLIENT_SETUP = 0x20,
-    SERVER_SETUP = 0x21,
-    GOAWAY = 0x10,
-    MAX_REQUEST_ID = 0x15,
-    REQUESTS_BLOCKED = 0x1A,
-
-    // Subscribe flow
-    SUBSCRIBE = 0x03,
-    SUBSCRIBE_OK = 0x04,
-    SUBSCRIBE_ERROR = 0x05,
-    SUBSCRIBE_UPDATE = 0x02,
-    UNSUBSCRIBE = 0x0A,
-    PUBLISH_DONE = 0x0B,
-
-    // Publish flow
-    PUBLISH = 0x1D,
-    PUBLISH_OK = 0x1E,
-    PUBLISH_ERROR = 0x1F,
-
-    // Fetch flow
-    FETCH = 0x16,
-    FETCH_OK = 0x18,
-    FETCH_ERROR = 0x19,
-    FETCH_CANCEL = 0x17,
-
-    // Track status
-    TRACK_STATUS = 0x0D,
-    TRACK_STATUS_OK = 0x0E,
-    TRACK_STATUS_ERROR = 0x0F,
-
-    // Namespace publish flow
-    PUBLISH_NAMESPACE = 0x06,
-    PUBLISH_NAMESPACE_OK = 0x07,
-    PUBLISH_NAMESPACE_ERROR = 0x08,
-    PUBLISH_NAMESPACE_DONE = 0x09,
-    PUBLISH_NAMESPACE_CANCEL = 0x0C,
-
-    // Namespace subscribe flow
-    SUBSCRIBE_NAMESPACE = 0x11,
-    SUBSCRIBE_NAMESPACE_OK = 0x12,
-    SUBSCRIBE_NAMESPACE_ERROR = 0x13,
-    UNSUBSCRIBE_NAMESPACE = 0x14,
-
-    UNKNOWN = 0xFF,
-};
 
 // BIDI v3 business stream messages. These types are carried on a dedicated
 // QUIC bidirectional stream, not on the MoQ signal stream.
@@ -86,64 +34,19 @@ enum class BidiErrorCode : uint64_t {
     INTERNAL = 6,
 };
 
-inline constexpr uint64_t kNativeMoqVersion = 22;
-inline constexpr uint64_t kRelayMoqVersion = 0xff00000e;
-
 enum class StreamType : uint64_t {
     FETCH_HEADER = 0x5,
 
     SUBGROUP_HEADER_MASK = 0x10,
     SUBGROUP_HEADER_SG_ZERO = 0x10,
-    SUBGROUP_HEADER_SG_ZERO_EXT = 0x11,
     SUBGROUP_HEADER_SG_FIRST = 0x12,
-    SUBGROUP_HEADER_SG_FIRST_EXT = 0x13,
     SUBGROUP_HEADER_SG = 0x14,
-    SUBGROUP_HEADER_SG_EXT = 0x15,
     SUBGROUP_HEADER_SG_ZERO_EOG = 0x18,
-    SUBGROUP_HEADER_SG_ZERO_EXT_EOG = 0x19,
     SUBGROUP_HEADER_SG_FIRST_EOG = 0x1A,
-    SUBGROUP_HEADER_SG_FIRST_EXT_EOG = 0x1B,
     SUBGROUP_HEADER_SG_EOG = 0x1C,
-    SUBGROUP_HEADER_SG_EXT_EOG = 0x1D,
 };
 
-enum class DatagramType : uint64_t {
-    OBJECT_DATAGRAM_NO_EXT = 0x0,
-    OBJECT_DATAGRAM_EXT = 0x1,
-    OBJECT_DATAGRAM_NO_EXT_EOG = 0x2,
-    OBJECT_DATAGRAM_EXT_EOG = 0x3,
-    OBJECT_DATAGRAM_NO_EXT_ID_ZERO = 0x4,
-    OBJECT_DATAGRAM_EXT_ID_ZERO = 0x5,
-    OBJECT_DATAGRAM_NO_EXT_EOG_ID_ZERO = 0x6,
-    OBJECT_DATAGRAM_EXT_EOG_ID_ZERO = 0x7,
-    OBJECT_DATAGRAM_STATUS = 0x20,
-    OBJECT_DATAGRAM_STATUS_EXT = 0x21,
-    OBJECT_DATAGRAM_STATUS_ID_ZERO = 0x24,
-    OBJECT_DATAGRAM_STATUS_EXT_ID_ZERO = 0x25,
-
-    // Version 15+ datagram types without priority
-    OBJECT_DATAGRAM_NO_EXT_NO_PRI = 0x8,
-    OBJECT_DATAGRAM_EXT_NO_PRI = 0x9,
-    OBJECT_DATAGRAM_NO_EXT_EOG_NO_PRI = 0xA,
-    OBJECT_DATAGRAM_EXT_EOG_NO_PRI = 0xB,
-    OBJECT_DATAGRAM_NO_EXT_ID_ZERO_NO_PRI = 0xC,
-    OBJECT_DATAGRAM_EXT_ID_ZERO_NO_PRI = 0xD,
-    OBJECT_DATAGRAM_NO_EXT_EOG_ID_ZERO_NO_PRI = 0xE,
-    OBJECT_DATAGRAM_EXT_EOG_ID_ZERO_NO_PRI = 0xF,
-    OBJECT_DATAGRAM_STATUS_NO_PRI = 0x28,
-    OBJECT_DATAGRAM_STATUS_EXT_NO_PRI = 0x29,
-    OBJECT_DATAGRAM_STATUS_ID_ZERO_NO_PRI = 0x2C,
-    OBJECT_DATAGRAM_STATUS_EXT_ID_ZERO_NO_PRI = 0x2D,
-};
-
-constexpr uint8_t DG_HAS_EXTENSIONS = 0x1;
-constexpr uint8_t DG_HAS_END_OF_GROUP = 0x2;
-constexpr uint8_t DG_OBJECT_ID_ZERO = 0x4;
-constexpr uint8_t DG_PRIORITY_NOT_PRESENT = 0x8;
-constexpr uint8_t DG_IS_STATUS = 0x20;
-
-// BIDI v3 capability negotiation. The parameter key is even, so the existing
-// Setup parameter codec carries its value as a QUIC varint.
+// BIDI v3 capability negotiated as a vi64 SETUP option.
 constexpr uint64_t PARAM_KEY_BIDI_CHANNEL = 0xB0;
 constexpr uint64_t BIDI_CHANNEL_VERSION = 3;
 constexpr size_t BIDI_MAX_IDENTITY_LENGTH = 128;
@@ -152,12 +55,6 @@ constexpr size_t BIDI_MAX_DATA_LENGTH = 10 * 1024 * 1024;
 constexpr size_t BIDI_MAX_DATA_PAYLOAD_LENGTH = BIDI_MAX_DATA_LENGTH + 2 * (8 + BIDI_MAX_IDENTITY_LENGTH);
 
 constexpr uint64_t PARAM_KEY_AUTH_TOKEN = 0x03;
-
-enum class ParseResult {
-    CONTINUE,
-    BLOCKED,
-    ERROR_TERMINATE,
-};
 
 struct TrackNamespace
 {
@@ -391,197 +288,66 @@ enum class LocationType : uint8_t {
     LargestGroup = 250,
 };
 
-struct AuthToken
-{
-    uint64_t tokenType;
-    std::string tokenValue;
-    std::optional<uint64_t> alias;
-    // Alias semantics: Register caches the token and uses an alias; DontRegister does not cache it.
-    static constexpr uint64_t Register = 1;
-    static constexpr std::optional<uint64_t> DontRegister = std::nullopt;
-};
+// Relay metadata (including 0xA3) stays separate from draft-22 message parameters.
+using RelayParameters = std::vector<std::pair<uint64_t, std::string>>;
 
-struct SubscriptionFilter
-{
-    LocationType filterType{LocationType::AbsoluteStart};
-    std::optional<AbsoluteLocation> location;
-    std::optional<uint64_t> endGroup;
-
-    SubscriptionFilter() = default;
-    SubscriptionFilter(LocationType ft, std::optional<AbsoluteLocation> loc, std::optional<uint64_t> eg)
-        : filterType(ft), location(loc), endGroup(std::move(eg))
-    {
-    }
-};
-
-struct Parameter
-{
-    uint64_t key = 0;
-    std::string asString;
-    uint64_t asUint64 = 0;
-    AuthToken asAuthToken;
-    SubscriptionFilter asSubscriptionFilter;
-    std::optional<AbsoluteLocation> largestObject;
-
-    // String parameter
-    Parameter(uint64_t keyIn, const std::string& str) : key(keyIn), asString(str), asUint64(0), asAuthToken(), asSubscriptionFilter(), largestObject()
-    {
-    }
-
-    // uint64_t parameter
-    Parameter(uint64_t keyIn, uint64_t uint64) : key(keyIn), asString(), asUint64(uint64), asAuthToken(), asSubscriptionFilter(), largestObject() {}
-
-    // AuthToken parameter
-    Parameter(uint64_t keyIn, const AuthToken& token)
-        : key(keyIn), asString(), asUint64(0), asAuthToken(token), asSubscriptionFilter(), largestObject()
-    {
-    }
-
-    // SubscriptionFilter parameter
-    Parameter(uint64_t keyIn, const SubscriptionFilter& filter)
-        : key(keyIn), asString(), asUint64(0), asAuthToken(), asSubscriptionFilter(filter), largestObject()
-    {
-    }
-
-    // LargestObject parameter (folly::Optional<AbsoluteLocation>)
-    Parameter(uint64_t keyIn, const std::optional<AbsoluteLocation>& loc)
-        : key(keyIn), asString(), asUint64(0), asAuthToken(), asSubscriptionFilter(), largestObject(loc)
-    {
-    }
-
-    // Default constructor
-    Parameter() = default;
-
-    size_t byteSize() const
-    {
-        size_t size = 0;
-        size += QuicUtil::getVarintLen(key);
-        if (key & 0x1) {
-            size += QuicUtil::getVarintLen(asString.size());
-            size += asString.size();
-        }
-        else {
-            size += QuicUtil::getVarintLen(asUint64);
-        }
-        return size;
-    }
-};
-
-class Parameters {
-public:
-    using const_iterator = std::vector<Parameter>::const_iterator;
-
-    Parameters() = default;
-
-    /* implicit */ Parameters(std::initializer_list<Parameter> params) : params_(params) {}
-
-    const Parameter& getParam(size_t position) const
-    {
-        return params_.at(position);
-    }
-
-    const Parameter& at(size_t position) const
-    {
-        return params_.at(position);
-    }
-
-    void insertParam(Parameter&& param)
-    {
-        params_.emplace_back(std::move(param));
-    }
-
-    void insertParam(const Parameter& param)
-    {
-        params_.emplace_back(param);
-    }
-
-    void insertParam(size_t position, Parameter&& param)
-    {
-        // CHECK_LE(position, params_.size());
-        params_.insert(params_.begin() + position, std::move(param));
-    }
-
-    void eraseParam(size_t position)
-    {
-        // CHECK_LT(position, params_.size());
-        params_.erase(params_.begin() + position);
-    }
-
-    void modifyString(size_t position, const std::string& newValue)
-    {
-        params_.at(position).asString = newValue;
-    }
-
-    //   void eraseAllParamsOfType(TrackRequestParamKey key) {
-    //     const auto targetKey = static_cast<uint64_t>(key);
-    //     params_.erase(
-    //         std::remove_if(
-    //             params_.begin(),
-    //             params_.end(),
-    //             [targetKey](const Parameter& param) {
-    //               return param.key == targetKey;
-    //             }),
-    //         params_.end());
-    //   }
-
-    void modifyParam(size_t position, const std::string& newString, uint64_t newInt64, AuthToken newAuthToken)
-    {
-        params_.at(position).asString = newString;
-        params_.at(position).asUint64 = newInt64;
-        params_.at(position).asAuthToken = std::move(newAuthToken);
-    }
-
-    const_iterator begin() const
-    {
-        return params_.begin();
-    }
-
-    const_iterator end() const
-    {
-        return params_.end();
-    }
-
-    size_t size() const
-    {
-        return params_.size();
-    }
-
-    size_t byteSize() const
-    {
-        size_t size = 0;
-        size += QuicUtil::getVarintLen(params_.size());
-        for (const auto& parameter : params_) {
-            size += parameter.byteSize();
-        }
-        return size;
-    }
-
-    bool empty() const
-    {
-        return params_.empty();
-    }
-
-private:
-    std::vector<Parameter> params_;
-};
-
-inline bool isValidGroupOrder(uint8_t value)
-{
-    return value <= 2;  // The maximum valid value is 0x2.
-}
 enum class GroupOrder : uint8_t { Default = 0x0, OldestFirst = 0x1, NewestFirst = 0x2 };
 
-struct ClientSetup
+namespace moq {
+// On the wire, each list starts its own delta sequence. Keep absolute types
+// and own all bytes so that decoded messages can cross the QService queue.
+struct KeyValue
 {
-    std::vector<uint64_t> supportedVersions;
-    Parameters params;
+    uint64_t type;
+    std::variant<uint64_t, std::string> value;
+};
+struct LocationFilter
+{
+    enum class Kind : uint64_t { None, RelativeStart, AbsoluteStart, GroupEnd, AbsoluteRange, NextObject };
+    Kind kind = Kind::None;
+    AbsoluteLocation start;
+    AbsoluteLocation end;
 };
 
-struct ServerSetup
+struct RangeFilters;
+using Filters = std::shared_ptr<const RangeFilters>;
+constexpr uint64_t kDynamicGroups = 0x30;
+using Properties = std::vector<KeyValue>;
+struct DeliveryTimeouts
 {
-    uint64_t selectedVersion = 0;
-    Parameters params;
+    std::optional<uint64_t> object;
+    std::optional<uint64_t> subgroup;
+    void read(const Properties& properties)
+    {
+        for (const auto& p : properties) {
+            if (p.type == 2)
+                object = std::get<uint64_t>(p.value);
+            else if (p.type == 6)
+                subgroup = std::get<uint64_t>(p.value);
+        }
+    }
+    static uint64_t shorter(uint64_t a, uint64_t b)
+    {
+        return !a || (b && b < a) ? b : a;
+    }
 };
+using Clock = std::chrono::steady_clock;
+inline Clock::time_point deadline(Clock::time_point received, uint64_t ms)
+{
+    if (!ms || received == Clock::time_point{} ||
+        ms >= static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - received).count()))
+        return Clock::time_point::max();
+    return received + std::chrono::milliseconds(ms);
+}
+struct Fill
+{
+    std::optional<LocationFilter> location;
+    std::optional<uint8_t> priority;
+    std::optional<GroupOrder> order;
+    std::optional<uint64_t> timeout;
+    Filters filters;
+};
+}  // namespace moq
 
 struct Publish
 {
@@ -591,8 +357,11 @@ struct Publish
     GroupOrder groupOrder{GroupOrder::Default};
     std::optional<AbsoluteLocation> largest;
     bool forward{true};
-    Parameters params;
+    RelayParameters params;
     std::string tiid;
+    moq::Properties properties;
+    moq::Filters filters;
+    moq::DeliveryTimeouts timeouts;
 };
 
 struct PublishOk
@@ -604,7 +373,6 @@ struct PublishOk
     LocationType locType;
     std::optional<AbsoluteLocation> start;
     std::optional<uint64_t> endGroup;
-    Parameters params;
 };
 
 struct PublishDone
@@ -624,13 +392,19 @@ struct Subscribe
     FullTrackName fullTrackName;
     uint8_t priority{128};
     GroupOrder groupOrder;
-    bool forward{true};  // Only used in draft-12 and above
+    bool forward{true};
     LocationType locType;
     std::optional<AbsoluteLocation> start;
     uint64_t endGroup;
-    Parameters params;
+    RelayParameters params;
     std::string tiid;
     std::string subiid;
+    moq::LocationFilter filter;
+    moq::Filters filters;
+    uint64_t rendezvousTimeoutMs = 0;
+    std::optional<uint64_t> newGroup;
+    std::optional<moq::Fill> fill;
+    moq::DeliveryTimeouts timeouts;
 };
 
 struct SubscribeOk
@@ -640,7 +414,8 @@ struct SubscribeOk
     std::chrono::milliseconds expires;
     GroupOrder groupOrder;
     std::optional<AbsoluteLocation> largest;
-    Parameters params;
+    RelayParameters params;
+    moq::Properties properties;
 };
 
 struct UnSubscribe
@@ -648,23 +423,15 @@ struct UnSubscribe
     uint64_t requestId;
 };
 
-enum class FetchType : uint64_t {
-    Standalone = 0x1,
-    RelativeJoining = 0x2,
-    AbsoluteJoining = 0x3,
-};
-
-struct FetchStandalone
+struct FetchRange
 {
     FullTrackName fullTrackName;
     AbsoluteLocation startLocation;
     AbsoluteLocation endLocation;
-};
-
-struct FetchJoining
-{
-    uint64_t joiningRequestId{0};
-    uint64_t joiningStart{0};
+    std::optional<moq::LocationFilter> filter;
+    moq::Filters filters;
+    std::optional<uint64_t> fillSubscription;
+    std::optional<uint64_t> timeout;
 };
 
 struct Fetch
@@ -672,10 +439,7 @@ struct Fetch
     uint64_t requestId{0};
     uint8_t subscriberPriority{128};
     GroupOrder groupOrder{GroupOrder::Default};
-    FetchType fetchType{FetchType::Standalone};
-    std::optional<FetchStandalone> standalone;
-    std::optional<FetchJoining> joining;
-    Parameters params;
+    FetchRange range;
 };
 
 struct FetchOk
@@ -684,7 +448,7 @@ struct FetchOk
     GroupOrder groupOrder{GroupOrder::OldestFirst};
     bool endOfTrack{false};
     AbsoluteLocation endLocation;
-    Parameters params;
+    moq::Properties properties;
 };
 
 struct FetchCancel
@@ -703,66 +467,25 @@ enum class ObjectStatus : uint64_t {
 enum class SubgroupIDFormat : uint8_t { Present, Zero, FirstObject };
 struct SubgroupOptions
 {
-    bool hasExtensions{false};
+    bool hasProperties{false};
     SubgroupIDFormat subgroupIdFormat{SubgroupIDFormat::Present};
     bool hasEndOfGroup{false};
     bool priorityPresent{true};
 };
 
-struct Extension
-{
-    // Even type => holds value in intValue
-    // Odd type => holds value in arrayValue
-    uint64_t type;
-    uint64_t intValue;
-    std::vector<uint8_t> arrayValue;
-};
-
-class Extensions {
-public:
-    std::vector<Extension> mutableExtensions_;
-    std::vector<Extension> immutableExtensions_;
-    bool empty() const
-    {
-        return mutableExtensions_.empty() && immutableExtensions_.empty();
-    }
-};
-
-// struct ObjectHeader
-// {
-//     ObjectHeader() = default;
-//     uint64_t group;
-//     uint64_t subgroup{0};  // meaningless for Datagram
-//     uint64_t id;
-//     std::optional<uint8_t> priority{128};
-//     ObjectStatus status{ObjectStatus::NORMAL};
-//     Extensions extensions;
-//     std::optional<uint64_t> length{std::nullopt};
-// };
-
-// struct SubgroupHeader
-// {
-//     TrackAlias trackAlias;
-//     ObjectHeader objectHeader;
-// };
-
 struct SubgroupObjectHeader
 {
     uint64_t objectIdDelta;
     uint64_t objectId;
-    std::optional<uint64_t> extentionLength;
-    Extensions extensions;
     uint64_t payloadLength;
     uint64_t left;
     std::optional<ObjectStatus> objectStatus;
-    // Relay-only; not serialized on the wire.
+    moq::Properties properties;
     std::string logString() const
     {
         std::stringstream ss;
         ss << "objectId:" << objectId;
-        if (extentionLength.has_value())
-            ss << ",extentionLength:" << extentionLength.value();
-        ss << ",Extensions size:" << extensions.mutableExtensions_.size() + extensions.immutableExtensions_.size();
+        ss << ",properties:" << properties.size();
         ss << ",payloadLength:" << payloadLength;
         if (objectStatus.has_value()) {
             ss << ",objectStatus:" << (uint64_t)objectStatus.value();
@@ -778,6 +501,9 @@ struct SubgroupHeader
     uint64_t groupId;
     uint64_t subGroupId;  // Already known to be a subgroup.
     std::optional<uint64_t> priority;
+    moq::DeliveryTimeouts firstObject;
+    moq::Clock::time_point receivedAt{};
+    moq::Clock::time_point deadline = moq::Clock::time_point::max();
     std::string logString() const
     {
         std::stringstream ss;
@@ -792,9 +518,12 @@ struct DatagramObjectHeader
     uint64_t groupId;
     uint64_t objectId;
     std::optional<uint64_t> priority{128};
-    Extensions extensions;
     ObjectStatus objectStatus{ObjectStatus::NORMAL};
     std::optional<uint64_t> length = 0;
+    moq::Properties properties;
+    bool endOfGroup = false;
+    moq::Clock::time_point receivedAt{};
+    moq::Clock::time_point deadline = moq::Clock::time_point::max();
     std::string logString() const
     {
         std::stringstream ss;
@@ -809,10 +538,12 @@ struct FetchObjectHeader
     uint64_t subGroupId{0};
     uint64_t objectId{0};
     uint8_t priority{128};
-    Extensions extensions;
     uint64_t payloadLength{0};
     uint64_t left{0};
     std::optional<ObjectStatus> objectStatus;
+    uint64_t flags = 0;
+    moq::Properties properties;
+    std::vector<uint8_t> wireHeader;
 };
 
 struct SubscribeRange
@@ -825,7 +556,7 @@ struct PublishNamespace
 {
     uint64_t requestId;
     TrackNamespace trackNamespace;
-    Parameters params;
+    RelayParameters params;
 };
 
 struct PublishNamespaceDone
@@ -833,18 +564,14 @@ struct PublishNamespaceDone
     TrackNamespace trackNamespace;
 };
 
-struct PublishNamespaceCancel
-{
-    TrackNamespace trackNamespace;
-    RequestErrorCode errorCode;
-    std::string reasonPhrase;
-};
-
 struct SubscribeNamespace
 {
     uint64_t requestId;
     TrackNamespace trackNamespacePrefix;
-    Parameters params;
+    RelayParameters params;
+    bool discoveryOnly = false;
+    bool forward = true;
+    moq::Filters filters;
 };
 
 struct UnSubscribeNamespace
@@ -862,7 +589,13 @@ struct SubscribeUpdate
     std::optional<uint64_t> endGroup;
     uint8_t priority{128};
     std::optional<bool> forward;
-    Parameters params;
+    moq::Filters filters;
+    bool changeFilters = false;
+    std::optional<uint8_t> subscriberPriority;
+    std::optional<moq::LocationFilter> filter;
+    std::optional<uint64_t> newGroup;
+    std::optional<moq::Fill> fill;
+    moq::DeliveryTimeouts timeouts;
 };
 
 struct RequestOk
@@ -873,16 +606,6 @@ struct RequestOk
 using SubscribeNamespaceOk = RequestOk;
 using PublishNamespaceOk = RequestOk;
 
-struct MaxRequestId
-{
-    uint64_t requestId{0};
-};
-
-struct RequestsBlocked
-{
-    uint64_t maxRequestId{0};
-};
-
 struct RequestError
 {
     uint64_t requestId;
@@ -890,13 +613,10 @@ struct RequestError
     std::string reasonPhrase;
 };
 
-using SubscribeError = RequestError;
-using PublishError = RequestError;
-using SubscribeNamespaceError = RequestError;
-using PublishNamespaceError = RequestError;
 struct GoAway
 {
-    std::string newSessionUri;  // Empty in the current implementation.
+    std::string newSessionUri;
+    uint64_t timeoutMs = 0;
 };
 
 #endif

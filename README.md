@@ -1,13 +1,11 @@
 # xRelay
 
-> **Development branch (P2).** Native QUIC uses `moqt-22` for SETUP and independent request streams. Requests currently return `NOT_SUPPORTED`. Native object forwarding and the QUIC ↔ WebSocket demo are unavailable on this branch. WebTransport and WS/WSS still use draft-14. The draft-14 examples below apply to `main`.
-
 English | [简体中文](README.zh-CN.md)
 
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-blue)](docs/Build.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-xRelay is a [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-14) relay. A publisher can send a video track over native QUIC and a subscriber can receive that same track through xRelay’s WebSocket adapter. [Try the live QUIC ↔ WebSocket data track demo](docs/GettingStarted.md#live-data-track-demo)
+xRelay is a [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22) relay. A publisher can send a video track over native QUIC and a subscriber can receive that same track through xRelay’s WebSocket adapter. [Try the live QUIC ↔ WebSocket data track demo](docs/GettingStarted.md#live-data-track-demo)
 
 Built with C++17 and [xquic](https://github.com/alibaba/xquic), xRelay accepts native QUIC, WebTransport and WS/WSS connections.
 
@@ -19,7 +17,7 @@ Built with C++17 and [xquic](https://github.com/alibaba/xquic), xRelay accepts n
 - **Discover and fetch.** Follow a namespace prefix to discover existing and newly published tracks. Use Fetch to request a range of objects from a connected publisher.
 - **Exchange application messages.** Alongside media, the xRelay BIDI extension supports unicast and broadcast between clients that have opened the same named channel in a room.
 
-xRelay implements a subset of MoQ Transport draft-14. Over native QUIC, interoperability tests cover control messages with Cloudflare’s `moq-rs`, `aiomoqt` and Meta’s `moxygen`, and object forwarding with the OpenMOQ test suite.
+xRelay implements a subset of MoQ Transport draft-22. The independent aiomoqt client tests setup, namespace discovery, publish/subscribe and object delivery over native QUIC and WebTransport. WS/WSS uses the xRelay WebSocket adapter.
 
 ## Architecture
 
@@ -29,7 +27,6 @@ Transport workers decode MoQ control messages and media objects. QService delive
 
 ## Roadmap
 
-- **MoQ Transport draft-22.** Upgrade the protocol and verify session setup, publish/subscribe, and object forwarding with independent MoQ clients.
 - **Ready-to-run container images.** Publish versioned xRelay runtime images to GitHub Container Registry (GHCR) so users can start xRelay directly with Docker.
 - **Performance benchmarks.** Publish reproducible benchmarks for object forwarding throughput and resource usage as the number of subscribers grows.
 - **Large-scale relay networking.** Discover source relays through a shared control plane and forward MoQ objects between xRelay nodes.

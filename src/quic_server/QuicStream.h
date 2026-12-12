@@ -89,19 +89,23 @@ public:
         markCloseInitiated();
         closed_.store(true, std::memory_order_release);
         if (auto* stream = std::exchange(wtBidiStream_, nullptr)) {
-            xqc_wt_bidistream_stop_sending(stream, 0);
-            xqc_wt_bidistream_reset(stream, 0);
+            xqc_wt_bidistream_stop_sending(stream, resetCode_);
+            xqc_wt_bidistream_reset(stream, resetCode_);
         }
         else if (auto* stream = std::exchange(wtUniStream_, nullptr)) {
             if (createDir_ == CreateDir::Passive) {
                 xqc_wt_unistream_stop_sending(stream, 0);
             }
             else {
-                xqc_wt_unistream_reset(stream, 0);
+                xqc_wt_unistream_reset(stream, resetCode_);
             }
         }
         else if (auto* stream = std::exchange(stream_, nullptr)) {
-            xqc_stream_close(stream);
+            if (resetCode_)
+                xqc_stream_reset(stream, resetCode_);
+            // reset() only closes the send direction. Also stop reads on a request stream.
+            if (!resetCode_ || getStreamType() == MCBidiStream)
+                xqc_stream_close(stream);
         }
     }
 

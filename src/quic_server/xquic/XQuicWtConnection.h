@@ -91,14 +91,18 @@ public:
 
     void close() override
     {
+        closeWithError(0);
+    }
+    void closeWithError(uint16_t code) override
+    {
         if (isClosed()) {
             return;
         }
         if (getReactor() && !getReactor()->isOnReactorThread()) {
-            runInReactor([this]() { doCloseConn(); });
+            runInReactor([this, code]() { doCloseConn(code); });
             return;
         }
-        doCloseConn();
+        doCloseConn(code);
     }
 
     bool isClosed() override
@@ -149,10 +153,10 @@ private:
         return true;
     }
 
-    void doCloseConn()
+    void doCloseConn(uint16_t code)
     {
         if (!closed_.exchange(true, std::memory_order_acq_rel)) {
-            xqc_wt_session_close_with_error(session_, 0, nullptr, 0);
+            xqc_wt_session_close_with_error(session_, code, nullptr, 0);
         }
     }
 

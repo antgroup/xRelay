@@ -25,27 +25,6 @@ public:
         return 0;
     }
     virtual void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) {}
-    virtual void onClientSetup(uint64_t conn, StreamId stream, const ClientSetup&, bool beforeSetup) {}
-    virtual void onServerSetup(uint64_t conn, StreamId stream, const ServerSetup&, bool beforeSetup) {}
-    virtual void onPublishNamespace(uint64_t conn, StreamId stream, const PublishNamespace&, bool beforeSetup) {}
-    virtual void onPublishNamespaceDone(uint64_t conn, StreamId stream, const PublishNamespaceDone&, bool beforeSetup) {}
-    virtual void onPublish(uint64_t conn, StreamId stream, const Publish&, bool beforeSetup) {}
-    virtual void onPublishOk(uint64_t conn, StreamId stream, const PublishOk&, bool beforeSetup) {}
-    virtual void onPublishDone(uint64_t conn, StreamId stream, const PublishDone&, bool beforeSetup) {}
-    virtual void onSubscribe(uint64_t conn, StreamId stream, const Subscribe&, bool beforeSetup) {}
-    virtual void onSubscribeUpdate(uint64_t conn, StreamId stream, const SubscribeUpdate&, bool beforeSetup) {}
-    virtual void onSubscribeNamespace(uint64_t conn, StreamId stream, const SubscribeNamespace&, bool beforeSetup) {}
-    virtual void onSubscribeOk(uint64_t conn, StreamId stream, const SubscribeOk&, bool beforeSetup) {}
-    virtual void onFetch(uint64_t conn, StreamId stream, const Fetch&, bool beforeSetup) {}
-    virtual void onFetchOk(uint64_t conn, StreamId stream, const FetchOk&, bool beforeSetup) {}
-    virtual void onFetchCancel(uint64_t conn, StreamId stream, const FetchCancel&, bool beforeSetup) {}
-    virtual void onSubscribeNamespaceOk(uint64_t conn, StreamId stream, const SubscribeNamespaceOk&, bool beforeSetup) {}
-    virtual void onUnSubscribe(uint64_t conn, StreamId stream, const UnSubscribe&, bool beforeSetup) {}
-    virtual void onUnSubscribeNamespace(uint64_t conn, StreamId stream, const UnSubscribeNamespace&, bool beforeSetup) {}
-    virtual void onGoAway(uint64_t conn, StreamId stream, const GoAway&, bool beforeSetup) {}
-    virtual void onMaxRequestId(uint64_t conn, StreamId stream, const MaxRequestId&, bool beforeSetup) {}
-    virtual void onRequestsBlocked(uint64_t conn, StreamId stream, const RequestsBlocked&, bool beforeSetup) {}
-    virtual void onRequestError(uint64_t conn, StreamId stream, const RequestError&, bool beforeSetup, MoqMsgType) {}
     virtual void onSubgroupBegin(uint64_t conn,
                                  StreamId stream,
                                  const SubgroupHeader& subgroup,
@@ -288,6 +267,8 @@ public:
     virtual void closeConnection(uint64_t connId, uint16_t closeCode = 1000) = 0;
     virtual bool isConnectionClosed(uint64_t connId) = 0;
     virtual void setSessionReady(uint64_t connId) = 0;
+    virtual void expireSubgroup(uint64_t connId, const SubgroupHeader& subgroup) = 0;
+    virtual void setFetchDescending(uint64_t connId, uint64_t request, bool enabled) = 0;
     virtual void bindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publication) = 0;
     virtual void unbindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publication) = 0;
     virtual void scanIdleStreams(uint64_t connId) = 0;
@@ -301,13 +282,13 @@ public:
     virtual ssize_t relayFetchObjectHeader(uint64_t conn, uint64_t requestId, const FetchObjectHeader& object) = 0;
     virtual ssize_t relayFetchObjectPayload(uint64_t conn, uint64_t requestId, const uint8_t* data, size_t size, bool fin) = 0;
     virtual ssize_t relayFetchStreamEnd(uint64_t conn, uint64_t requestId) = 0;
-    virtual void relayFetchAbort(uint64_t conn, uint64_t requestId) = 0;
+    virtual void relayFetchAbort(uint64_t conn, uint64_t requestId, uint64_t reason) = 0;
     virtual std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) = 0;
     virtual void releaseSubgroups(uint64_t id, uint64_t alias) = 0;
     virtual ssize_t sendStream(uint64_t connId, StreamId streamId, const uint8_t* data, size_t size, bool end) = 0;
     // Return a reserved ID once admitted. The transport opens it in queue order.
     virtual StreamId openStream(uint64_t connId, MCStreamType type) = 0;
-    virtual void closeStream(uint64_t connId, StreamId streamId) = 0;
+    virtual void closeStream(uint64_t connId, StreamId streamId, uint64_t reason = 0) = 0;
     virtual DatagramId sendDataGram(uint64_t connId, const uint8_t* data, size_t size) = 0;
     virtual bool canCreateNewOutgoingStream(uint64_t connId, MCStreamType type) = 0;
 

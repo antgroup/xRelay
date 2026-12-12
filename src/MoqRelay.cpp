@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "MoqRelay.h"
 #include "MoqUtil.h"
+#include <algorithm>
 #include <chrono>
 
 MoqRelay::MoqRelay(const RelayConfig& config) : config_(config)
@@ -60,7 +61,31 @@ RequestErrorCode MoqRelay::onPublishNamespace(MoqSession* session, const Publish
     if (!session || !session->hasConnection() || !session->isSetupOk()) {
         return RequestErrorCode::CANCELLED;
     }
-    return namespaceManager_.addNamespacePublisher(publishNamespace, session);
+    auto result = namespaceManager_.addNamespacePublisher(publishNamespace, session);
+    if (result != RequestErrorCode::NO_ERROR)
+        return result;
+    for (auto& [name, pending] : pendingSubscriptions_) {
+        if (!name.trackNamespace.startsWith(publishNamespace.trackNamespace) || pending.upstreams.count(session))
+            continue;
+        auto track = namespaceManager_.findTrack(name);
+        if (!track)
+            continue;
+        const auto publishers = namespaceManager_.queryNamespacePublishers(name.trackNamespace);
+        if (std::find(publishers.begin(), publishers.end(), session) == publishers.end())
+            continue;
+        Subscribe upstream{};
+        upstream.fullTrackName = name;
+        upstream.locType = LocationType::LargestObject;
+        upstream.groupOrder = GroupOrder::Default;
+        bool waiting = false;
+        for (const auto& sub : track->subscribers_) {
+            waiting |= sub.waitingForPublisher;
+            upstream.newGroup = std::max(upstream.newGroup, sub.newGroup);
+        }
+        if (waiting && session->sendSubscribe(std::move(upstream)))
+            pending.upstreams.insert(session);
+    }
+    return result;
 }
 
 void MoqRelay::onPublishNamespaceDone(MoqSession* session, const TrackNamespace& trackNamespace, uint64_t requestId)
@@ -73,9 +98,6 @@ void MoqRelay::onPublishNamespaceDone(MoqSession* session, const TrackNamespace&
                      requestId, session->logPreffix_);
     }
 }
-
-void MoqRelay::onSubscribeNamespaceOk(MoqSession*, const SubscribeNamespace&) {}
-void MoqRelay::onSubscribeNamespaceError(MoqSession*, const RequestError&, const TrackNamespace&) {}
 
 void MoqRelay::onConnectionCreate(uint64_t connId, ConnectionType type)
 {
@@ -109,8 +131,7 @@ void MoqRelay::onConnectionCreate(uint64_t connId, ConnectionType type)
     }
 
     session->status_ = MoqSession::SessionStatusConnected;
-    if (type == ConnectionType::Quic)
-        session->sendSetup();
+    session->sendSetup();
     MOQ_LOG_INFO("[Relay][onConnectionCreate] connected session:{}", session->logPreffix_);
 }
 
@@ -163,6 +184,7 @@ void MoqRelay::clearTrack(MoqSession* session)
     SubscriberRemoveEvent subscriberRemoveEvent(SubscriberRemoveReason::SessionClosed);
     for (auto item : sub) {
         namespaceManager_.removeSubscribers(item.second.fullTrackName, SubscriberFilter::byRequest(session, item.first), subscriberRemoveEvent);
+        prunePendingSubscription(item.second.fullTrackName);
     }
     for (auto item : pub) {
         PublishDone publishDone;
@@ -225,34 +247,43 @@ void MoqRelay::onFetch(MoqSession* session, const Fetch& fetch)
         error.requestId = requestId;
         error.errorCode = code;
         error.reasonPhrase = reason;
-        session->sendRequestError(error, MoqMsgType::FETCH_ERROR);
+        session->sendRequestError(error);
     };
 
-    if (fetch.fetchType != FetchType::Standalone || !fetch.standalone.has_value()) {
-        sendError(RequestErrorCode::NOT_SUPPORTED, "only standalone FETCH is supported");
-        return;
-    }
-
-    const FetchStandalone& standalone = *fetch.standalone;
-    if (standalone.fullTrackName.trackNamespace.empty() || standalone.fullTrackName.trackName.empty()) {
+    const auto& range = fetch.range;
+    if (range.fullTrackName.trackNamespace.empty() || range.fullTrackName.trackName.empty()) {
         sendError(RequestErrorCode::INVALID_RANGE, "FETCH full track name is empty");
         return;
     }
-    if (standalone.startLocation.group > standalone.endLocation.group ||
-        (standalone.startLocation.group == standalone.endLocation.group && standalone.startLocation.object > standalone.endLocation.object)) {
+    if (range.startLocation.group > range.endLocation.group ||
+        (range.startLocation.group == range.endLocation.group && range.startLocation.object > range.endLocation.object)) {
         sendError(RequestErrorCode::INVALID_RANGE, "FETCH start is after end");
         return;
     }
 
-    const FullTrackName& fullTrackName = standalone.fullTrackName;
-    if (!namespaceManager_.queryPublisher(fullTrackName)) {
+    const FullTrackName& fullTrackName = range.fullTrackName;
+    auto* publisher = namespaceManager_.queryPublisher(fullTrackName);
+    if (!publisher)
+        publisher = namespaceManager_.queryNamespacePublisher(fullTrackName.trackNamespace);
+    if (!publisher) {
         sendError(RequestErrorCode::TRACK_NOT_EXIST, "Fetch publisher not found on this Relay");
         return;
     }
-    if (!namespaceManager_.addTrackFetcher(fetch, session)) {
+    if (!namespaceManager_.addTrackFetcher(fetch, session, publisher)) {
         sendError(RequestErrorCode::INTERNAL_ERROR, "failed to add TrackFetcher");
         return;
     }
+}
+
+void MoqRelay::onFetchTrackEmpty(const std::shared_ptr<Track>& track)
+{
+    namespaceManager_.pruneTrackIfEmpty({track->trackNamespace_, track->trackId_}, track);
+}
+
+bool MoqRelay::onFetchPriority(MoqSession* session, const FullTrackName& name, uint64_t id, uint8_t priority)
+{
+    auto track = namespaceManager_.findTrack(name);
+    return track && track->updateFetchPriority(session, id, priority);
 }
 
 void MoqRelay::onFetchOk(MoqSession* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk)
@@ -280,6 +311,19 @@ void MoqRelay::onFetchCancel(MoqSession* session, const FullTrackName& fullTrack
     }
 }
 
+void MoqRelay::prunePendingSubscription(const FullTrackName& name)
+{
+    auto pending = pendingSubscriptions_.find(name);
+    if (pending == pendingSubscriptions_.end())
+        return;
+    auto track = namespaceManager_.findTrack(name);
+    if (track && !track->publisher_.session && !track->subscribers_.empty())
+        return;
+    for (auto* upstream : pending->second.upstreams)
+        upstream->cancelPendingSubscribe(name);
+    pendingSubscriptions_.erase(pending);
+}
+
 RequestErrorCode MoqRelay::onUnSubscribe(MoqSession* session, const FullTrackName& fullTrackName, uint64_t requestId)
 {
     MOQ_LOG_INFO("[Relay][onUnSubscribe] ftn:{}, session:{}", fullTrackName.describe(), session->logPreffix_);
@@ -289,7 +333,57 @@ RequestErrorCode MoqRelay::onUnSubscribe(MoqSession* session, const FullTrackNam
     }
     SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
     namespaceManager_.removeSubscribers(fullTrackName, SubscriberFilter::byRequest(session, requestId), event);
+    prunePendingSubscription(fullTrackName);
     return RequestErrorCode::NO_ERROR;
+}
+
+void MoqRelay::onRequestGoAway(MoqSession* session, const FullTrackName& name, uint64_t id, uint64_t timeoutMs)
+{
+    auto track = namespaceManager_.findTrack(name);
+    if (!track)
+        return;
+    if (auto pub = session->getPubTrack().find(id); pub != session->getPubTrack().end()) {
+        if (track->publisher_.session != session || track->publisher_.requestId != id)
+            return;
+        if (!pub->second.passive) {
+            Subscribe next{};
+            next.fullTrackName = name;
+            next.forward = track->publisher_.forward;
+            next.groupOrder = pub->second.groupOrder;
+            next.priority = track->publisher_.priority;
+            next.newGroup = track->publisher_.outstandingGroup;
+            if (!session->sendSubscribe(std::move(next), id))
+                session->onPublishDone({id, PublishDoneStatusCode::GOING_AWAY});
+            return;
+        }
+        // The publisher owns its PUBLISH request. Drain only subscribers of this track.
+        std::vector<std::pair<MoqSession*, uint64_t>> targets;
+        for (const auto& sub : track->subscribers_)
+            if (sub.haveSentSubOk || sub.isNamespaceSubscribe)
+                targets.emplace_back(sub.session, sub.requestId);
+        for (const auto& [peer, request] : targets)
+            peer->sendRequestGoAway(request, GoAway{"", timeoutMs});
+        return;
+    }
+    if (session->getSubTrack().count(id)) {
+        Publish offer;
+        offer.fullTrackName = name;
+        offer.trackAlias = track->alias_;
+        offer.properties = track->publisher_.properties;
+        offer.largest = track->publisher_.largest;
+        track->getPublishParamsCache(offer.params);
+        session->onUnSubscribe({id});
+        session->sendPublish(std::move(offer));
+        return;
+    }
+    track->migrateFetch(session, id, timeoutMs);
+}
+
+void MoqRelay::onPublisherLocation(MoqSession* session, const FullTrackName& name, uint64_t requestId, AbsoluteLocation location)
+{
+    auto track = namespaceManager_.findTrack(name);
+    if (track && track->publisher_.session == session && track->publisher_.requestId == requestId)
+        track->publisher_.updateLargest(location);
 }
 
 void MoqRelay::onSubscribeUpdate(MoqSession* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate)
@@ -300,9 +394,29 @@ void MoqRelay::onSubscribeUpdate(MoqSession* session, const FullTrackName& fullT
     }
 }
 
-std::shared_ptr<MediaCallback> MoqRelay::onSubscribeOk(MoqSession* session, const SubscribeOk& subscribeOk, const Subscribe& subscribe)
+std::shared_ptr<MediaCallback>
+MoqRelay::onSubscribeOk(MoqSession* session, const SubscribeOk& subscribeOk, const Subscribe& subscribe, std::optional<uint64_t> replaces)
 {
     const FullTrackName& fullTrackName = subscribe.fullTrackName;
+    if (replaces) {
+        auto track = namespaceManager_.findTrack(fullTrackName);
+        if (!track || track->publisher_.session != session || track->publisher_.requestId != *replaces)
+            return nullptr;
+        // A new upstream request for the same publication must preserve downstream subscriptions.
+        session->clearMediaObs(track->alias_, *replaces);
+        session->getPubTrack().erase(*replaces);
+        track->alias_ = subscribeOk.trackAlias;
+        track->publisher_.requestId = subscribeOk.requestId;
+        if (subscribeOk.largest)
+            track->publisher_.updateLargest(*subscribeOk.largest);
+        track->publisher_.forward = subscribe.forward;
+        track->notifyPublisherForward();
+        return track;
+    }
+    // Multiple namespace owners may respond. Only the first live candidate wins.
+    const auto pending = pendingSubscriptions_.find(fullTrackName);
+    if (pending == pendingSubscriptions_.end() || !pending->second.upstreams.count(session))
+        return nullptr;
     MOQ_LOG_INFO("[Relay][onSubscribeOk] ftn:{}, session:{}", fullTrackName.describe(), session->logPreffix_);
     MOQ_LOG_DEBUG("[TRACE][SUB_OK->SET_PUB] session={} ftn:{} alias={} — SubscribeOk binds local publisher", session->logPreffix_,
                   fullTrackName.describe(), subscribeOk.trackAlias.value);
@@ -314,6 +428,7 @@ std::shared_ptr<MediaCallback> MoqRelay::onSubscribeOk(MoqSession* session, cons
     publish.largest = subscribeOk.largest;
     publish.forward = subscribe.forward;
     publish.params = subscribeOk.params;
+    publish.properties = subscribeOk.properties;
     const std::string pubNamespace = fullTrackName.trackNamespace.describe();
     const uint64_t seqTimestamp = MoqUtil::extractSeqTimestamp(subscribeOk.params).value_or(MoqUtil::currentTimeMillis());
     const SubscribeRange range = MoqUtil::toSubscribeRange(subscribe, subscribeOk.largest);
@@ -326,7 +441,8 @@ std::shared_ptr<MediaCallback> MoqRelay::onSubscribeOk(MoqSession* session, cons
     publisherExtInfo.forward = subscribe.forward;
     auto track = namespaceManager_.setTrackPublisher(publish, session, publisherExtInfo);
     if (track) {
-        pendingSubscriptions_.erase(fullTrackName);
+        prunePendingSubscription(fullTrackName);
+        track->publisher_.outstandingGroup = subscribe.newGroup;
         track->notifyPublisherForward();
     }
     else {
@@ -345,15 +461,29 @@ void MoqRelay::onSubscribeError(MoqSession* session, const FullTrackName& fullTr
         return;
 
     const auto result = pending->second.timedOut ? RequestErrorCode::TIMEOUT : error;
-    pendingSubscriptions_.erase(pending);
+    pending->second.timedOut = false;
     namespaceManager_.rejectPendingSubscribers(fullTrackName, result);
+    prunePendingSubscription(fullTrackName);
 }
 
-RequestErrorCode MoqRelay::onUnSubscribeNamespace(MoqSession* session, const TrackNamespace& trackNamespace)
+std::optional<moq::RequestOk> MoqRelay::trackStatus(const FullTrackName& name)
+{
+    auto track = namespaceManager_.findTrack(name);
+    if (!track || !track->publisher_.session)
+        return std::nullopt;
+    moq::RequestOk ok;
+    ok.properties = track->publisher_.properties;
+    if (track->publisher_.largest)
+        ok.parameters.push_back({moq::ParameterType::LARGEST_OBJECT, *track->publisher_.largest});
+    return ok;
+}
+
+RequestErrorCode MoqRelay::onUnSubscribeNamespace(MoqSession* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId)
 {
     MOQ_LOG_INFO("[Relay][onUnSubscribeNamespace] ns:{}, session:{}", trackNamespace.describe(), session->logPreffix_);
     SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
-    namespaceManager_.removeSubscribers({trackNamespace, ""}, SubscriberFilter::bySession(session), event);
+    namespaceManager_.removeSubscribers({trackNamespace, ""},
+                                        requestId ? SubscriberFilter::byRequest(session, *requestId) : SubscriberFilter::bySession(session), event);
     return RequestErrorCode::NO_ERROR;
 }
 
@@ -385,6 +515,7 @@ void MoqRelay::onPublish(MoqSession* session, const Publish& publish)
     auto track = namespaceManager_.setTrackPublisher(publish, session, publisherExtInfo);
     session->onPublishRestore(publish, track ? RequestErrorCode::NO_ERROR : RequestErrorCode::UNINTERESTED, track);
     if (track) {
+        prunePendingSubscription(publish.fullTrackName);
         track->notifyPublisherForward();
     }
 }
@@ -399,7 +530,7 @@ void MoqRelay::onSubscribe(MoqSession* session, const Subscribe& subscribe)
     MoqSession* trackPublisher = namespaceManager_.queryPublisher(subscribe.fullTrackName);
     const std::vector<MoqSession*> namespacePublishers =
         trackPublisher ? std::vector<MoqSession*>{} : namespaceManager_.queryNamespacePublishers(subscribe.fullTrackName.trackNamespace);
-    if (!trackPublisher && namespacePublishers.empty() && !pendingSubscriptions_.count(subscribe.fullTrackName)) {
+    if (!trackPublisher && namespacePublishers.empty() && !subscribe.rendezvousTimeoutMs) {
         session->onSubscribeRestore(subscribe, RequestErrorCode::TRACK_NOT_EXIST);
         return;
     }
@@ -418,10 +549,10 @@ void MoqRelay::onSubscribe(MoqSession* session, const Subscribe& subscribe)
             if (namespacePublisher->sendSubscribe(std::move(upstreamSubscribe)))
                 pending.upstreams.insert(namespacePublisher);
         }
-        if (pending.upstreams.empty()) {
-            pendingSubscriptions_.erase(subscribe.fullTrackName);
+        if (pending.upstreams.empty() && !subscribe.rendezvousTimeoutMs) {
             SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
             namespaceManager_.removeSubscribers(subscribe.fullTrackName, SubscriberFilter::byRequest(session, subscribe.requestId), event);
+            prunePendingSubscription(subscribe.fullTrackName);
             session->onSubscribeRestore(subscribe, RequestErrorCode::TRACK_NOT_EXIST);
             return;
         }
@@ -443,7 +574,10 @@ void MoqRelay::onSubscribeNamespace(MoqSession* session, const SubscribeNamespac
         return;
     }
     session->onSubscribeNamespaceRestore(subscribeNamespace, RequestErrorCode::NO_ERROR);
-    namespaceManager_.publishExistingTracksToSubscriber(subscribeNamespace.trackNamespacePrefix, session);
+    if (subscribeNamespace.discoveryOnly)
+        namespaceManager_.sendExistingNamespaces(subscribeNamespace.trackNamespacePrefix, session, subscribeNamespace.requestId);
+    else
+        namespaceManager_.publishExistingTracksToSubscriber(subscribeNamespace.trackNamespacePrefix, session, subscribeNamespace.forward);
 }
 
 void MoqRelay::onPublishOk(MoqSession* session, const Publish& publish, const PublishOk& publishOk)
@@ -455,6 +589,7 @@ void MoqRelay::onPublishOk(MoqSession* session, const Publish& publish, const Pu
     Subscribe subscribe;
     subscribe.fullTrackName = fullTrackName;
     subscribe.requestId = publishOk.requestId;
+    subscribe.filters = publish.filters;
     subscribe.priority = publishOk.subscriberPriority;
     subscribe.groupOrder = publishOk.groupOrder;
     subscribe.forward = publishOk.forward;
@@ -484,123 +619,10 @@ std::shared_ptr<MoqSession> MoqRelay::sessionFor(uint64_t conn) const
     return it == connMap_.end() ? nullptr : it->second;
 }
 
-template <typename Message, typename Handler>
-void MoqRelay::handleSignal(uint64_t conn, StreamId stream, const Message& message, bool beforeSetup, Handler handler)
-{
-    if (auto session = sessionFor(conn); session && session->acceptSignal(stream, beforeSetup))
-        (session.get()->*handler)(message);
-}
-
 void MoqRelay::onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t)
 {
     if (auto session = sessionFor(conn))
         session->handleMoqMessage(stream, message);
-}
-
-void MoqRelay::onClientSetup(uint64_t conn, StreamId stream, const ClientSetup& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onClientSetup);
-}
-
-void MoqRelay::onServerSetup(uint64_t conn, StreamId stream, const ServerSetup& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onServerSetup);
-}
-
-void MoqRelay::onPublishNamespace(uint64_t conn, StreamId stream, const PublishNamespace& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onPublishNamespace);
-}
-
-void MoqRelay::onPublishNamespaceDone(uint64_t conn, StreamId stream, const PublishNamespaceDone& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onPublishNamespaceDone);
-}
-
-void MoqRelay::onPublish(uint64_t conn, StreamId stream, const Publish& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onPublish);
-}
-
-void MoqRelay::onPublishOk(uint64_t conn, StreamId stream, const PublishOk& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onPublishOk);
-}
-
-void MoqRelay::onPublishDone(uint64_t conn, StreamId stream, const PublishDone& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onPublishDone);
-}
-
-void MoqRelay::onSubscribe(uint64_t conn, StreamId stream, const Subscribe& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onSubscribe);
-}
-
-void MoqRelay::onSubscribeUpdate(uint64_t conn, StreamId stream, const SubscribeUpdate& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onSubscribeUpdate);
-}
-
-void MoqRelay::onSubscribeNamespace(uint64_t conn, StreamId stream, const SubscribeNamespace& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onSubscribeNamespace);
-}
-
-void MoqRelay::onSubscribeOk(uint64_t conn, StreamId stream, const SubscribeOk& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onSubscribeOk);
-}
-
-void MoqRelay::onFetch(uint64_t conn, StreamId stream, const Fetch& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onFetch);
-}
-
-void MoqRelay::onFetchOk(uint64_t conn, StreamId stream, const FetchOk& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onFetchOk);
-}
-
-void MoqRelay::onFetchCancel(uint64_t conn, StreamId stream, const FetchCancel& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onFetchCancel);
-}
-
-void MoqRelay::onSubscribeNamespaceOk(uint64_t conn, StreamId stream, const SubscribeNamespaceOk& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onSubscribeNamespaceOk);
-}
-
-void MoqRelay::onUnSubscribe(uint64_t conn, StreamId stream, const UnSubscribe& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onUnSubscribe);
-}
-
-void MoqRelay::onUnSubscribeNamespace(uint64_t conn, StreamId stream, const UnSubscribeNamespace& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onUnSubscribeNamespace);
-}
-
-void MoqRelay::onGoAway(uint64_t conn, StreamId stream, const GoAway& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onGoAway);
-}
-
-void MoqRelay::onMaxRequestId(uint64_t conn, StreamId stream, const MaxRequestId& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onMaxRequestId);
-}
-
-void MoqRelay::onRequestsBlocked(uint64_t conn, StreamId stream, const RequestsBlocked& message, bool beforeSetup)
-{
-    handleSignal(conn, stream, message, beforeSetup, &MoqSession::onRequestsBlocked);
-}
-
-void MoqRelay::onRequestError(uint64_t conn, StreamId stream, const RequestError& error, bool beforeSetup, MoqMsgType type)
-{
-    if (auto session = sessionFor(conn); session && session->acceptSignal(stream, beforeSetup))
-        session->onRequestError(error, type);
 }
 
 void MoqRelay::handleMedia(uint64_t conn, StreamId stream, bool beforeSetup, const std::function<void(MoqSession&)>& event)
@@ -725,15 +747,6 @@ void MoqRelay::onProtocolViolation(uint64_t conn, StreamId, bool, const char* re
 {
     if (auto s = sessionFor(conn); s && s->connectionAlive_)
         s->closeConnection(reason, code);
-}
-
-void MoqRelay::onStreamCreate(uint64_t connId, StreamId streamId, MCStreamType type, CreateDir direction, bool beforeSetup)
-{
-    const auto it = connMap_.find(connId);
-    if (it != connMap_.end()) {
-        auto session = it->second;
-        session->handleStreamCreate(streamId, type, direction, beforeSetup);
-    }
 }
 
 void MoqRelay::onStreamOpenFailed(uint64_t connId, StreamId streamId, MCStreamType streamType)

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -48,7 +49,11 @@ struct TrackPublisher
     uint64_t seqTimestamp = 0;
     std::string pubNamespace;
     std::optional<AbsoluteLocation> largest;
-    std::optional<Parameters> cachedParams;
+    std::optional<uint64_t> outstandingGroup;
+    moq::DeliveryTimeouts timeouts;
+    uint8_t defaultPriority = 128;
+    moq::Properties properties;
+    std::optional<RelayParameters> cachedParams;
     std::optional<AbsoluteLocation> start;
     std::optional<uint64_t> endGroup;
     uint8_t priority = 128;
@@ -57,6 +62,8 @@ struct TrackPublisher
     void updateLargest(const AbsoluteLocation& location)
     {
         if (!largest.has_value() || *largest < location) {
+            if (!largest || location.group > largest->group)
+                outstandingGroup.reset();
             largest = location;
         }
     }
@@ -67,7 +74,9 @@ struct TrackPublisher
         haveSendPublishDone = false;
         // Retain the latest publication version watermark to distinguish local publication lifecycles.
         pubNamespace.clear();
+        outstandingGroup.reset();
         largest.reset();
+        properties.clear();
         cachedParams.reset();
         start.reset();
         endGroup.reset();
@@ -96,12 +105,21 @@ struct TrackSubscriber
 {
     MoqSession* session = nullptr;
     uint64_t requestId = 0;
+    moq::Filters filters;
+    GroupOrder order = GroupOrder::Default;
+    moq::DeliveryTimeouts timeouts;
+    std::optional<moq::Fill> initialFill;
+    moq::LocationFilter filter;
+    std::optional<AbsoluteLocation> after;
+    void resolveFilter(const std::optional<AbsoluteLocation>& largest);
+    bool matchesLocation(AbsoluteLocation location) const;
+    bool waitingForPublisher = false;
+    std::optional<uint64_t> newGroup;
+    std::set<std::pair<uint64_t, uint64_t>> delivering;
     bool haveSentSubOk = false;
     bool haveSentSubError = false;      // Whether a subscription error has already been sent.
     bool isNamespaceSubscribe = false;  // Whether this subscription was created by Namespace fanout.
     uint64_t seqTimestamp = 0;
-    std::optional<AbsoluteLocation> start;
-    std::optional<uint64_t> endGroup;
     uint8_t priority = 128;
     bool forward = true;
     std::shared_ptr<std::atomic<uint64_t>> payloadSizeSum = std::make_shared<std::atomic<uint64_t>>(0);
@@ -120,13 +138,15 @@ struct TrackFetcher
     std::optional<uint64_t> publisherRequestId;
     MoqSession* fetcherSession = nullptr;
     uint64_t fetcherRequestId = 0;
-    FetchStandalone range;
+    FetchRange range;
     uint8_t subscriberPriority = 128;
     GroupOrder groupOrder = GroupOrder::Default;
-    Parameters params;
     TrackFetcherState state = TrackFetcherState::WaitingPublisher;
     std::optional<uint64_t> publisherStreamId;
     bool fetcherStreamStarted = false;
+    bool payloadPending = false;
+    bool skipObject = false;
+    std::optional<AbsoluteLocation> lastSent;
     bool publisherStreamEnded = false;
     bool fetcherStreamEnded = false;
 };
@@ -270,12 +290,12 @@ public:
     std::vector<TrackFetcher> fetchers_;        // non-owning sessions, finite Fetch lifetime
     TrackStat stat_;
 
-    void setPublishParamsCache(const Parameters& params)
+    void setPublishParamsCache(const RelayParameters& params)
     {
         publisher_.cachedParams = params;
     }
 
-    bool getPublishParamsCache(Parameters& params) const
+    bool getPublishParamsCache(RelayParameters& params) const
     {
         if (publisher_.cachedParams.has_value()) {
             params = *publisher_.cachedParams;
@@ -304,17 +324,18 @@ public:
                                  bool streamEof) override;
     virtual void onEndOfStream(const SubgroupHeader& subGroupHeader) override;
     virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
-    virtual void onFetchStreamBegin(uint64_t requestId, uint64_t streamId) override;
-    virtual void onFetchObjectHeader(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) override;
-    virtual void onFetchObjectStatus(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) override;
-    virtual void onFetchObjectPayload(uint64_t requestId,
-                                      uint64_t streamId,
-                                      const FetchObjectHeader& objectHeader,
-                                      const uint8_t* payload,
-                                      size_t size,
-                                      bool objectComplete,
-                                      bool streamEof) override;
-    virtual void onFetchStreamEnd(uint64_t requestId, uint64_t streamId) override;
+    void receiveFetchStreamBegin(MoqSession* source, uint64_t requestId, uint64_t streamId);
+    void receiveFetchObjectHeader(MoqSession* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
+    void receiveFetchObjectStatus(MoqSession* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
+    void receiveFetchObjectPayload(MoqSession* source,
+                                   uint64_t requestId,
+                                   uint64_t streamId,
+                                   const FetchObjectHeader& objectHeader,
+                                   const uint8_t* payload,
+                                   size_t size,
+                                   bool objectComplete,
+                                   bool streamEof);
+    void receiveFetchStreamEnd(MoqSession* source, uint64_t requestId, uint64_t streamId);
     void onFetchSendResult(MoqSession* session, uint64_t requestId, bool success);
 
     virtual void onConnectionError() override {}
@@ -324,6 +345,8 @@ public:
     std::optional<bool> subscriberForward() const;
     void notifyPublisherForward();
     bool addFetcher(MoqSession* session, const Fetch& fetch);
+    bool updateFetchPriority(MoqSession* session, uint64_t id, uint8_t priority);
+    void migrateFetch(MoqSession* session, uint64_t requestId, uint64_t timeoutMs);
     void setFetchPublisher(MoqSession* session);
     bool notifyFetchOk(MoqSession* session, const FetchOk& fetchOk);
     size_t removeFetchers(const FetcherFilter& filter, const FetcherRemoveEvent& event);
@@ -335,7 +358,13 @@ public:
     void removePublisher(const PublisherRemoveEvent& event);
 
 private:
-    bool shouldForwardToSubscriber(const TrackSubscriber& subscriber) const;
+    bool shouldForwardToSubscriber(const TrackSubscriber& subscriber,
+                                   AbsoluteLocation location,
+                                   const moq::Properties& properties,
+                                   std::optional<uint64_t> subgroup,
+                                   std::optional<uint64_t> priority) const;
+    void startFill(const TrackSubscriber& subscriber, uint64_t requestId, const moq::Fill& fill);
+    void expireFetch(MoqSession* session, uint64_t requestId);
     bool beginFetcherStream(TrackFetcher& fetcher);
     bool removeFetcherInternal(size_t index, const FetcherRemoveEvent& event);
     bool removeSubscriberInternal(size_t index, const SubscriberRemoveEvent& event);
@@ -361,6 +390,8 @@ struct PublisherFilter
 
 struct NamespaceSubscriber
 {
+    bool discoveryOnly = false;
+    bool forward = true;
     MoqSession* session = nullptr;
     uint64_t requestId = 0;
     bool haveSentSubOk = false;

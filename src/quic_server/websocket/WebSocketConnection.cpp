@@ -370,7 +370,7 @@ void WebSocketConnection::doCloseStream(MStream* value)
         delete raw;
         return;
     }
-    resetStream(stream->getStreamId(), 0);
+    resetStream(stream->getStreamId(), stream->resetCode_);
 }
 
 void WebSocketConnection::resetStream(StreamId id, uint64_t reason)

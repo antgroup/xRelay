@@ -25,13 +25,12 @@ namespace {
 constexpr size_t queueLimit = 16 * 1024 * 1024;
 constexpr size_t taskCharge = 256;
 
-size_t extensionBytes(const Extensions& extensions)
+size_t propertyBytes(const moq::Properties& properties)
 {
-    size_t bytes = 0;
-    for (const auto* list : {&extensions.mutableExtensions_, &extensions.immutableExtensions_}) {
-        bytes += list->size() * sizeof(Extension);
-        for (const auto& entry : *list)
-            bytes += entry.arrayValue.size();
+    size_t bytes = properties.size() * sizeof(moq::KeyValue);
+    for (const auto& property : properties) {
+        if (const auto* value = std::get_if<std::string>(&property.value))
+            bytes += value->size();
     }
     return bytes;
 }
@@ -286,8 +285,13 @@ public:
         auto entry = owner ? owner->find(id) : nullptr;
         if (!entry || entry->closed || entry->closeQueued.exchange(true)) return;
         // Coalesce close and use its lifetime reservation, so a full data queue cannot lose it.
-        auto* task = new std::function<void()>([entry] {
-            if (entry->conn && !entry->closed) entry->conn->close();
+        auto* task = new std::function<void()>([entry, code] {
+            if (entry->conn && !entry->closed) {
+                if (code == 1000)
+                    entry->conn->close();
+                else
+                    entry->conn->closeWithError(code);
+            }
         });
         if (owner->reactor->pushQueue(task) != 0) {
             entry->closeQueued = false;
@@ -311,13 +315,21 @@ public:
             }))
             closeConnection(id);
     }
+    void expireSubgroup(uint64_t id, const SubgroupHeader& subgroup) override
+    {
+        updateInboundState(id, [subgroup](MConnection& conn) { conn.expireSubgroup(subgroup); });
+    }
+    void setFetchDescending(uint64_t id, uint64_t request, bool enabled) override
+    {
+        updateInboundState(id, [request, enabled](MConnection& conn) { conn.setFetchDescending(request, enabled); });
+    }
     void bindInboundAlias(uint64_t id, uint64_t alias, uint64_t publication) override
     {
-        updateInboundAlias(id, [alias, publication](MConnection& conn) { conn.bindInboundAlias(alias, publication); });
+        updateInboundState(id, [alias, publication](MConnection& conn) { conn.bindInboundAlias(alias, publication); });
     }
     void unbindInboundAlias(uint64_t id, uint64_t alias, uint64_t publication) override
     {
-        updateInboundAlias(id, [alias, publication](MConnection& conn) { conn.unbindInboundAlias(alias, publication); });
+        updateInboundState(id, [alias, publication](MConnection& conn) { conn.unbindInboundAlias(alias, publication); });
     }
     void scanIdleStreams(uint64_t id) override
     {
@@ -329,7 +341,7 @@ public:
             submit(id, [now](MConnection& connection) { connection.scanIdleStreams(now); });
         }
     }
-    void updateInboundAlias(uint64_t id, const std::function<void(MConnection&)>& update)
+    void updateInboundState(uint64_t id, const std::function<void(MConnection&)>& update)
     {
         auto apply = [update](MConnection& conn) {
             ReceiveScope receive(conn);
@@ -363,13 +375,13 @@ public:
     {
         return dispatchSubgroup(
             id, nullptr, 0, [subgroup, object](MConnection& conn, const auto&) { return conn.relayObjectHeader(subgroup, object); },
-            extensionBytes(object.extensions));
+            propertyBytes(object.properties));
     }
     ssize_t relayObjectStatus(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
         return dispatchSubgroup(
             id, nullptr, 0, [subgroup, object](MConnection& conn, const auto&) { return conn.relayObjectStatus(subgroup, object); },
-            extensionBytes(object.extensions));
+            propertyBytes(object.properties));
     }
     ssize_t relayObjectPayload(uint64_t id, const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin) override
     {
@@ -395,7 +407,7 @@ public:
                 if (conn.relayDatagram(header, bytes.data(), bytes.size()) < 0 && conn.transType() == QuicConnTypeWebSocket)
                     conn.close();
             },
-            sizeof(header) + extensionBytes(header.extensions));
+            sizeof(header) + propertyBytes(header.properties));
     }
     ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId) override
     {
@@ -406,7 +418,7 @@ public:
     {
         return dispatchFetch(
             id, requestId, nullptr, 0, [requestId, object](MConnection& conn, const auto&) { return conn.relayFetchObjectHeader(requestId, object); },
-            extensionBytes(object.extensions));
+            propertyBytes(object.properties) + object.wireHeader.size());
     }
     ssize_t relayFetchObjectPayload(uint64_t id, uint64_t requestId, const uint8_t* data, size_t size, bool fin) override
     {
@@ -419,9 +431,10 @@ public:
         return dispatchFetch(
             id, requestId, nullptr, 0, [requestId](MConnection& conn, const auto&) { return conn.relayFetchStreamEnd(requestId); }, 0, true);
     }
-    void relayFetchAbort(uint64_t id, uint64_t requestId) override
+    void relayFetchAbort(uint64_t id, uint64_t requestId, uint64_t reason) override
     {
-        const auto ret = dispatchWrite(id, 0, nullptr, 0, [requestId](MConnection& conn, const auto&) { conn.relayFetchAbort(requestId); });
+        const auto ret =
+            dispatchWrite(id, 0, nullptr, 0, [requestId, reason](MConnection& conn, const auto&) { conn.relayFetchAbort(requestId, reason); });
         if (ret < 0)
             closeConnection(id);
     }
@@ -522,9 +535,14 @@ public:
                    streamId :
                    0;
     }
-    void closeStream(uint64_t id, StreamId stream) override {
-        if (auto ws = webSocket(id)) { ws->resetStream(id, stream, 0); return; }
-        if (!submit(id, [stream](MConnection& conn) { conn.closeStream(stream); })) closeConnection(id);
+    void closeStream(uint64_t id, StreamId stream, uint64_t reason) override
+    {
+        if (auto ws = webSocket(id)) {
+            ws->resetStream(id, stream, reason);
+            return;
+        }
+        if (!submit(id, [stream, reason](MConnection& conn) { conn.closeStream(stream, reason); }))
+            closeConnection(id);
     }
     DatagramId sendDataGram(uint64_t id, const uint8_t* data, size_t size) override {
         if ((!size || size >= static_cast<size_t>(config_.websocket.maxMessageBytes)) && webSocket(id))
@@ -723,99 +741,9 @@ public:
             receive.connection.rejectIngress();
     }
 
-    template <class Message, class Handler, class... Args>
-    void postSignal(Handler handler, uint64_t conn, StreamId stream, const Message& message, bool before, Args... args)
-    {
-        postIngress([=](QServiceObserver& observer) { (observer.*handler)(conn, stream, message, before, args...); },
-                    sizeof(MoqSignalInfo) + ReceiveScope::current->connection.signalWireBytes());
-    }
     void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) override
     {
         postIngress([=](QServiceObserver& observer) { observer.onMoqMessage(conn, stream, message, wireSize); }, sizeof(moq::Message) + wireSize);
-    }
-    void onClientSetup(uint64_t conn, StreamId stream, const ClientSetup& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onClientSetup, conn, stream, message, before);
-    }
-    void onServerSetup(uint64_t conn, StreamId stream, const ServerSetup& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onServerSetup, conn, stream, message, before);
-    }
-    void onPublishNamespace(uint64_t conn, StreamId stream, const PublishNamespace& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onPublishNamespace, conn, stream, message, before);
-    }
-    void onPublishNamespaceDone(uint64_t conn, StreamId stream, const PublishNamespaceDone& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onPublishNamespaceDone, conn, stream, message, before);
-    }
-    void onPublish(uint64_t conn, StreamId stream, const Publish& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onPublish, conn, stream, message, before);
-    }
-    void onPublishOk(uint64_t conn, StreamId stream, const PublishOk& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onPublishOk, conn, stream, message, before);
-    }
-    void onPublishDone(uint64_t conn, StreamId stream, const PublishDone& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onPublishDone, conn, stream, message, before);
-    }
-    void onSubscribe(uint64_t conn, StreamId stream, const Subscribe& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onSubscribe, conn, stream, message, before);
-    }
-    void onSubscribeUpdate(uint64_t conn, StreamId stream, const SubscribeUpdate& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onSubscribeUpdate, conn, stream, message, before);
-    }
-    void onSubscribeNamespace(uint64_t conn, StreamId stream, const SubscribeNamespace& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onSubscribeNamespace, conn, stream, message, before);
-    }
-    void onSubscribeOk(uint64_t conn, StreamId stream, const SubscribeOk& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onSubscribeOk, conn, stream, message, before);
-    }
-    void onFetch(uint64_t conn, StreamId stream, const Fetch& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onFetch, conn, stream, message, before);
-    }
-    void onFetchOk(uint64_t conn, StreamId stream, const FetchOk& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onFetchOk, conn, stream, message, before);
-    }
-    void onFetchCancel(uint64_t conn, StreamId stream, const FetchCancel& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onFetchCancel, conn, stream, message, before);
-    }
-    void onSubscribeNamespaceOk(uint64_t conn, StreamId stream, const SubscribeNamespaceOk& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onSubscribeNamespaceOk, conn, stream, message, before);
-    }
-    void onUnSubscribe(uint64_t conn, StreamId stream, const UnSubscribe& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onUnSubscribe, conn, stream, message, before);
-    }
-    void onUnSubscribeNamespace(uint64_t conn, StreamId stream, const UnSubscribeNamespace& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onUnSubscribeNamespace, conn, stream, message, before);
-    }
-    void onGoAway(uint64_t conn, StreamId stream, const GoAway& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onGoAway, conn, stream, message, before);
-    }
-    void onMaxRequestId(uint64_t conn, StreamId stream, const MaxRequestId& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onMaxRequestId, conn, stream, message, before);
-    }
-    void onRequestsBlocked(uint64_t conn, StreamId stream, const RequestsBlocked& message, bool before) override
-    {
-        postSignal(&QServiceObserver::onRequestsBlocked, conn, stream, message, before);
-    }
-    void onRequestError(uint64_t conn, StreamId stream, const RequestError& message, bool before, MoqMsgType type) override
-    {
-        postSignal(&QServiceObserver::onRequestError, conn, stream, message, before, type);
     }
     void onSubgroupBegin(uint64_t conn,
                          StreamId stream,
@@ -829,12 +757,12 @@ public:
     void onObjectHeader(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool before) override
     {
         postIngress([=](QServiceObserver& observer) { observer.onObjectHeader(conn, stream, subgroup, object, before); },
-                    sizeof(object) + extensionBytes(object.extensions));
+                    sizeof(object) + propertyBytes(object.properties));
     }
     void onObjectStatus(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool before) override
     {
         postIngress([=](QServiceObserver& observer) { observer.onObjectStatus(conn, stream, subgroup, object, before); },
-                    sizeof(object) + extensionBytes(object.extensions));
+                    sizeof(object) + propertyBytes(object.properties));
     }
     void onObjectPayload(uint64_t conn,
                          StreamId stream,
@@ -853,7 +781,7 @@ public:
             [=, bytes = std::move(bytes)](QServiceObserver& observer) {
                 observer.onObjectPayload(conn, stream, subgroup, object, bytes.data(), bytes.size(), complete, fin, before);
             },
-            sizeof(object) + extensionBytes(object.extensions) + size);
+            sizeof(object) + propertyBytes(object.properties) + size);
     }
     void onEndOfStream(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, bool before) override
     {
@@ -866,12 +794,12 @@ public:
     void onFetchObjectHeader(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool before) override
     {
         postIngress([=](QServiceObserver& observer) { observer.onFetchObjectHeader(conn, stream, request, object, before); },
-                    sizeof(object) + extensionBytes(object.extensions));
+                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
     }
     void onFetchObjectStatus(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool before) override
     {
         postIngress([=](QServiceObserver& observer) { observer.onFetchObjectStatus(conn, stream, request, object, before); },
-                    sizeof(object) + extensionBytes(object.extensions));
+                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
     }
     void onFetchObjectPayload(uint64_t conn,
                               StreamId stream,
@@ -890,7 +818,7 @@ public:
             [=, bytes = std::move(bytes)](QServiceObserver& observer) {
                 observer.onFetchObjectPayload(conn, stream, request, object, bytes.data(), bytes.size(), complete, fin, before);
             },
-            sizeof(object) + extensionBytes(object.extensions) + size);
+            sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size() + size);
     }
     void onFetchStreamEnd(uint64_t conn, StreamId stream, uint64_t request, bool before) override
     {
@@ -927,7 +855,7 @@ public:
             bytes.assign(data, data + size);
         postIngress([=, bytes = std::move(bytes)](
                         QServiceObserver& observer) { observer.onObjectDatagram(conn, object, bytes.data(), bytes.size(), publication, before); },
-                    sizeof(object) + extensionBytes(object.extensions) + size);
+                    sizeof(object) + propertyBytes(object.properties) + size);
     }
 
 private:

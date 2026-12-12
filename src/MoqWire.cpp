@@ -2,6 +2,7 @@
 #include "MoqWire.h"
 #include <algorithm>
 #include <cstring>
+#include <set>
 #include <type_traits>
 
 namespace moq {
@@ -213,6 +214,14 @@ namespace {
         return true;
     }
 
+    template <class IO, class Items>
+    bool trackProperties(IO& io, Items& items)
+    {
+        return pairs(io, items) && std::none_of(items.begin(), items.end(), [](const auto& p) {
+                   return (p.type == kDynamicGroups && std::get<uint64_t>(p.value) > 1) || (p.type == 0x0e && std::get<uint64_t>(p.value) > 255);
+               });
+    }
+
     template <class IO, class Filter>
     bool locationFilter(IO& io, Filter& filter)
     {
@@ -304,7 +313,7 @@ namespace {
         using P = ParameterType;
         const bool range = key >= P::SUBGROUP_FILTER && key <= P::OBJECT_PROPERTY_FILTER;
         const bool filter = range || key == P::LOCATION_FILTER || key == P::TRACK_PROPERTY_FILTER;
-        if (repeated &&
+        if (repeated && key != P::AUTHORIZATION_TOKEN &&
             (!filter || (type != Type::SUBSCRIBE && type != Type::FETCH && type != Type::SUBSCRIBE_TRACKS && type != Type::REQUEST_UPDATE)))
             return false;
         const bool auth = key == P::AUTHORIZATION_TOKEN;
@@ -375,12 +384,12 @@ namespace {
             }
             case Type::GOAWAY: {
                 auto* m = io.template field<GoAway>(body);
-                return m && io.bytes(m->uri) && io.number(m->timeout);
+                return m && io.bytes(m->uri, 8192) && io.number(m->timeout);
             }
             case Type::PUBLISH: {
                 auto* m = io.template field<Publish>(body);
                 return m && io.number(m->requestId) && trackName(io, m->name) && io.number(m->alias.value) && parameters(io, type, m->parameters) &&
-                       pairs(io, m->properties);
+                       trackProperties(io, m->properties);
             }
             case Type::SUBSCRIBE:
             case Type::FETCH:
@@ -405,17 +414,17 @@ namespace {
             }
             case Type::SUBSCRIBE_OK: {
                 auto* m = io.template field<SubscribeOk>(body);
-                return m && io.number(m->alias.value) && parameters(io, type, m->parameters) && pairs(io, m->properties);
+                return m && io.number(m->alias.value) && parameters(io, type, m->parameters) && trackProperties(io, m->properties);
             }
             case Type::REQUEST_OK: {
                 auto* m = io.template field<RequestOk>(body);
-                return m && parameters(io, type, m->parameters) && pairs(io, m->properties);
+                return m && parameters(io, type, m->parameters) && trackProperties(io, m->properties);
             }
             case Type::FETCH_OK: {
                 auto* m = io.template field<FetchOk>(body);
                 uint64_t count = 0;
                 return m && io.byte(m->endOfTrack) && m->endOfTrack <= 1 && location(io, m->end) && io.number(count) && count == 0 &&
-                       pairs(io, m->properties);
+                       trackProperties(io, m->properties);
             }
             case Type::REQUEST_UPDATE: {
                 auto* m = io.template field<Update>(body);
@@ -461,6 +470,412 @@ namespace {
         return n + 2 + (static_cast<size_t>(data[n]) << 8) + data[n + 1];
     }
 }  // namespace
+
+namespace {
+    bool writeProperties(Writer& writer, const Properties& properties)
+    {
+        // The length covers only the delta-encoded pairs. Leave one byte for
+        // the common case and shift once if the length needs a wider vi64.
+        if (!writer.byte(0))
+            return false;
+        auto* start = writer.data;
+        if (!pairs(writer, properties))
+            return false;
+        const size_t length = writer.data - start;
+        uint8_t prefix[9];
+        const size_t width = writeVi64(prefix, sizeof(prefix), length);
+        if (width - 1 > writer.left)
+            return false;
+        if (width > 1)
+            std::memmove(start + width - 1, start, length);
+        std::memcpy(start - 1, prefix, width);
+        writer.data += width - 1;
+        writer.left -= width - 1;
+        return true;
+    }
+}  // namespace
+
+ErrorCode AuthTokenCache::process(const std::vector<std::string_view>& tokens, bool setup)
+{
+    std::set<Token> resolved;
+    bool duplicate = false;
+    for (const auto bytes : tokens) {
+        Reader in{reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()};
+        uint64_t action, alias = 0, type;
+        if (!in.number(action) || action > 3 || (action != 3 && !in.number(alias)))
+            return ErrorCode::KEY_VALUE_FORMATTING_ERROR;
+        if (action == 0 || action == 2) {
+            if (in.left)
+                return ErrorCode::KEY_VALUE_FORMATTING_ERROR;
+            if (setup)
+                return ErrorCode::PROTOCOL_VIOLATION;
+            auto it = aliases_.find(alias);
+            if (it == aliases_.end())
+                return ErrorCode::UNKNOWN_AUTH_TOKEN_ALIAS;
+            if (action == 0) {
+                used_ -= 16 + it->second.second.size();
+                aliases_.erase(it);
+            }
+            else if (!resolved.insert(it->second).second)
+                duplicate = true;
+            continue;
+        }
+        if (!in.number(type))
+            return ErrorCode::KEY_VALUE_FORMATTING_ERROR;
+        auto entry = resolved.emplace(type, std::string(reinterpret_cast<const char*>(in.data), in.left));
+        if (!entry.second)
+            duplicate = true;
+        if (action == 3)
+            continue;
+        if (aliases_.count(alias))
+            return ErrorCode::DUPLICATE_AUTH_TOKEN_ALIAS;
+        const size_t charge = 16 + in.left;
+        if (charge > capacity - used_) {
+            if (setup)
+                continue;  // SETUP may precede receipt of the peer's cache limit.
+            return ErrorCode::AUTH_TOKEN_CACHE_OVERFLOW;
+        }
+        aliases_.emplace(alias, *entry.first);
+        used_ += charge;
+    }
+    return duplicate ? ErrorCode::MALFORMED_AUTH_TOKEN : ErrorCode::NO_ERROR;
+}
+
+size_t decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error)
+{
+    uint64_t length;
+    const auto prefix = readVi64(data, size, length);
+    if (!prefix || length > size - prefix) {
+        error = ErrorCode::PARSE_UNDERFLOW;
+        return 0;
+    }
+    Reader reader{data + prefix, static_cast<size_t>(length)};
+    properties.clear();
+    if (!pairs(reader, properties)) {
+        error = ErrorCode::PROTOCOL_VIOLATION;
+        return 0;
+    }
+    return prefix + length;
+}
+
+bool applyRangeFilters(const Parameters& parameters, Filters& filters, bool update)
+{
+    using P = ParameterType;
+    auto selected = [](const auto& p) { return isRangeFilter(p.type); };
+    if (std::none_of(parameters.begin(), parameters.end(), selected))
+        return true;
+    auto next = std::make_shared<RangeFilters>();
+    if (filters)
+        next->rules = filters->rules;
+    std::vector<RangeFilters::Rule> changes;
+    std::vector<P> clear;
+    size_t count = 0;
+    for (const auto& p : parameters) {
+        if (!selected(p))
+            continue;
+        const auto& bytes = std::get<std::string>(p.value);
+        if (std::find(clear.begin(), clear.end(), p.type) != clear.end())
+            return false;
+        if (bytes.empty()) {
+            if (!update || std::any_of(changes.begin(), changes.end(), [&](const auto& rule) { return rule.type == p.type; }))
+                return false;
+            clear.push_back(p.type);
+            continue;
+        }
+        Reader in{reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()};
+        RangeFilters::Rule rule{p.type, 0, 0, {}};
+        if (!in.byte(rule.set))
+            return false;
+        if ((p.type == P::TRACK_PROPERTY_FILTER || p.type == P::OBJECT_PROPERTY_FILTER) && (!in.number(rule.property) || (rule.property & 1)))
+            return false;
+        const auto same = [&](const auto& r) { return r.type == p.type && r.set == rule.set && r.property == rule.property; };
+        if (!in.left || std::any_of(changes.begin(), changes.end(), same))
+            return false;
+        uint64_t previous = 0;
+        while (in.left) {
+            uint64_t start, end = p.type == P::PRIORITY_FILTER ? 255 : UINT64_MAX;
+            if (++count > kMaxFilterRanges || !in.delta(start, previous) || (in.left && !in.delta(end, start)) || start > end ||
+                (p.type == P::PRIORITY_FILTER && end > 255))
+                return false;
+            rule.ranges.emplace_back(start, end);
+            previous = end;
+        }
+        next->rules.erase(std::remove_if(next->rules.begin(), next->rules.end(), same), next->rules.end());
+        changes.push_back(std::move(rule));
+    }
+    auto& rules = next->rules;
+    rules.erase(
+        std::remove_if(rules.begin(), rules.end(), [&](const auto& rule) { return std::find(clear.begin(), clear.end(), rule.type) != clear.end(); }),
+        rules.end());
+    for (const auto& rule : rules)
+        count += rule.ranges.size();
+    if (count > kMaxFilterRanges)
+        return false;
+    for (auto& rule : changes)
+        rules.push_back(std::move(rule));
+    std::sort(rules.begin(), rules.end(), [](const auto& a, const auto& b) { return a.set < b.set; });
+    filters = rules.empty() ? nullptr : std::move(next);
+    return true;
+}
+
+FillResult decodeFill(const std::string& bytes, Filters inherited, Fill& fill)
+{
+    using P = ParameterType;
+    Reader in{reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()};
+    Parameters values;
+    if (!parameters(in, Type::FETCH, values) || in.left)
+        return FillResult::Malformed;
+    fill = {};
+    for (const auto& p : values) {
+        if (isRangeFilter(p.type))
+            continue;
+        switch (p.type) {
+            case P::FILL_TIMEOUT:
+                fill.timeout = std::get<uint64_t>(p.value);
+                break;
+            case P::GROUP_ORDER:
+                fill.order = static_cast<GroupOrder>(std::get<uint64_t>(p.value));
+                break;
+            case P::SUBSCRIBER_PRIORITY:
+                fill.priority = std::get<uint64_t>(p.value);
+                break;
+            case P::LOCATION_FILTER:
+                if (fill.location)
+                    return FillResult::InvalidFilter;
+                fill.location = std::get<LocationFilter>(p.value);
+                if (fill.location->kind == LocationFilter::Kind::AbsoluteRange && fill.location->end < fill.location->start)
+                    return FillResult::InvalidFilter;
+                break;
+            default:
+                return FillResult::Malformed;
+        }
+    }
+    fill.filters = std::move(inherited);
+    return applyRangeFilters(values, fill.filters) ? FillResult::Ok : FillResult::InvalidFilter;
+}
+
+bool RangeFilters::matches(const Properties& track,
+                           const Properties* object,
+                           std::optional<uint64_t> subgroup,
+                           uint64_t objectId,
+                           uint64_t priority) const
+{
+    using P = ParameterType;
+    // Check only track predicates when deciding whether to offer a PUBLISH.
+    for (size_t i = 0; i < rules.size();) {
+        const auto set = rules[i].set;
+        bool pass = true;
+        do {
+            const auto& rule = rules[i++];
+            if (!pass || (!object && rule.type != P::TRACK_PROPERTY_FILTER))
+                continue;
+            auto contains = [&](uint64_t value) {
+                return std::any_of(rule.ranges.begin(), rule.ranges.end(), [&](auto range) { return value >= range.first && value <= range.second; });
+            };
+            switch (rule.type) {
+                case P::SUBGROUP_FILTER:
+                    pass = subgroup && contains(*subgroup);
+                    break;
+                case P::OBJECTID_FILTER:
+                    pass = contains(objectId);
+                    break;
+                case P::PRIORITY_FILTER:
+                    pass = contains(priority);
+                    break;
+                default: {
+                    const auto& values = rule.type == P::TRACK_PROPERTY_FILTER ? track : *object;
+                    pass = std::any_of(values.begin(), values.end(), [&](const auto& p) {
+                        const auto* value = std::get_if<uint64_t>(&p.value);
+                        return p.type == rule.property && value && contains(*value);
+                    });
+                }
+            }
+        } while (i < rules.size() && rules[i].set == set);
+        if (pass)
+            return true;
+    }
+    return rules.empty();
+}
+
+size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader& previous, ErrorCode& error)
+{
+    Reader in{data, size};
+    error = ErrorCode::PARSE_UNDERFLOW;
+    uint64_t flags;
+    if (!in.number(flags))
+        return 0;
+    auto invalid = [&]() -> size_t {
+        error = ErrorCode::PROTOCOL_VIOLATION;
+        return 0;
+    };
+    const bool marker = flags == 0x8c || flags == 0x10c || flags == 0x20c;
+    const bool datagram = flags & 0x40;
+    const auto subgroup = datagram ? 0 : flags & 3;
+    if ((flags >= 128 && !marker) || (!haveLocation && (flags & 12) != 12) || (!marker && !havePriority && !(flags & 16)) ||
+        (!haveSubgroup && (subgroup == 1 || subgroup == 2)))
+        return invalid();
+
+    FetchObjectHeader next;
+    next.flags = flags;
+    next.groupId = previous.groupId;
+    next.priority = previous.priority;
+    next.subGroupId = previous.subGroupId;
+    if (flags & 8) {
+        uint64_t delta;
+        if (!in.number(delta))
+            return 0;
+        if (!haveLocation)
+            next.groupId = delta;
+        else {
+            if (delta >= (descending ? previous.groupId : UINT64_MAX - previous.groupId))
+                return invalid();
+            next.groupId = descending ? previous.groupId - delta - 1 : previous.groupId + delta + 1;
+        }
+    }
+    if (!marker && !datagram) {
+        if (!subgroup)
+            next.subGroupId = 0;
+        else if (subgroup == 2) {
+            if (next.subGroupId == UINT64_MAX)
+                return invalid();
+            ++next.subGroupId;
+        }
+        else if (subgroup == 3 && !in.number(next.subGroupId))
+            return 0;
+    }
+    uint64_t delta = 1;
+    if ((flags & 4) && !in.number(delta))
+        return 0;
+    const uint64_t base = (flags & 12) == 12 ? 0 : previous.objectId;
+    if (delta > UINT64_MAX - base)
+        return invalid();
+    next.objectId = base + delta;
+    if ((flags & 16) && !in.byte(next.priority))
+        return 0;
+    if (flags & 32) {
+        auto n = decodeProperties(in.data, in.left, next.properties, error);
+        if (!n)
+            return 0;
+        in.left -= n;
+        in.data += n;
+    }
+    if (!marker && !in.number(next.payloadLength))
+        return 0;
+    // Unfiltered FETCH preserves the original wire encoding.
+    next.wireHeader.assign(data, in.data);
+    previous = std::move(next);
+    haveLocation = true;
+    if (!marker) {
+        havePriority = true;
+        haveSubgroup = !datagram;
+    }
+    error = ErrorCode::NO_ERROR;
+    return size - in.left;
+}
+
+// Filtering changes the delta base and can remove a referenced priority or subgroup.
+bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLocation>& previous, bool descending)
+{
+    const bool marker = object.flags >= 128;
+    const bool newGroup = !previous || previous->group != object.groupId;
+    if (marker && !newGroup)
+        return false;
+    uint64_t group = object.groupId;
+    uint64_t id = object.objectId;
+    if (previous && newGroup) {
+        if (descending != (group < previous->group))
+            return false;
+        group = descending ? previous->group - group - 1 : group - previous->group - 1;
+    }
+    else if (previous) {
+        if (id < previous->object)
+            return false;
+        id -= previous->object;
+    }
+    const bool datagram = object.flags & 0x40;
+    const uint64_t flags = marker ? object.flags : (newGroup ? 0x1c : 0x14) | (datagram ? 0x40 : 3) | (object.flags & 0x20);
+    object.wireHeader.resize(object.wireHeader.size() + 48);
+    Writer out{object.wireHeader.data(), object.wireHeader.size()};
+    if (!out.number(flags) || (newGroup && !out.number(group)) || (!marker && !datagram && !out.number(object.subGroupId)) || !out.number(id) ||
+        (!marker && !out.byte(object.priority)) || ((flags & 0x20) && !writeProperties(out, object.properties)) ||
+        (!marker && !out.number(object.payloadLength)))
+        return false;
+    object.wireHeader.resize(object.wireHeader.size() - out.left);
+    return true;
+}
+
+size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header)
+{
+    Writer out{data, capacity};
+    if (!out.number(header.type) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||
+        ((header.type & 4) && !out.number(header.subGroupId)) || (!(header.type & 0x20) && !out.byte(header.priority.value_or(128))))
+        return 0;
+    return capacity - out.left;
+}
+
+size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+{
+    Writer out{data, capacity};
+    if (!out.number(object.objectIdDelta) || ((subgroup.type & 1) && !writeProperties(out, object.properties)) || !out.number(object.payloadLength) ||
+        (!object.payloadLength && (!object.objectStatus || !out.number(static_cast<uint64_t>(*object.objectStatus)))))
+        return 0;
+    return capacity - out.left;
+}
+
+size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
+{
+    const bool status = header.objectStatus != ObjectStatus::NORMAL;
+    if ((status && (size || header.endOfGroup || !header.properties.empty())) || (size && !payload))
+        return 0;
+    const uint8_t flags = (!header.properties.empty() ? 1 : 0) | (header.endOfGroup ? 2 : 0) | (!header.objectId ? 4 : 0) |
+                          (!header.priority ? 8 : 0) | (status ? 0x20 : 0);
+    Writer out{data, capacity};
+    if (!out.byte(flags) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||
+        (header.objectId && !out.number(header.objectId)) || (header.priority && !out.byte(*header.priority)) ||
+        (!header.properties.empty() && !writeProperties(out, header.properties)) ||
+        (status && !out.number(static_cast<uint64_t>(header.objectStatus))) || size > out.left)
+        return 0;
+    if (size)
+        std::memcpy(out.data, payload, size);
+    return capacity - out.left + size;
+}
+
+size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header)
+{
+    Reader in{data, size};
+    uint64_t flags;
+    if (!in.number(flags) || (flags & ~uint64_t{0x2f}) || (flags & 0x22) == 0x22 || !in.number(header.trackAlias.value) || !in.number(header.groupId))
+        return 0;
+    header.endOfGroup = flags & 2;
+    header.objectId = 0;
+    if (!(flags & 4) && !in.number(header.objectId))
+        return 0;
+    header.priority.reset();
+    if (!(flags & 8)) {
+        uint8_t priority;
+        if (!in.byte(priority))
+            return 0;
+        header.priority = priority;
+    }
+    header.properties.clear();
+    if (flags & 1) {
+        ErrorCode error = ErrorCode::NO_ERROR;
+        auto n = decodeProperties(in.data, in.left, header.properties, error);
+        if (!n || header.properties.empty())
+            return 0;
+        in.data += n;
+        in.left -= n;
+    }
+    header.objectStatus = ObjectStatus::NORMAL;
+    if (flags & 0x20) {
+        uint64_t status;
+        if (!in.number(status) || in.left || (status && (flags & 1)) || (status && status != 3 && status != 4))
+            return 0;
+        header.objectStatus = static_cast<ObjectStatus>(status);
+    }
+    header.length = in.left;
+    return size - in.left;
+}
 
 size_t encodeMessage(uint8_t* data, size_t capacity, const Message& message)
 {

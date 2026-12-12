@@ -76,8 +76,6 @@ add_executable(relay_protocol_tests
     FetchControlTest.cpp
     BizCodecTest.cpp
     MoqWireTest.cpp
-    SubscribeUpdateCodecTest.cpp
-    NamespaceControlCodecTest.cpp
     MediaObjectCodecTest.cpp
     ${PROJECT_ROOT}/src/MoqMessage.cpp
     ${PROJECT_ROOT}/src/MoqWire.cpp

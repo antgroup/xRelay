@@ -97,14 +97,18 @@ public:
     // so calls from other threads are posted for asynchronous execution there.
     void close() override
     {
+        closeWithError(0);
+    }
+    void closeWithError(uint16_t code) override
+    {
         if (closed_.load(std::memory_order_acquire)) {
             return;
         }
         if (getReactor() && !getReactor()->isOnReactorThread()) {
-            runInReactor([this]() { doCloseConn(); });
+            runInReactor([this, code]() { doCloseConn(code); });
             return;
         }
-        doCloseConn();
+        doCloseConn(code);
     }
     bool isClosed() override
     {
@@ -114,12 +118,14 @@ public:
 private:
     // Actual close logic; the caller must ensure execution on the Reactor thread.
     // closed_.exchange prevents duplicate closes when conn_close_notify and explicit Close race.
-    void doCloseConn()
+    void doCloseConn(uint16_t code)
     {
         if (closed_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
-        if (engine_) {
+        if (code && conn_)
+            xqc_conn_close_with_error(conn_, code);
+        else if (engine_) {
             xqc_conn_close(engine_, &cid_);
         }
     }

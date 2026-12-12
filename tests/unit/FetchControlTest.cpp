@@ -159,11 +159,7 @@ Fetch makeFetch(uint64_t requestId, uint64_t group)
 {
     Fetch fetch;
     fetch.requestId = requestId;
-    FetchStandalone standalone;
-    standalone.fullTrackName = makeFullTrackName();
-    standalone.startLocation = AbsoluteLocation{group, 0};
-    standalone.endLocation = AbsoluteLocation{group, 9};
-    fetch.standalone = standalone;
+    fetch.range = {makeFullTrackName(), {group, 0}, {group, 9}};
     return fetch;
 }
 
@@ -210,9 +206,9 @@ TEST(FetchControlTest, SupportsMultipleRangesWithSessionLocalRequestIds)
     EXPECT_TRUE(first.has_value());
     EXPECT_TRUE(second.has_value());
     EXPECT_TRUE(sameRequestIdInSecondSession.has_value());
-    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(first->context).fetch.standalone->startLocation.group == 10);
-    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(second->context).fetch.standalone->startLocation.group == 20);
-    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(sameRequestIdInSecondSession->context).fetch.standalone->startLocation.group == 10);
+    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(first->context).fetch.range.startLocation.group == 10);
+    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(second->context).fetch.range.startLocation.group == 20);
+    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(sameRequestIdInSecondSession->context).fetch.range.startLocation.group == 10);
 }
 
 TEST(FetchControlTest, FetcherFilterMatchesBothEndpoints)

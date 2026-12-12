@@ -129,7 +129,6 @@ if(BUILD_TESTING)
         ${PROJECT_SOURCE_DIR}/tests/unit/WebSocketProtocolTest.cpp
         ${PROJECT_SOURCE_DIR}/tests/unit/QServiceQueueTest.cpp
         ${PROJECT_SOURCE_DIR}/tests/unit/WebSocketSmpTest.cpp
-        ${PROJECT_SOURCE_DIR}/tests/unit/SignalParserTest.cpp
     )
     add_dependencies(relay_lifecycle_tests generate_version)
     get_target_property(RELAY_LIFECYCLE_LIBRARIES relay LINK_LIBRARIES)

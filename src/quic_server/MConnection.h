@@ -21,7 +21,6 @@
 #include <vector>
 
 class MConnection;
-struct MoqSignalInfo;
 
 struct ConnStats
 {
@@ -72,7 +71,6 @@ public:
     virtual void onMaxStreamsUpdate(MConnection* conn, MCStreamType type, uint64_t maxStreams) {}
 };
 
-class MoqControlStream;
 class MoqMediaStream;
 class QServiceObserver;
 
@@ -102,12 +100,15 @@ public:
     {
         admitted_ = false;
     }
-    size_t signalWireBytes() const
-    {
-        return signalWireBytes_;
-    }
     bool ingressStreamCreate(StreamId id, MCStreamType type, CreateDir direction, size_t streamLimit);
     bool ingressStreamClose(StreamId id, std::function<bool()> notifyClose = {});
+    void setFetchDescending(uint64_t request, bool enabled)
+    {
+        if (enabled)
+            descendingFetches_.insert(request);
+        else
+            descendingFetches_.erase(request);
+    }
     void bindInboundAlias(uint64_t alias, uint64_t publication);
     void unbindInboundAlias(uint64_t alias, uint64_t publication);
     void scanIdleStreams(std::chrono::steady_clock::time_point now);
@@ -134,7 +135,7 @@ public:
      *
      * Calls from outside the Reactor thread are posted for asynchronous execution.
      */
-    void closeStream(StreamId streamId);
+    void closeStream(StreamId streamId, uint64_t reason = 0);
 
     // ---- Stream operations (identified by StreamId) ----
 
@@ -145,6 +146,7 @@ public:
      * returning len if queued successfully, or -1 if enqueueing fails.
      * Calls on the Reactor thread execute synchronously and return the actual send result.
      */
+    void expireSubgroup(const SubgroupHeader& subgroup);
     ssize_t relaySubgroupBegin(SubgroupHeader header);
     ssize_t relayObjectHeader(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
     ssize_t relayObjectStatus(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
@@ -155,7 +157,7 @@ public:
     ssize_t relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object);
     ssize_t relayFetchObjectPayload(uint64_t requestId, const uint8_t* data, size_t size, bool fin);
     ssize_t relayFetchStreamEnd(uint64_t requestId);
-    void relayFetchAbort(uint64_t requestId);
+    void relayFetchAbort(uint64_t requestId, uint64_t reason = 0);
     uint64_t subgroupCount(uint64_t alias) const;
     void releaseSubgroups(uint64_t alias);
 
@@ -173,6 +175,10 @@ public:
     CreateDir getStreamCreateDir(StreamId streamId);
 
     virtual void close() = 0;
+    virtual void closeWithError(uint16_t)
+    {
+        close();
+    }
     virtual bool isClosed() = 0;
     virtual QuicEngineType engineType() = 0;
     virtual QuicConnType transType() = 0;
@@ -296,8 +302,6 @@ private:
     std::unique_ptr<NativeIngress> native_;
     bool ingressNative(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
     bool ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
-    void setSignalStream(StreamId id);
-    bool dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool before);
     bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
     bool ownsInboundSubgroup(const SubgroupHeader& header) const;
     void expireWaitingSubgroups(std::chrono::steady_clock::time_point now);
@@ -315,22 +319,19 @@ private:
         std::optional<std::function<bool()>> deferredClose;
         bool beforeSetup = false;
     };
-    std::unique_ptr<MoqControlStream> controlStream_;
-    std::optional<StreamId> signalStreamId_;
     std::unordered_map<StreamId, InboundStream> incomingMedia_;
+    std::set<uint64_t> descendingFetches_;
     std::set<StreamId> waitingSubgroups_;
     std::unordered_map<uint64_t, uint64_t> inboundAliases_;
     bool ingressDead_ = false;
-    bool webSocketSetupReceived_ = false;
     // MoqMediaStream invokes its callbacks synchronously on the transport owner.
     StreamId activeMediaStream_ = 0;
     QServiceObserver* ingressObserver_ = nullptr;
-    size_t signalWireBytes_ = 0;
     bool beforeSetup_ = false;
     bool admitted_ = true;
 
     // Execute CloseStream on the Reactor thread.
-    void doCloseStreamInternal(StreamId streamId);
+    void doCloseStreamInternal(StreamId streamId, uint64_t reason = 0);
     // Execute SendStream on the Reactor thread.
     ssize_t doSendStreamInternal(StreamId streamId, const uint8_t* data, size_t len, bool end);
     // Execute SetStreamObserver on the Reactor thread.

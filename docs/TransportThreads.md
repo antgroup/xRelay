@@ -17,7 +17,7 @@ connections use a separate client Reactor.
 `WebSocket.listenPort = 0` disables WS/WSS. A positive TCP port enables the
 listener. `tls = true` uses the QServer certificate and key. `serviceThreads`
 selects 1–32 service threads; zero chooses the available CPU count, capped at 32.
-The subprotocol is `xlink-moq14-wss-v1`. The default path is `/moq`. The [sample configuration](../etc/relay_example.cfg)
+The subprotocol is `xlink-moq22-wss-v1`. The default path is `/moq`. The [sample configuration](../etc/relay_example.cfg)
 sets `/ws` and binds to `127.0.0.1` when enabled.
 `allowedOrigins` is an exact allowlist; an empty list disables Origin filtering.
 xRelay does not authenticate clients.

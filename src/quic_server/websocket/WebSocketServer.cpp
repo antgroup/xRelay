@@ -66,7 +66,7 @@ bool WebSocketServer::start()
 bool WebSocketServer::createContext()
 {
     static const lws_protocols protocols[] = {{"http", callback, sizeof(WebSocketTransport*), 4096, 0, nullptr, 0},
-                                              {"xlink-moq14-wss-v1", callback, sizeof(WebSocketTransport*), 4096, 0, nullptr, 4096},
+                                              {"xlink-moq22-wss-v1", callback, sizeof(WebSocketTransport*), 4096, 0, nullptr, 4096},
                                               LWS_PROTOCOL_LIST_TERM};
     lws_context_creation_info info;
     lws_context_info_defaults(&info, nullptr);
@@ -100,7 +100,7 @@ bool WebSocketServer::createContext()
         QS_LOG_ERROR("[WebSocket] SMP thread count differs from requested count");
         return false;
     }
-    QS_LOG_INFO("[WebSocket] listening %s://%s:%d%s, subprotocol=xlink-moq14-wss-v1 serviceThreads=%zu", config_.tls ? "wss" : "ws",
+    QS_LOG_INFO("[WebSocket] listening %s://%s:%d%s, subprotocol=xlink-moq22-wss-v1 serviceThreads=%zu", config_.tls ? "wss" : "ws",
                 config_.listenAddr.c_str(), config_.listenPort, config_.path.c_str(), owners_.size());
     return true;
 }
@@ -210,7 +210,7 @@ void WebSocketServer::setSessionReady(uint64_t id)
 {
     if (auto peer = find(id))
         post(*peer->owner, [peer] {
-            // SERVER_SETUP is already queued. Make receive admission ready
+            // The server SETUP is already queued. Make receive admission ready
             // before any setup bytes can become visible to the client.
             peer->ready = true;
             peer->transport->setApplicationWritesEnabled(true);
@@ -273,7 +273,7 @@ int WebSocketServer::onEstablished(lws* wsi, void* user)
             WebSocketCodec::Envelope envelope;
             const auto error = WebSocketCodec::decode(message->data.data(), message->data.size(), envelope, config_.maxMessageBytes);
             if (error != WebSocketCodec::Error::None || (envelope.type != WebSocketCodec::Type::Ping && envelope.type != WebSocketCodec::Type::Pong &&
-                                                         !(WebSocketCodec::isStream(envelope.type) && envelope.streamId == 0))) {
+                                                         !(WebSocketCodec::isStream(envelope.type) && envelope.streamId == 2))) {
                 peer->transport->close(static_cast<lws_close_status>(4001));
                 peer->connection->shutdown();
                 return;
@@ -406,7 +406,7 @@ int WebSocketServer::callback(lws* wsi, lws_callback_reasons reason, void* user,
         case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION: {
             char path[1024]{};
             int n = lws_hdr_copy(wsi, path, sizeof(path), WSI_TOKEN_GET_URI);
-            if (n < 0 || self->config_.path != path || std::string(lws_get_protocol(wsi)->name) != "xlink-moq14-wss-v1")
+            if (n < 0 || self->config_.path != path || std::string(lws_get_protocol(wsi)->name) != "xlink-moq22-wss-v1")
                 return 1;
             if (!self->config_.allowedOrigins.empty()) {
                 char origin[2048]{};

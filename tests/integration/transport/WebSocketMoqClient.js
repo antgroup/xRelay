@@ -1,28 +1,25 @@
-/* Minimal browser/Node test client. Wire definitions follow MoqMessage.cpp,
- * MoqMessageDef.h and the xlink-moq14-wss-v1 document. This is a test harness,
- * not a file-transfer SDK: callers own payload integrity and recovery. */
+/* Draft-22 browser/Node test client. MoQ uses vi64. The WebSocket
+ * envelope and the negotiated BIDI v3 extension use QUIC varints. */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.WebSocketMoq = api;
 })(globalThis, function () {
   "use strict";
-  const SUBPROTOCOL = "xlink-moq14-wss-v1";
-  const VERSION = 0xff00000en;
+  const SUBPROTOCOL = "xlink-moq22-wss-v1";
+  const VERSION = 22n;
   const MAX_VARINT = (1n << 53n) - 1n;
-  const MAX_MOQ_VARINT = (1n << 62n) - 1n;
+  const MAX_QUIC_VARINT = (1n << 62n) - 1n;
   const MAX_MESSAGE = 1024 * 1024;
   const STREAM_CHUNK = 16384;
   const MAX_BUFFER = 256 * 1024;
   const MAX_CONNECTION_BUFFER = 2 * 1024 * 1024;
   const EMPTY = new Uint8Array(0);
   const Type = Object.freeze({PING: 0x01, PONG: 0x02, RESET: 0x04, STREAM: 0x08, STREAM_FIN: 0x09, DATAGRAM: 0x30});
-  const MoqType = Object.freeze({CLIENT_SETUP: 0x20, SERVER_SETUP: 0x21, PUBLISH: 0x1d,
-    PUBLISH_OK: 0x1e, PUBLISH_ERROR: 0x1f, SUBSCRIBE: 3, SUBSCRIBE_OK: 4,
-    SUBSCRIBE_ERROR: 5, UNSUBSCRIBE: 10, PUBLISH_DONE: 11, PUBLISH_NAMESPACE: 6,
-    PUBLISH_NAMESPACE_OK: 7, PUBLISH_NAMESPACE_ERROR: 8, SUBSCRIBE_NAMESPACE: 0x11,
-    SUBSCRIBE_NAMESPACE_OK: 0x12, SUBSCRIBE_NAMESPACE_ERROR: 0x13, UNSUBSCRIBE_NAMESPACE: 0x14,
-    FETCH: 0x16, FETCH_CANCEL: 0x17, FETCH_OK: 0x18, FETCH_ERROR: 0x19, MAX_REQUEST_ID: 0x15,
+  const MoqType = Object.freeze({SETUP: 0x2f00, PUBLISH: 0x1d, SUBSCRIBE: 3, SUBSCRIBE_OK: 4,
+    REQUEST_ERROR: 5, REQUEST_OK: 7, PUBLISH_DONE: 11, PUBLISH_NAMESPACE: 6,
+    SUBSCRIBE_NAMESPACE: 0x50, SUBSCRIBE_TRACKS: 0x51, NAMESPACE: 8, NAMESPACE_DONE: 0x0e,
+    FETCH: 0x16, FETCH_OK: 0x18, REQUEST_UPDATE: 2,
     BIZ_OPEN: 0x60, BIZ_OPEN_OK: 0x61, BIZ_OPEN_ERROR: 0x62, BIZ_DATA: 0x63,
     BIZ_CLOSE: 0x64, BIZ_CLOSE_OK: 0x65});
   const textEncoder = new TextEncoder();
@@ -38,7 +35,7 @@
     for (const part of parts) { result.set(part, offset); offset += part.length; }
     return result;
   }
-  function encodeVarint(value, max = MAX_MOQ_VARINT) {
+  function encodeVarint(value, max = MAX_QUIC_VARINT) {
     if (typeof value !== "bigint" || value < 0n || value > max) throw new RangeError("invalid QUIC varint");
     const size = value < 64n ? 1 : value < 16384n ? 2 : value < (1n << 30n) ? 4 : 8;
     const result = new Uint8Array(size);
@@ -46,7 +43,7 @@
     result[0] |= {1: 0, 2: 64, 4: 128, 8: 192}[size];
     return result;
   }
-  function decodeVarint(data, offset = 0, max = MAX_MOQ_VARINT) {
+  function decodeVarint(data, offset = 0, max = MAX_QUIC_VARINT) {
     bytes(data);
     if (offset >= data.length) throw new Incomplete("truncated QUIC varint");
     const size = 1 << (data[offset] >> 6);
@@ -101,8 +98,17 @@
     }
     return {type, streamId: id.value, payload: data.subarray(offset)};
   }
+  function vi64(value) {
+    if (typeof value !== "bigint" || value < 0n || value >= 1n << 64n) throw new RangeError("invalid vi64");
+    let width = 1;
+    while (width <= 8 && value >= 1n << BigInt(7 * width)) ++width;
+    const data = new Uint8Array(width);
+    for (let i = width - 1; i > 0; --i) { data[i] = Number(value & 255n); value >>= 8n; }
+    data[0] = (255 << (9 - width)) | Number(value);
+    return data;
+  }
   class Reader {
-    constructor(data) { this.data = bytes(data); this.offset = 0; }
+    constructor(data, business = false) { this.data = bytes(data); this.offset = 0; this.business = business; }
     take(length) {
       if (typeof length === "bigint") {
         if (length > BigInt(this.data.length - this.offset)) throw new Incomplete("truncated payload");
@@ -112,7 +118,17 @@
       const value = this.data.subarray(this.offset, this.offset + length); this.offset += length; return value;
     }
     u8() { return this.take(1)[0]; }
-    varint() { const result = decodeVarint(this.data, this.offset); this.offset += result.size; return result.value; }
+    varint() {
+      if (this.business) {
+        const result = decodeVarint(this.data, this.offset); this.offset += result.size; return result.value;
+      }
+      const first = this.u8();
+      let width = 1;
+      for (let mask = 128; first & mask; mask >>= 1) ++width;
+      let value = BigInt(first & (255 >>> width));
+      for (const byte of this.take(width - 1)) value = (value << 8n) | BigInt(byte);
+      return value;
+    }
     string() { return textDecoder.decode(this.take(this.varint())); }
     namespace() {
       const count = this.varint();
@@ -120,92 +136,83 @@
       return Array.from({length: Number(count)}, () => this.string());
     }
     track() { return {namespace: this.namespace(), name: this.string()}; }
-    params() {
-      const count = this.varint();
-      if (count > 1024n) throw new RangeError("too many parameters");
+    pairs() {
       const result = new Map();
-      for (let i = 0n; i < count; ++i) {
-        const key = this.varint();
-        if (result.has(key)) throw new RangeError("duplicate parameter");
-        result.set(key, (key & 1n) ? this.string() : this.varint());
+      let key = 0n;
+      while (this.offset < this.data.length) {
+        key += this.varint();
+        result.set(key, key & 1n ? this.take(this.varint()).slice() : this.varint());
+      }
+      return result;
+    }
+    params() {
+      const result = new Map();
+      let key = 0n;
+      for (let i = this.varint(); i > 0n; --i) {
+        key += this.varint();
+        if ([0x10n, 0x20n, 0x22n].includes(key)) result.set(key, this.u8());
+        else if (key === 9n) result.set(key, {group: this.varint(), object: this.varint()});
+        else if (key === 8n) result.set(key, this.varint());
+        else if (key === 0x21n && this.varint() === 4n) {
+          const start = {group: this.varint(), object: this.varint()};
+          result.set(key, {start, end: {group: start.group + this.varint(), object: this.varint()}});
+        } else throw new Error("unsupported request parameter");
       }
       return result;
     }
     finish() { if (this.offset !== this.data.length) throw new RangeError("unexpected MoQ trailing bytes"); }
   }
   function string(value) { const data = textEncoder.encode(value); return concat(encodeVarint(BigInt(data.length)), data); }
+  function moqString(value) { const data = textEncoder.encode(value); return concat(vi64(BigInt(data.length)), data); }
   function namespace(parts) {
     if (!Array.isArray(parts) || !parts.length || parts.length > 32 || parts.some(part => typeof part !== "string" || !part)) {
       throw new TypeError("nonempty namespace components required");
     }
-    return concat(encodeVarint(BigInt(parts.length)), ...parts.map(string));
+    return concat(vi64(BigInt(parts.length)), ...parts.map(moqString));
   }
-  function track(value) { return concat(namespace(value.namespace), string(value.name)); }
-  function params(entries = []) {
-    return concat(encodeVarint(BigInt(entries.length)), ...entries.map(([key, value]) =>
-      concat(encodeVarint(key), (key & 1n) ? string(value) : encodeVarint(value))));
-  }
-  // MoqSignalPaser and WriteVarintLength use a fixed u16 network-order length.
+  function track(value) { return concat(namespace(value.namespace), moqString(value.name)); }
   function control(type, payload) {
     bytes(payload);
     if (payload.length > 65535) throw new RangeError("control message too large");
-    return concat(encodeVarint(BigInt(type)), Uint8Array.of(payload.length >> 8, payload.length & 255), payload);
+    return concat(vi64(BigInt(type)), Uint8Array.of(payload.length >> 8, payload.length & 255), payload);
   }
   function biz(type, payload = EMPTY) { return concat(encodeVarint(BigInt(type)), encodeVarint(BigInt(payload.length)), payload); }
-  function setup() {
-    return control(MoqType.CLIENT_SETUP, concat(encodeVarint(1n), encodeVarint(VERSION), params([[0xb0n, 3n]])));
-  }
-  function location(value = {type: 2n}) {
-    const parts = [encodeVarint(value.type)];
-    if (value.type === 3n || value.type === 4n) parts.push(encodeVarint(value.group), encodeVarint(value.object));
-    if (value.type === 4n) parts.push(encodeVarint(value.endGroup));
-    return concat(...parts);
-  }
-  function readLocation(reader) {
-    const value = {type: reader.varint()};
-    if (value.type === 3n || value.type === 4n) { value.group = reader.varint(); value.object = reader.varint(); }
-    if (value.type === 4n) value.endGroup = reader.varint();
-    if (![1n, 2n, 3n, 4n, 250n].includes(value.type)) throw new RangeError("invalid location type");
-    return value;
-  }
+  function setup() { return control(MoqType.SETUP, concat(vi64(0xb0n), vi64(3n))); }
   function parseControl(type, payload) {
-    const r = new Reader(payload); const result = {type};
-    if (type === MoqType.SERVER_SETUP) { result.version = r.varint(); result.params = r.params(); }
-    else if (type === MoqType.MAX_REQUEST_ID) result.maxRequestId = r.varint();
-    else if (type === MoqType.SUBSCRIBE_OK) {
-      result.requestId = r.varint(); result.trackAlias = r.varint(); result.expires = r.varint();
-      result.groupOrder = r.u8(); const exists = r.u8();
-      if (exists > 1) throw new RangeError("invalid content-exists flag");
-      if (exists) result.largest = {group: r.varint(), object: r.varint()};
-      result.params = r.params();
-    } else if (type === MoqType.PUBLISH || type === MoqType.SUBSCRIBE) {
-      result.requestId = r.varint(); result.track = r.track();
-      if (type === MoqType.PUBLISH) {
-        result.trackAlias = r.varint(); result.groupOrder = r.u8(); const exists = r.u8();
-        if (exists > 1) throw new RangeError("invalid content-exists flag");
-        if (exists) result.largest = {group: r.varint(), object: r.varint()};
-        result.forward = r.u8();
-      } else { result.priority = r.u8(); result.groupOrder = r.u8(); result.forward = r.u8(); result.location = readLocation(r); }
-      result.params = r.params();
-    } else if (type === MoqType.PUBLISH_OK) {
-      result.requestId = r.varint(); result.forward = r.u8(); result.priority = r.u8();
-      result.groupOrder = r.u8(); result.location = readLocation(r); result.params = r.params();
-    } else if (type === MoqType.FETCH) {
-      result.requestId = r.varint(); result.priority = r.u8(); result.groupOrder = r.u8(); result.fetchType = r.varint();
-      if (result.fetchType === 1n) { result.track = r.track(); result.start = {group: r.varint(), object: r.varint()}; result.end = {group: r.varint(), object: r.varint()}; }
-      else if (result.fetchType === 2n || result.fetchType === 3n) { result.joiningRequestId = r.varint(); result.joiningStart = r.varint(); }
-      else throw new RangeError("invalid Fetch type");
-      result.params = r.params();
-    } else if (type === MoqType.FETCH_OK) {
-      result.requestId = r.varint(); result.groupOrder = r.u8(); result.endOfTrack = r.u8();
-      result.end = {group: r.varint(), object: r.varint()}; result.params = r.params();
-    } else if ([5, 8, 0x13, 0x19, 0x1f].includes(type)) {
-      result.requestId = r.varint(); result.errorCode = r.varint(); result.reason = r.string();
-    } else if ([6, 0x11].includes(type)) {
-      result.requestId = r.varint(); result.namespace = r.namespace(); result.params = r.params();
-    } else if ([7, 0x12, 10, 0x17].includes(type)) result.requestId = r.varint();
-    else { result.payload = payload.slice(); return result; }
-    r.finish(); return result;
+    const r = new Reader(payload);
+    const result = {type};
+    switch (type) {
+      case MoqType.SETUP:
+        result.params = r.pairs(); break;
+      case MoqType.SUBSCRIBE:
+      case MoqType.FETCH:
+      case MoqType.PUBLISH:
+        result.requestId = r.varint(); result.track = r.track();
+        if (type === MoqType.PUBLISH) result.trackAlias = r.varint();
+        result.params = r.params();
+        if (type === MoqType.PUBLISH) result.properties = r.pairs();
+        break;
+      case MoqType.REQUEST_OK:
+      case MoqType.SUBSCRIBE_OK:
+      case MoqType.FETCH_OK:
+        if (type === MoqType.SUBSCRIBE_OK) result.trackAlias = r.varint();
+        if (type === MoqType.FETCH_OK) {
+          result.endOfTrack = r.u8(); result.end = {group: r.varint(), object: r.varint()};
+        }
+        result.params = r.params(); result.properties = r.pairs(); break;
+      case MoqType.REQUEST_ERROR:
+        result.errorCode = r.varint(); result.retry = r.varint(); result.reason = r.string(); break;
+      case MoqType.PUBLISH_DONE:
+        result.status = r.varint(); result.streamCount = r.varint(); result.reason = r.string(); break;
+      case MoqType.NAMESPACE:
+      case MoqType.NAMESPACE_DONE:
+        result.suffix = r.namespace(); break;
+      case MoqType.REQUEST_UPDATE:
+        result.requestId = r.varint(); result.params = r.params(); break;
+      default: throw new RangeError("unknown MoQ message");
+    }
+    r.finish();
+    return result;
   }
   class MessageParser {
     constructor(business = false) { this.business = business; this.buffer = EMPTY; }
@@ -213,23 +220,24 @@
       if (this.buffer.length + data.length > MAX_BUFFER) throw new RangeError("MoQ receive buffer limit");
       this.buffer = concat(this.buffer, data); const messages = [];
       while (this.buffer.length) {
-        const r = new Reader(this.buffer);
+        const r = new Reader(this.buffer, this.business);
+        let type, payload;
         try {
-          const type = r.varint();
+          type = r.varint();
           const length = this.business ? r.varint() : BigInt((r.u8() << 8) | r.u8());
           if (length > BigInt(MAX_BUFFER)) throw new RangeError("MoQ message exceeds test-client limit");
-          const payload = r.take(length).slice();
-          this.buffer = this.buffer.slice(r.offset);
-          if (type > 255n) throw new RangeError("unsupported MoQ message type");
-          messages.push(this.business ? parseBiz(Number(type), payload) : parseControl(Number(type), payload));
+          payload = r.take(length).slice();
         } catch (error) { if (error instanceof Incomplete) break; throw error; }
+        this.buffer = this.buffer.slice(r.offset);
+        if (type > 0xffffn) throw new RangeError("unsupported MoQ message type");
+        messages.push(this.business ? parseBiz(Number(type), payload) : parseControl(Number(type), payload));
       }
       if (end && this.buffer.length) throw new RangeError("FIN with incomplete MoQ message");
       return messages;
     }
   }
   function parseBiz(type, payload) {
-    const r = new Reader(payload); const result = {type};
+    const r = new Reader(payload, true); const result = {type};
     if (type === MoqType.BIZ_OPEN) { result.version = r.varint(); result.namespace = r.string(); result.name = r.string(); }
     else if (type === MoqType.BIZ_OPEN_ERROR) { result.errorCode = r.varint(); result.reason = r.string(); }
     else if (type === MoqType.BIZ_DATA) { result.from = r.string(); result.to = r.string(); result.payload = r.take(r.data.length - r.offset).slice(); }
@@ -242,18 +250,18 @@
     bytes(payload);
     if (!payload.length) throw new RangeError("use an object status for empty objects");
     // SUBGROUP_HEADER_SG (0x14): explicit subgroup, priority, no extensions.
-    return concat(encodeVarint(0x14n), encodeVarint(trackAlias), encodeVarint(group), encodeVarint(subgroup),
-      Uint8Array.of(priority), encodeVarint(object), encodeVarint(BigInt(payload.length)), payload);
+    return concat(vi64(0x14n), vi64(trackAlias), vi64(group), vi64(subgroup),
+      Uint8Array.of(priority), vi64(object), vi64(BigInt(payload.length)), payload);
   }
   function datagram({trackAlias, group = 0n, object = 0n, priority = 128, payload}) {
     if (!bytes(payload).length) throw new RangeError("empty datagram object");
-    return concat(encodeVarint(object === 0n ? 4n : 0n), encodeVarint(trackAlias), encodeVarint(group),
-      object === 0n ? EMPTY : encodeVarint(object), Uint8Array.of(priority), payload);
+    return concat(vi64(object === 0n ? 4n : 0n), vi64(trackAlias), vi64(group),
+      object === 0n ? EMPTY : vi64(object), Uint8Array.of(priority), payload);
   }
   function parseDatagram(data) {
     const r = new Reader(data); const type = Number(r.varint());
-    if (!(type <= 7 || [0x20, 0x21, 0x24, 0x25].includes(type))) throw new RangeError("invalid draft-14 datagram type");
-    const value = {kind: "datagram", trackAlias: r.varint(), group: r.varint(), object: (type & 4) ? 0n : r.varint(), priority: r.u8()};
+    if (type > 0x2f || (type & 0x10) || (type & 0x22) === 0x22) throw new RangeError("invalid draft-22 datagram type");
+    const value = {kind: "datagram", trackAlias: r.varint(), group: r.varint(), object: (type & 4) ? 0n : r.varint(), priority: type & 8 ? 128 : r.u8()};
     if (type & 1) value.extensions = r.take(r.varint()).slice();
     if (type & 0x20) { value.status = r.varint(); r.finish(); value.payload = EMPTY; }
     else value.payload = r.take(r.data.length - r.offset).slice();
@@ -269,10 +277,10 @@
         try {
           const type = Number(r.varint());
           if (type === 5) this.header = {kind: "fetch", requestId: r.varint()};
-          else if (type >= 0x10 && type <= 0x1d && (type & 6) !== 6) {
+          else if ((type & 0x10) && type <= 0x7d && (type & 6) !== 6) {
             const header = {kind: "subgroup", type, trackAlias: r.varint(), group: r.varint()};
-            header.subgroup = (type & 4) ? r.varint() : 0n; header.priority = r.u8(); this.header = header;
-          } else throw new RangeError("unsupported draft-14 stream type");
+            header.subgroup = (type & 4) ? r.varint() : 0n; header.priority = type & 0x20 ? 128 : r.u8(); this.header = header;
+          } else throw new RangeError("unsupported draft-22 stream type");
           this.buffer = this.buffer.slice(r.offset);
         } catch (error) { if (!(error instanceof Incomplete)) throw error; }
       }
@@ -280,8 +288,15 @@
         const r = new Reader(this.buffer); const value = {...this.header};
         try {
           if (value.kind === "fetch") {
-            value.group = r.varint(); value.subgroup = r.varint(); value.object = r.varint(); value.priority = r.u8();
-            value.extensions = r.take(r.varint()).slice();
+            const flags = r.varint();
+            const prev = this.previousFetch;
+            if (flags > 127n || (!prev && (flags & 28n) !== 28n)) throw new RangeError("invalid FETCH flags");
+            const mode = flags & 64n ? 0n : flags & 3n;
+            value.group = flags & 8n ? (prev ? prev.group + 1n : 0n) + r.varint() : prev.group;
+            value.subgroup = mode === 3n ? r.varint() : mode ? prev.subgroup + mode - 1n : 0n;
+            value.object = flags & 4n ? (flags & 8n ? 0n : prev.object) + r.varint() : prev.object + 1n;
+            value.priority = flags & 16n ? r.u8() : prev.priority;
+            if (flags & 32n) value.extensions = r.take(r.varint()).slice();
           } else {
             const delta = r.varint(); value.object = this.previousObject === null ? delta : this.previousObject + delta + 1n;
             if (value.type & 1) value.extensions = r.take(r.varint()).slice();
@@ -289,7 +304,8 @@
           }
           const length = r.varint();
           if (length > BigInt(MAX_BUFFER)) throw new RangeError("object exceeds test-client limit");
-          value.status = length ? 0n : r.varint(); value.payload = r.take(length).slice();
+          value.status = length || value.kind === "fetch" ? 0n : r.varint(); value.payload = r.take(length).slice();
+          if (value.kind === "fetch") this.previousFetch = value;
           if (value.kind === "subgroup" && (value.type & 6) === 2 && this.previousObject === null) this.header.subgroup = value.object;
           this.previousObject = value.object; this.buffer = this.buffer.slice(r.offset); objects.push(value);
         } catch (error) { if (error instanceof Incomplete) break; throw error; }
@@ -441,7 +457,7 @@
   class Client extends Events {
     constructor() {
       super(); this.state = "NEW"; this.nextRequestId = 0n; this.pending = new Map(); this.parsers = new Map();
-      this.controlParser = new MessageParser(); this.controlStreamId = null; this.incomingSetupBytes = 0;
+      this.remoteControl = null; this.controlStreamId = null; this.incomingSetupBytes = 0;
     }
     async connect(url, {WebSocketClass = globalThis.WebSocket, timeout = 5000} = {}) {
       if (this.state !== "NEW") throw new Error("create a new client for every connection");
@@ -457,8 +473,8 @@
         const timer = setTimeout(() => { finish(new Error("MoQ SETUP timeout")); socket.close(4005); }, timeout);
         socket.onopen = async () => {
           if (socket.protocol !== SUBPROTOCOL) { finish(new Error("WebSocket subprotocol mismatch")); socket.close(4001); return; }
-          this.state = "WAIT_SETUP"; this.controlStreamId = 0n; this.transport.startKeepalive();
-          try { await this.transport.openStream(false, initial); }
+          this.state = "WAIT_SETUP"; this.controlStreamId = 2n; this.transport.startKeepalive();
+          try { await this.transport.openStream(true, initial); }
           catch (error) { finish(error); socket.close(4003); }
         };
         socket.onmessage = event => {
@@ -476,98 +492,115 @@
     handleTransport(event) {
       if (event.kind === "rtt") { this.emit(event); return; }
       if (event.kind === "closed") {
-        this.parsers.clear(); this.controlParser.buffer = EMPTY;
+        this.parsers.clear();
         for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("connection closed")); }
         this.pending.clear(); this.emit(event); return;
       }
-      if (this.state !== "READY" && ((event.kind === "stream") || event.kind === "datagram" || (event.kind === "data" && event.stream.id !== this.controlStreamId))) {
-        throw new Error("business before SERVER_SETUP");
-      }
       if (event.kind === "reset") {
-        this.parsers.delete(event.streamId);
-        if (event.streamId === this.controlStreamId) this.close(4001);
+        this.finishStream(event.streamId);
         this.emit(event); return;
       }
-      if (event.kind === "datagram") { this.emit({...parseDatagram(event.payload)}); return; }
+      const stream = event.stream;
+      if (this.state !== "READY") {
+        if (event.kind === "stream" && stream.uni && this.remoteControl === null) this.remoteControl = stream.id;
+        if (!stream || stream.id !== this.remoteControl) throw new Error("business before SETUP");
+      }
+      if (event.kind === "datagram") { this.emit(parseDatagram(event.payload)); return; }
       if (event.kind === "stream") {
-        this.parsers.set(event.stream.id, event.stream.uni ? new ObjectParser() : new MessageParser(true)); this.emit(event); return;
+        this.parsers.set(stream.id, stream.uni && stream.id !== this.remoteControl ? new ObjectParser() : new MessageParser());
+        this.emit(event); return;
       }
       if (event.kind !== "data") return;
-      if (event.stream.id === this.controlStreamId) {
-        for (const message of this.controlParser.push(event.payload, event.end)) this.handleControl(message);
-        if (event.end) this.close(1000); return;
-      }
-      const parser = this.parsers.get(event.stream.id);
+      const parser = this.parsers.get(stream.id);
       if (!parser) throw new Error("missing stream parser");
-      const buffered = [...this.parsers.values()].reduce((sum, value) => sum + value.buffer.length, this.controlParser.buffer.length);
+      const buffered = [...this.parsers.values()].reduce((sum, value) => sum + value.buffer.length, 0);
       if (buffered + event.payload.length > MAX_CONNECTION_BUFFER) throw new RangeError("connection receive limit");
-      for (const value of parser.push(event.payload, event.end)) this.emit({...value, objectKind: value.kind,
-        kind: event.stream.uni ? "object" : "biz", streamId: event.stream.id});
-      if (event.end) { this.parsers.delete(event.stream.id); this.emit({kind: "fin", streamId: event.stream.id}); }
-    }
-    handleControl(message) {
-      if (this.state === "WAIT_SETUP") {
-        if (message.type !== MoqType.SERVER_SETUP || message.version !== VERSION) throw new Error("invalid SERVER_SETUP");
-        this.state = "READY"; this.bidiVersion = message.params.get(0xb0n); this.emit({kind: "ready", version: message.version}); return;
+      for (const value of parser.push(event.payload, event.end)) {
+        if (parser instanceof ObjectParser) this.emit({...value, objectKind: value.kind, kind: "object", streamId: stream.id});
+        else if (parser.business) this.emit({...value, kind: "biz", streamId: stream.id});
+        else this.handleControl(value, stream);
       }
-      if (message.type === MoqType.SERVER_SETUP) throw new Error("repeated SERVER_SETUP");
-      const pending = this.pending.get(message.requestId);
-      if (pending && pending.types.includes(message.type)) {
-        this.pending.delete(message.requestId); clearTimeout(pending.timer);
+      if (event.end) { this.finishStream(stream.id); this.emit({kind: "fin", streamId: stream.id}); }
+    }
+    finishStream(id) {
+      this.parsers.delete(id);
+      if (id === this.remoteControl || id === this.controlStreamId) this.close(4001);
+      const pending = this.pending.get(id);
+      if (pending) {
+        this.pending.delete(id); clearTimeout(pending.timer); pending.reject(new Error("request stream closed"));
+      }
+    }
+    handleControl(message, stream) {
+      if (this.state === "WAIT_SETUP") {
+        if (message.type !== MoqType.SETUP || stream.id !== this.remoteControl) throw new Error("invalid SETUP");
+        this.state = "READY"; this.bidiVersion = message.params.get(0xb0n); this.emit({kind: "ready", version: VERSION}); return;
+      }
+      if (message.type === MoqType.SETUP) throw new Error("repeated SETUP");
+      message.streamId = stream.id;
+      message.requestId ??= stream.requestId;
+      const pending = this.pending.get(stream.id);
+      if (pending && (pending.ok === message.type || message.type === MoqType.REQUEST_ERROR)) {
+        this.pending.delete(stream.id); clearTimeout(pending.timer);
         if (message.errorCode !== undefined) pending.reject(new Error("MoQ request rejected: " + message.errorCode));
         else pending.resolve(message);
       }
       this.emit({kind: "control", ...message});
     }
-    sendControl(type, payload) { this.ready(); return this.transport.sendStream(this.controlStreamId, control(type, payload)); }
-    request(type, makePayload, responseTypes, timeout = 5000) {
+    async request(type, payload, ok = MoqType.REQUEST_OK, timeout = 5000) {
       this.ready();
-      if (this.pending.size >= 128) return Promise.reject(new RangeError("pending request limit"));
+      if (this.pending.size >= 128) throw new RangeError("pending request limit");
       const requestId = this.nextRequestId; this.nextRequestId += 2n;
+      const stream = await this.transport.openStream(false, control(type, concat(vi64(requestId), payload)));
+      stream.requestId = requestId;
+      this.parsers.set(stream.id, new MessageParser());
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { this.pending.delete(requestId); reject(new Error("MoQ request timed out")); }, timeout);
-        this.pending.set(requestId, {resolve, reject, timer, types: responseTypes});
-        try { this.sendControl(type, concat(encodeVarint(requestId), makePayload())).catch(error => { clearTimeout(timer); this.pending.delete(requestId); reject(error); }); }
-        catch (error) { clearTimeout(timer); this.pending.delete(requestId); reject(error); }
+        const timer = setTimeout(() => {
+          this.pending.delete(stream.id); this.parsers.delete(stream.id);
+          this.transport.resetStream(stream.id).catch(() => {});
+          reject(new Error("MoQ request timed out"));
+        }, timeout);
+        this.pending.set(stream.id, {resolve, reject, timer, ok});
       });
     }
     publish(fullTrackName, trackAlias = 1n) {
-      return this.request(MoqType.PUBLISH, () => concat(track(fullTrackName), encodeVarint(trackAlias), Uint8Array.of(1, 0, 1), params()), [MoqType.PUBLISH_OK, MoqType.PUBLISH_ERROR]);
+      return this.request(MoqType.PUBLISH, concat(track(fullTrackName), vi64(trackAlias), Uint8Array.of(0)));
     }
-    subscribe(fullTrackName, filter = {type: 2n}) {
-      return this.request(MoqType.SUBSCRIBE, () => concat(track(fullTrackName), Uint8Array.of(128, 1, 1), location(filter), params()), [MoqType.SUBSCRIBE_OK, MoqType.SUBSCRIBE_ERROR]);
+    subscribe(fullTrackName) {
+      return this.request(MoqType.SUBSCRIBE, concat(track(fullTrackName), Uint8Array.of(0)), MoqType.SUBSCRIBE_OK);
     }
-    publishNamespace(parts) { return this.request(6, () => concat(namespace(parts), params()), [7, 8]); }
-    subscribeNamespace(parts) { return this.request(0x11, () => concat(namespace(parts), params()), [0x12, 0x13]); }
-    unsubscribe(requestId) { return this.sendControl(MoqType.UNSUBSCRIBE, encodeVarint(requestId)); }
-    unsubscribeNamespace(parts) { return this.sendControl(MoqType.UNSUBSCRIBE_NAMESPACE, namespace(parts)); }
-    fetch(fullTrackName, start, end, options = {}) {
-      const fetchType = options.type || 1n;
-      return this.request(MoqType.FETCH, () => concat(Uint8Array.of(128, 1), encodeVarint(fetchType),
-        fetchType === 1n ? concat(track(fullTrackName), encodeVarint(start.group), encodeVarint(start.object), encodeVarint(end.group), encodeVarint(end.object)) :
-          concat(encodeVarint(options.joiningRequestId), encodeVarint(options.joiningStart)), params()), [MoqType.FETCH_OK, MoqType.FETCH_ERROR]);
+    publishNamespace(parts) { return this.request(MoqType.PUBLISH_NAMESPACE, concat(namespace(parts), Uint8Array.of(0))); }
+    subscribeNamespace(parts) { return this.request(MoqType.SUBSCRIBE_NAMESPACE, concat(namespace(parts), Uint8Array.of(0))); }
+    subscribeTracks(parts) { return this.request(MoqType.SUBSCRIBE_TRACKS, concat(namespace(parts), Uint8Array.of(0))); }
+    fetch(fullTrackName, start, end) {
+      return this.request(MoqType.FETCH, concat(track(fullTrackName), Uint8Array.of(1, 0x21, 4),
+        vi64(start.group), vi64(start.object), vi64(end.group - start.group), vi64(end.object)), MoqType.FETCH_OK);
     }
-    cancelFetch(requestId) { return this.sendControl(MoqType.FETCH_CANCEL, encodeVarint(requestId)); }
-    acknowledgePublish(message, forward = true) {
-      return this.sendControl(MoqType.PUBLISH_OK, concat(encodeVarint(message.requestId), Uint8Array.of(forward ? 1 : 0, 128, 1), location(), params()));
+    acknowledgePublish(message, accept = true) {
+      if (!accept) return this.transport.sendStream(message.streamId, control(MoqType.REQUEST_ERROR, Uint8Array.of(3, 0, 0)), true);
+      return this.transport.sendStream(message.streamId, control(MoqType.REQUEST_OK, Uint8Array.of(0)));
     }
     acknowledgeSubscribe(message, trackAlias) {
-      return this.sendControl(MoqType.SUBSCRIBE_OK, concat(encodeVarint(message.requestId), encodeVarint(trackAlias), encodeVarint(0n), Uint8Array.of(1, 0), params()));
+      return this.transport.sendStream(message.streamId, control(MoqType.SUBSCRIBE_OK, concat(vi64(trackAlias), Uint8Array.of(0))));
     }
     async sendObject(value) {
       this.ready(); const stream = await this.transport.openStream(true, subgroup(value));
       await this.transport.sendStream(stream.id, EMPTY, true); return stream.id;
     }
     sendObjectDatagram(value) { this.ready(); return this.transport.sendDatagram(datagram(value)); }
-    async sendFetchResponse(requestId, end, objects) {
-      await this.sendControl(MoqType.FETCH_OK, concat(encodeVarint(requestId), Uint8Array.of(1, 0), encodeVarint(end.group), encodeVarint(end.object), params()));
-      const stream = await this.transport.openStream(true, concat(encodeVarint(5n), encodeVarint(requestId)));
+    async sendFetchResponse(request, end, objects) {
+      const reply = concat(Uint8Array.of(0), vi64(end.group), vi64(end.object), Uint8Array.of(0));
+      await this.transport.sendStream(request.streamId, control(MoqType.FETCH_OK, reply), true);
+      const stream = await this.transport.openStream(true, concat(vi64(5n), vi64(request.requestId)));
+      let previous;
       for (const object of objects) {
         const payload = bytes(object.payload);
-        const encoded = concat(encodeVarint(object.group), encodeVarint(object.subgroup || 0n), encodeVarint(object.object),
-          Uint8Array.of(object.priority === undefined ? 128 : object.priority), encodeVarint(0n), encodeVarint(BigInt(payload.length)),
-          payload.length ? payload : encodeVarint(object.status || 0n));
+        const sameGroup = previous && object.group === previous.group;
+        const encoded = concat(Uint8Array.of(sameGroup ? 0x17 : 0x1f),
+          sameGroup ? EMPTY : vi64(previous ? object.group - previous.group - 1n : object.group),
+          vi64(object.subgroup || 0n), vi64(sameGroup ? object.object - previous.object : object.object),
+          Uint8Array.of(object.priority ?? 128), vi64(BigInt(payload.length)), payload);
         await this.transport.sendStream(stream.id, encoded);
+        previous = object;
       }
       await this.transport.sendStream(stream.id, EMPTY, true); return stream.id;
     }
@@ -595,5 +628,5 @@
   }
   return {Client, WebSocketTransport, Type, MoqType, SUBPROTOCOL, VERSION, MAX_VARINT, MAX_MESSAGE,
     encodeVarint, decodeVarint, encodeEnvelope, decodeEnvelope, concat, control, biz, setup,
-    params, namespace, track, subgroup, datagram, parseDatagram, parseControl, MessageParser, ObjectParser};
+    vi64, namespace, track, subgroup, datagram, parseDatagram, parseControl, MessageParser, ObjectParser};
 });

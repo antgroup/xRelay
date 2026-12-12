@@ -1,13 +1,11 @@
 # xRelay
 
-> **开发分支（P2）** 原生 QUIC 已切换到 `moqt-22`，支持 SETUP 和独立请求流。当前请求返回 `NOT_SUPPORTED`，原生 QUIC 对象转发与 QUIC ↔ WebSocket 演示暂不可用。WebTransport 和 WS/WSS 仍使用 draft-14。下方 draft-14 示例适用于 `main`。
-
 [English](README.md) | 简体中文
 
 [![平台：Linux](https://img.shields.io/badge/platform-Linux-blue)](docs/Build.md)
 [![许可证：MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-xRelay 是一个 [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-14) 转发服务。发布端可以通过原生 QUIC 发布视频 Track，订阅端通过 xRelay 的 WebSocket 适配协议接收同一条 Track。[试用 QUIC ↔ WebSocket 数据 Track 演示](docs/GettingStarted.zh-CN.md#实时数据-track-演示)
+xRelay 是一个 [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22) 转发服务。发布端可以通过原生 QUIC 发布视频 Track，订阅端通过 xRelay 的 WebSocket 适配协议接收同一条 Track。[试用 QUIC ↔ WebSocket 数据 Track 演示](docs/GettingStarted.zh-CN.md#实时数据-track-演示)
 
 xRelay 基于 C++17 和 [xquic](https://github.com/alibaba/xquic) 构建，支持原生 QUIC、WebTransport 和 WS/WSS 接入。
 
@@ -19,7 +17,7 @@ xRelay 基于 C++17 和 [xquic](https://github.com/alibaba/xquic) 构建，支�
 - **发现与获取。** 按 Namespace 前缀订阅可以发现已有和新发布的 Track。通过 Fetch 可以从已连接的发布端获取指定范围的对象。
 - **双向业务消息。** 除了媒体对象，客户端还可以通过 xRelay 的 BIDI 扩展，在同一房间内已打开的同名通道上发送单播或广播消息。
 
-xRelay 实现了 MoQ Transport draft-14 的部分语义。在原生 QUIC 上，互通测试覆盖与 Cloudflare `moq-rs`、`aiomoqt`、Meta `moxygen` 的控制消息交互，以及 OpenMOQ 测试套件中的对象转发用例。
+xRelay 支持 MoQ Transport draft-22 的部分语义。独立客户端 aiomoqt 验证原生 QUIC 和 WebTransport 的会话建立、命名空间发现、发布订阅和对象转发。WS/WSS 使用 xRelay 的 WebSocket 适配协议。
 
 ## 整体架构
 
@@ -29,7 +27,6 @@ xRelay 实现了 MoQ Transport draft-14 的部分语义。在原生 QUIC 上，�
 
 ## 路线图
 
-- **升级至 MoQ Transport draft-22。** 使用独立的 MoQ 客户端验证会话建立、发布订阅和对象转发。
 - **发布容器运行镜像。** 将带版本标签的 xRelay 运行镜像发布到 GitHub Container Registry（GHCR），方便用户直接用 Docker 启动。
 - **公开性能基准。** 提供可复现的基准测试，记录不同订阅者数量下的对象转发吞吐和资源占用。
 - **支持大规模组网。** 通过共享控制面发现发布源所在的 Relay，由多个 xRelay 节点协同转发 MoQ 对象。

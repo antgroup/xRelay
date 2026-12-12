@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "src/MoqMessage.h"
+#include "src/MoqStream.h"
 #include "src/biz/MoqBizParser.h"
 #include "src/util/moq/MoqUtil.h"
 #include "src/util/moq/QuicUtil.h"
@@ -69,28 +70,19 @@ void appendString(std::vector<uint8_t>& output, const std::string& value)
 
 TEST(BizCodecTest, SetupBidiCapabilityRoundTrips)
 {
-    ClientSetup setup;
-    setup.supportedVersions.push_back(0xff00000E);
-    setup.params.insertParam(Parameter(PARAM_KEY_BIDI_CHANNEL, BIDI_CHANNEL_VERSION));
+    for (uint64_t version : {BIDI_CHANNEL_VERSION, BIDI_CHANNEL_VERSION + 1}) {
+        const moq::Setup setup{{{PARAM_KEY_BIDI_CHANNEL, version}}};
+        std::array<uint8_t, 32> encoded{};
+        const auto length = moq::encodeMessage(encoded.data(), encoded.size(), {moq::Type::SETUP, setup});
+        ASSERT_GT(length, 0u);
 
-    std::array<uint8_t, 256> encoded{};
-    ErrorCode code = ErrorCode::NO_ERROR;
-    MoqMsgWriter writer;
-    const int length = writer.writeClientSetup(encoded.data(), encoded.size(), setup, code);
-    EXPECT_TRUE(length > 3 && code == ErrorCode::NO_ERROR) << "CLIENT_SETUP with BIDI_CHANNEL encodes";
-
-    uint64_t type = 0;
-    const int typeLength = QuicUtil::readVint(encoded.data(), encoded.data() + length, &type);
-    const uint64_t payloadLength = (static_cast<uint64_t>(encoded[typeLength]) << 8) | encoded[typeLength + 1];
-    ClientSetup decoded;
-    MoqMsgParser parser;
-    const int processed = parser.parseClientSetup(encoded.data() + typeLength + 2, payloadLength, decoded, code);
-    bool capabilityFound = false;
-    for (const auto& parameter : decoded.params) {
-        capabilityFound = capabilityFound || (parameter.key == PARAM_KEY_BIDI_CHANNEL && parameter.asUint64 == BIDI_CHANNEL_VERSION);
+        moq::ControlStream stream;
+        const auto result =
+            stream.decoder.process(encoded.data(), length, false, [&](moq::Message&& message, size_t) { return stream.accept(message); });
+        EXPECT_EQ(result, moq::MessageDecoder::Result::NeedInput);
+        EXPECT_TRUE(stream.setupReceived);
+        EXPECT_EQ(stream.businessEnabled, version == BIDI_CHANNEL_VERSION);
     }
-    EXPECT_TRUE(type == static_cast<uint64_t>(MoqMsgType::CLIENT_SETUP) && processed == static_cast<int>(payloadLength) && capabilityFound)
-        << "CLIENT_SETUP BIDI_CHANNEL uses the existing even-key varint codec";
 }
 
 TEST(BizCodecTest, OpenRoundTrips)

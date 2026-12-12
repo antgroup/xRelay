@@ -21,7 +21,6 @@ public:
 
 class StandaloneTestConnection : public MConnection {
 public:
-    // The draft-14 fixtures use the WebTransport adapter. Native tests select raw QUIC explicitly.
     explicit StandaloneTestConnection(uint64_t id, QuicConnType type = QuicConnTypeWt)
         : MConnection(id), type_(type), stream_(this, MCBidiStream), responseStream_(this, MCUniStream)
     {
@@ -135,6 +134,14 @@ public:
     void closeConnection(uint64_t id, uint16_t = 1000) override { if (connections.count(id)) connections.at(id)->close(); }
     bool isConnectionClosed(uint64_t id) override { return !connections.count(id) || connections.at(id)->isClosed(); }
     void setSessionReady(uint64_t) override {}
+    void expireSubgroup(uint64_t id, const SubgroupHeader& subgroup) override
+    {
+        connections.at(id)->expireSubgroup(subgroup);
+    }
+    void setFetchDescending(uint64_t id, uint64_t request, bool enabled) override
+    {
+        connections.at(id)->setFetchDescending(request, enabled);
+    }
     void bindInboundAlias(uint64_t id, uint64_t alias, uint64_t publication) override
     {
         connections.at(id)->bindInboundAlias(alias, publication);
@@ -187,10 +194,10 @@ public:
     {
         return connections.at(id)->relayFetchStreamEnd(requestId);
     }
-    void relayFetchAbort(uint64_t id, uint64_t requestId) override
+    void relayFetchAbort(uint64_t id, uint64_t requestId, uint64_t reason) override
     {
         if (connections.count(id))
-            connections.at(id)->relayFetchAbort(requestId);
+            connections.at(id)->relayFetchAbort(requestId, reason);
     }
     std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) override
     {
@@ -218,16 +225,27 @@ public:
             writes.push_back({id, sid, std::vector<uint8_t>(data, data + size)});
         return sent;
     }
+    StreamId nextRequest = 1000;
+    std::set<uint64_t> sentSetup;
     StreamId openStream(uint64_t id, MCStreamType type) override {
-        return isConnectionClosed(id) ? 0 : connections.at(id)->openStream(type);
+        if (isConnectionClosed(id))
+            return 0;
+        if (type == MCBidiStream || sentSetup.insert(id).second) {
+            const auto stream = nextRequest++;
+            bizStreams.emplace(id, stream);
+            return stream;
+        }
+        return connections.at(id)->openStream(type);
     }
-    void closeStream(uint64_t id, StreamId sid) override
+    std::map<std::pair<uint64_t, StreamId>, uint64_t> resetReasons;
+    void closeStream(uint64_t id, StreamId sid, uint64_t reason = 0) override
     {
+        resetReasons[{id, sid}] = reason;
         if (bizStreams.count({id, sid})) {
             bizResets.emplace(id, sid);
         }
         else if (connections.count(id)) {
-            connections.at(id)->closeStream(sid);
+            connections.at(id)->closeStream(sid, reason);
         }
     }
     DatagramId sendDataGram(uint64_t id, const uint8_t* data, size_t size) override {
@@ -286,29 +304,73 @@ protected:
         connections_.back()->setIngressObserver(relay_.get());
         relay_->onConnectionCreate(id, type == QuicConnTypeWebSocket ? ConnectionType::WebSocket : ConnectionType::WebTransport);
         auto session = relay_->connMap_.at(id);
-        connections_.back()->ingressStreamCreate(1, MCBidiStream, CreateDir::Passive, relay_->moqStreamLimit());
-        session->handleStreamCreate(1, MCBidiStream, CreateDir::Passive);
+        auto& conn = *connections_.back();
+        EXPECT_TRUE(conn.ingressStreamCreate(1, MCBidiStream, CreateDir::Passive, 400));
+        EXPECT_TRUE(conn.ingressStreamCreate(2, MCUniStream, CreateDir::Passive, 400));
         if (setup)
-            session->onClientSetup(clientSetup());
+            completeSetup(session);
+        service_.writes.clear();
         return session;
     }
+    std::shared_ptr<MoqSession> connectNative()
+    {
+        const uint64_t id = connections_.size() + 101;
+        connections_.push_back(std::make_unique<StandaloneTestConnection>(id, QuicConnTypeQuicRaw));
+        auto& conn = *connections_.back();
+        service_.connections[id] = &conn;
+        conn.setIngressObserver(relay_.get());
+        service_.bizStreams.emplace(id, 5);
+        relay_->onConnectionCreate(id, ConnectionType::Quic);
+        auto session = relay_->connMap_.at(id);
+        EXPECT_TRUE(conn.ingressStreamCreate(2, MCUniStream, CreateDir::Passive, 8));
+        const uint8_t setup[] = {0xaf, 0, 0, 0};
+        EXPECT_TRUE(conn.ingressData(2, setup, sizeof(setup), false, true));
+        EXPECT_TRUE(session->isSetupOk());
+        return session;
+    }
+
+    void nativeRequest(const std::shared_ptr<MoqSession>& session, StreamId stream, const moq::Message& message)
+    {
+        const auto id = session->getConnId();
+        service_.bizStreams.emplace(id, stream);
+        ASSERT_TRUE(service_.connections.at(id)->ingressStreamCreate(stream, MCBidiStream, CreateDir::Passive, 8));
+        uint8_t bytes[256];
+        const auto n = moq::encodeMessage(bytes, sizeof(bytes), message);
+        ASSERT_GT(n, 0u);
+        receive(session, stream, bytes, n, false, false);
+    }
+
+    void updateRequest(const std::shared_ptr<MoqSession>& session, StreamId stream, uint64_t id, moq::Parameters parameters)
+    {
+        uint8_t bytes[256];
+        const auto n = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::REQUEST_UPDATE, moq::Update{id, std::move(parameters)}});
+        ASSERT_GT(n, 0u);
+        receive(session, stream, bytes, n, false, false);
+    }
+
     void receive(const std::shared_ptr<MoqSession>& session, StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)
     {
         auto* conn = service_.connections.at(session->getConnId());
         ASSERT_TRUE(conn->ingressData(id, bytes, size, fin, before));
     }
-    ClientSetup clientSetup()
+    void setupIngress(MConnection& conn)
     {
-        ClientSetup setup;
-        setup.supportedVersions = {0xff00000E};
-        return setup;
+        const uint8_t setup[] = {0xaf, 0, 0, 0};
+        ASSERT_TRUE(conn.ingressStreamCreate(2, MCUniStream, CreateDir::Passive, 400));
+        ASSERT_TRUE(conn.ingressData(2, setup, sizeof(setup), false, true));
     }
+    void completeSetup(const std::shared_ptr<MoqSession>& session, moq::Setup setup = {})
+    {
+        uint8_t bytes[128];
+        auto size = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::SETUP, setup});
+        ASSERT_GT(size, 0u);
+        receive(session, 2, bytes, size, false, true);
+    }
+
     std::shared_ptr<MoqSession> connectBiz()
     {
         auto session = connect(false);
-        auto setup = clientSetup();
-        setup.params.insertParam(Parameter(PARAM_KEY_BIDI_CHANNEL, BIDI_CHANNEL_VERSION));
-        session->onClientSetup(setup);
+        completeSetup(session, moq::Setup{{{PARAM_KEY_BIDI_CHANNEL, BIDI_CHANNEL_VERSION}}});
         return session;
     }
     void openBiz(const std::shared_ptr<MoqSession>& session, StreamId streamId, const FullTrackName& name)
@@ -372,23 +434,32 @@ protected:
             MoqUtil::upsertSeqTimestamp(publish.params, seqTimestamp);
         session->onPublish(publish);
     }
-    std::vector<MoqSignalInfo> outgoingSignals(const std::shared_ptr<MoqSession>& session)
+    struct Response
     {
-        MoqControlStream parser(0xff00000E);
-        std::vector<MoqSignalInfo> signals;
+        moq::Type type;
+        StreamId stream;
+        decltype(moq::Message::body) content;
+    };
+    std::vector<Response> outgoingSignals(const std::shared_ptr<MoqSession>& session)
+    {
+        std::vector<Response> signals;
         for (const auto& write : service_.writes) {
-            if (write.connectionId != session->getConnId() || write.streamId != 1)
+            if (write.connectionId != session->getConnId() || write.bytes.empty())
                 continue;
-            const auto previousCount = signals.size();
-            const auto result = parser.process(write.bytes.data(), write.bytes.size(), [&](MoqSignalInfo&& info, bool pending) {
-                EXPECT_FALSE(pending);
-                signals.push_back(std::move(info));
-                return true;
-            });
-            EXPECT_EQ(MoqControlStream::ProcessResult::NeedInput, result);
-            EXPECT_EQ(previousCount + 1, signals.size());
+            moq::Message frame;
+            size_t consumed = 0;
+            EXPECT_EQ(moq::decodeMessage(write.bytes.data(), write.bytes.size(), frame, consumed), ErrorCode::NO_ERROR);
+            EXPECT_EQ(consumed, write.bytes.size());
+            signals.push_back({frame.type, write.streamId, std::move(frame.body)});
         }
         return signals;
+    }
+    void subscribeTrack(const std::shared_ptr<MoqSession>& session, const Subscribe& sub)
+    {
+        moq::TrackRequest req{sub.requestId, sub.fullTrackName, {}};
+        if (!sub.forward)
+            req.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
+        nativeRequest(session, 100 + sub.requestId, {moq::Type::SUBSCRIBE, req});
     }
     Subscribe subscription()
     {
@@ -401,14 +472,8 @@ protected:
     }
     std::shared_ptr<Track> startFetch(const std::shared_ptr<MoqSession>& subscriber)
     {
-        Fetch fetch;
-        fetch.requestId = 6;
-        fetch.fetchType = FetchType::Standalone;
-        fetch.standalone = FetchStandalone{};
-        fetch.standalone->fullTrackName = name_;
-        fetch.standalone->startLocation = {1, 0};
-        fetch.standalone->endLocation = {1, 9};
-        relay_->onFetch(subscriber.get(), fetch);
+        moq::LocationFilter range{moq::LocationFilter::Kind::AbsoluteRange, {1, 0}, {1, 9}};
+        nativeRequest(subscriber, 106, {moq::Type::FETCH, moq::TrackRequest{6, name_, {{moq::ParameterType::LOCATION_FILTER, range}}}});
         return relay_->namespaceManager_.findTrack(name_);
     }
     FullTrackName name_;
@@ -430,7 +495,8 @@ TEST_F(StandaloneRelayTest, TimeoutRetriesWhenApplicationQueueRejectsItsTask)
 TEST_F(StandaloneRelayTest, WebSocketRejectsBusinessStreamBeforeSetup)
 {
     auto session = connect(false, QuicConnTypeWebSocket);
-    session->handleStreamCreate(3, MCUniStream, CreateDir::Passive, true);
+    const uint8_t open[] = {0x40, 0x60};
+    receive(session, 1, open, sizeof(open), false, true);
     EXPECT_EQ("websocket_before_setup", session->closeReasonCode());
     EXPECT_FALSE(session->hasConnection());
 }
@@ -438,12 +504,7 @@ TEST_F(StandaloneRelayTest, WebSocketRejectsBusinessStreamBeforeSetup)
 TEST_F(StandaloneRelayTest, WebSocketRejectsQueuedPreSetupDataAfterReady)
 {
     auto session = connect(false, QuicConnTypeWebSocket);
-    uint8_t setup[1024];
-    ErrorCode error = ErrorCode::NO_ERROR;
-    MoqMsgWriter writer;
-    const int size = writer.writeClientSetup(setup, sizeof(setup), clientSetup(), error);
-    ASSERT_GT(size, 0);
-    receive(session, 1, setup, size, false, true);
+    completeSetup(session);
     ASSERT_TRUE(session->isSetupOk());
     const uint8_t data = 0;
     receive(session, 1, &data, 1, false, true);
@@ -454,13 +515,8 @@ TEST_F(StandaloneRelayTest, WebSocketRejectsQueuedPreSetupDataAfterReady)
 TEST_F(StandaloneRelayTest, WebSocketRejectsSetupWithPipelinedSignalBytes)
 {
     auto session = connect(false, QuicConnTypeWebSocket);
-    uint8_t data[1024];
-    ErrorCode error = ErrorCode::NO_ERROR;
-    MoqMsgWriter writer;
-    const int size = writer.writeClientSetup(data, sizeof(data) - 1, clientSetup(), error);
-    ASSERT_GT(size, 0);
-    data[size] = 0;
-    receive(session, 1, data, size + 1, false, true);
+    const uint8_t data[] = {0xaf, 0, 0, 0, 0};
+    receive(session, 2, data, sizeof(data), false, true);
     EXPECT_EQ("websocket_before_setup", session->closeReasonCode());
     EXPECT_FALSE(session->hasConnection());
 }
@@ -470,10 +526,31 @@ TEST_F(StandaloneRelayTest, SetupNeedsNoTicketAndIgnoresUntrustedToken)
     auto session = connect();
     ASSERT_TRUE(session->isSetupOk());
     auto another = connect(false);
-    auto setup = clientSetup();
-    setup.params.insertParam(Parameter(PARAM_KEY_AUTH_TOKEN, "not-a-ticket"));
-    another->onClientSetup(setup);
+    completeSetup(another, moq::Setup{{{PARAM_KEY_AUTH_TOKEN, std::string{3, 0, 'a'}}}});
     EXPECT_TRUE(another->isSetupOk());
+}
+
+TEST_F(StandaloneRelayTest, TokenAliasesAreLocalAndSurviveRejectedRequests)
+{
+    using P = moq::ParameterType;
+    auto session = connect(false);
+    completeSetup(session, moq::Setup{{{PARAM_KEY_AUTH_TOKEN, std::string{1, 7, 0, 'a'}}}});
+    ASSERT_TRUE(session->isSetupOk());
+    auto status = [&](StreamId stream, uint64_t id, moq::Parameters parameters) {
+        service_.writes.clear();
+        nativeRequest(session, stream, {moq::Type::TRACK_STATUS, moq::TrackRequest{id, name_, std::move(parameters)}});
+        const auto replies = outgoingSignals(session);
+        ASSERT_EQ(1u, replies.size());
+        EXPECT_EQ(moq::RequestErrorCode::DOES_NOT_EXIST, std::get<moq::RequestError>(replies.front().content).code);
+    };
+    status(8, 0, {{P::AUTHORIZATION_TOKEN, std::string{2, 7}}, {P::AUTHORIZATION_TOKEN, std::string{1, 8, 0, 'b'}}});
+    status(12, 2, {{P::AUTHORIZATION_TOKEN, std::string{2, 8}}, {P::AUTHORIZATION_TOKEN, std::string{0, 7}}});
+    auto other = connect();
+    nativeRequest(other, 8, {moq::Type::TRACK_STATUS, moq::TrackRequest{0, name_, {{P::AUTHORIZATION_TOKEN, std::string{2, 8}}}}});
+    EXPECT_EQ("invalid_auth_token", other->closeReasonCode());
+    EXPECT_TRUE(session->hasConnection());
+    nativeRequest(session, 16, {moq::Type::TRACK_STATUS, moq::TrackRequest{4, name_, {{P::AUTHORIZATION_TOKEN, std::string{2, 7}}}}});
+    EXPECT_EQ("invalid_auth_token", session->closeReasonCode());
 }
 
 TEST_F(StandaloneRelayTest, ConnectionLimitRejectsAndReleasesCapacity)
@@ -536,7 +613,7 @@ TEST_F(StandaloneRelayTest, SubscriptionCapacityIsReusableAfterUnsubscribe)
     publish(publisher);
     relay_->config_.maxSessionResources_ = 1;
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     ASSERT_EQ(subscriber->getSubTrack().size(), 1u);
     UnSubscribe unsubscribe;
     unsubscribe.requestId = 4;
@@ -544,11 +621,12 @@ TEST_F(StandaloneRelayTest, SubscriptionCapacityIsReusableAfterUnsubscribe)
     ASSERT_TRUE(subscriber->getSubTrack().empty());
     auto again = subscription();
     again.requestId = 6;
-    subscriber->onSubscribe(again);
+    subscribeTrack(subscriber, again);
     EXPECT_TRUE(subscriber->isSetupOk());
     EXPECT_EQ(subscriber->getSubTrack().size(), 1u);
     again.requestId = 8;
-    subscriber->onSubscribe(again);
+    again.fullTrackName.trackName = "other";
+    subscribeTrack(subscriber, again);
     EXPECT_FALSE(subscriber->isSetupOk());
     EXPECT_EQ(subscriber->getSubTrack().size(), 1u);
 }
@@ -621,11 +699,8 @@ TEST_F(StandaloneRelayTest, ClosingUnactivatedShellDoesNotLeak)
 TEST_F(StandaloneRelayTest, IgnoresRetiredCascadeSetupParameters)
 {
     auto session = connect(false);
-    auto setup = clientSetup();
-    setup.params.insertParam(Parameter(0xF1, "relay-peer"));
-    setup.params.insertParam(Parameter(0xF3, "relay-id"));
-    setup.params.insertParam(Parameter(PARAM_KEY_BIDI_CHANNEL, BIDI_CHANNEL_VERSION));
-    session->onClientSetup(setup);
+    completeSetup(session,
+                  moq::Setup{{{PARAM_KEY_BIDI_CHANNEL, BIDI_CHANNEL_VERSION}, {0xf1, std::string("relay-peer")}, {0xf3, std::string("relay-id")}}});
     EXPECT_TRUE(session->isSetupOk());
     EXPECT_TRUE(session->isBidiChannelEnabled());
     EXPECT_EQ(MoqSession::SessionRole::SdkClient, session->remoteRole_);
@@ -634,8 +709,8 @@ TEST_F(StandaloneRelayTest, IgnoresRetiredCascadeSetupParameters)
 TEST_F(StandaloneRelayTest, RejectsRepeatedSetup)
 {
     auto session = connect();
-    session->onClientSetup(clientSetup());
-    EXPECT_EQ("setup_repeated", session->closeReasonCode());
+    completeSetup(session);
+    EXPECT_EQ("invalid_control_message", session->closeReasonCode());
 }
 
 TEST_F(StandaloneRelayTest, LocalPublishSubscribeUnsubscribeAndPublisherDisconnect)
@@ -646,7 +721,7 @@ TEST_F(StandaloneRelayTest, LocalPublishSubscribeUnsubscribeAndPublisherDisconne
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(publisher.get(), track->publisher_.session);
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     ASSERT_EQ(1u, track->subscribers_.size());
     EXPECT_EQ(subscriber.get(), track->subscribers_[0].session);
     EXPECT_TRUE(track->subscribers_[0].haveSentSubOk);
@@ -654,6 +729,332 @@ TEST_F(StandaloneRelayTest, LocalPublishSubscribeUnsubscribeAndPublisherDisconne
     EXPECT_TRUE(track->subscribers_.empty());
     relay_->onConnectionDestroy(connections_[0]->getConnId());
     EXPECT_EQ(nullptr, relay_->namespaceManager_.queryPublisher(name_));
+}
+
+TEST_F(StandaloneRelayTest, Draft22SetupAndPaddingRespectTransport)
+{
+    for (uint64_t type : {1, 5}) {
+        auto wt = connect(false);
+        completeSetup(wt, moq::Setup{{{type, std::string(type == 1 ? "/moq" : "example.org")}}});
+        EXPECT_EQ(wt->closeReasonCode(), type == 1 ? "invalid_path" : "invalid_authority");
+    }
+    auto session = connectNative();
+    uint8_t bytes[12]{};
+    ASSERT_GT(moq::writeVi64(bytes, sizeof(bytes), 0x132b3e29), 0u);
+    EXPECT_TRUE(connections_.back()->ingressDatagram(bytes, sizeof(bytes), false));
+    EXPECT_TRUE(session->isSetupOk());
+}
+
+TEST_F(StandaloneRelayTest, MandatoryPropertiesAndMalformedRangesRejectOnlyTheirRequest)
+{
+    auto session = connect();
+    moq::Publish pub;
+    pub.name = name_;
+    pub.properties = {{0x4000, uint64_t{42}}};
+    nativeRequest(session, 8, {moq::Type::PUBLISH, pub});
+    nativeRequest(session, 12, {moq::Type::SUBSCRIBE, moq::TrackRequest{2, name_, {{moq::ParameterType::SUBGROUP_FILTER, std::string(1, 'x')}}}});
+    auto responses = outgoingSignals(session);
+    ASSERT_EQ(responses.size(), 2u);
+    EXPECT_EQ(std::get<moq::RequestError>(responses[0].content).code, moq::RequestErrorCode::UNSUPPORTED_EXTENSION);
+    EXPECT_EQ(std::get<moq::RequestError>(responses[1].content).code, moq::RequestErrorCode::INVALID_FILTER);
+    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_TRUE(session->isSetupOk());
+}
+
+TEST_F(StandaloneRelayTest, PublishSkippedUsesSubscriptionStreamAndRelativeName)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE_TRACKS, moq::NamespaceRequest{0, TrackNamespace({"tenant", "app"}), {}}});
+    subscriber->requestScheduler_ = [](auto, auto) { return false; };
+    publish(publisher);
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(2u, replies.size());
+    ASSERT_EQ(moq::Type::PUBLISH_SKIPPED, replies.back().type);
+    EXPECT_EQ(8u, replies.back().stream);
+    EXPECT_EQ((FullTrackName{TrackNamespace({"room", "publisher"}), "video"}), std::get<FullTrackName>(replies.back().content));
+}
+
+TEST_F(StandaloneRelayTest, PublisherNotificationAdvancesOnlyTheCurrentWatermark)
+{
+    auto publisher = connect();
+    moq::Publish pub;
+    pub.name = name_;
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    for (uint64_t group : {7, 3}) {
+        publisher->handleMoqMessage(
+            8, {moq::Type::PUBLISH_STATE_NOTIFY, moq::Parameters{{moq::ParameterType::LARGEST_OBJECT, AbsoluteLocation{group, 2}}}});
+    }
+    auto status = relay_->trackStatus(name_);
+    ASSERT_TRUE(status);
+    ASSERT_EQ(status->parameters.size(), 1u);
+    EXPECT_EQ((AbsoluteLocation{7, 2}), std::get<AbsoluteLocation>(status->parameters.front().value));
+    EXPECT_EQ(1u, outgoingSignals(publisher).size());
+}
+
+TEST_F(StandaloneRelayTest, RendezvousExpiresOnlyItsOwnSubscription)
+{
+    auto waiting = connect();
+    auto immediate = connect();
+    std::function<void()> expire;
+    waiting->requestScheduler_ = [&](auto delay, auto callback) {
+        EXPECT_EQ(std::chrono::milliseconds(500), delay);
+        expire = std::move(callback);
+        return true;
+    };
+    nativeRequest(waiting, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{moq::ParameterType::RENDEZVOUS_TIMEOUT, uint64_t{500}}}}});
+    ASSERT_TRUE(expire);
+    subscribeTrack(immediate, subscription());
+    const auto rejected = outgoingSignals(immediate);
+    ASSERT_EQ(1u, rejected.size());
+    EXPECT_EQ(moq::RequestErrorCode::DOES_NOT_EXIST, std::get<moq::RequestError>(rejected.front().content).code);
+    EXPECT_TRUE(outgoingSignals(waiting).empty());
+    expire();
+    expire();
+    const auto replies = outgoingSignals(waiting);
+    ASSERT_EQ(1u, replies.size());
+    EXPECT_EQ(moq::RequestErrorCode::TIMEOUT, std::get<moq::RequestError>(replies.front().content).code);
+    EXPECT_TRUE(waiting->getSubTrack().empty());
+    EXPECT_TRUE(relay_->pendingSubscriptions_.empty());
+    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+}
+
+TEST_F(StandaloneRelayTest, LastRendezvousCancellationReleasesSharedUpstream)
+{
+    auto publisher = connect();
+    auto first = connect();
+    auto second = connect();
+    publisher->onPublishNamespace(PublishNamespace{2, name_.trackNamespace, {}});
+    moq::TrackRequest sub{0, name_, {{moq::ParameterType::RENDEZVOUS_TIMEOUT, uint64_t{1000}}}};
+    nativeRequest(first, 8, {moq::Type::SUBSCRIBE, sub});
+    nativeRequest(second, 8, {moq::Type::SUBSCRIBE, sub});
+    ASSERT_TRUE(publisher->requests_.find(1));
+    first->closeNativeRequest(8);
+    EXPECT_TRUE(publisher->requests_.find(1));
+    second->closeNativeRequest(8);
+    EXPECT_FALSE(publisher->requests_.find(1));
+    EXPECT_TRUE(relay_->pendingSubscriptions_.empty());
+    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    first->onRequestTimeout(0);
+    second->onRequestTimeout(0);
+    EXPECT_TRUE(outgoingSignals(first).empty());
+    EXPECT_TRUE(outgoingSignals(second).empty());
+}
+
+TEST_F(StandaloneRelayTest, RendezvousAcceptsLatePublisherAndIgnoresStaleTimer)
+{
+    auto waiting = connect();
+    auto publisher = connect();
+    std::function<void()> expire;
+    waiting->requestScheduler_ = [&](auto delay, auto callback) {
+        EXPECT_EQ(std::chrono::seconds(10), delay);
+        expire = std::move(callback);
+        return true;
+    };
+    nativeRequest(waiting, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{moq::ParameterType::RENDEZVOUS_TIMEOUT, uint64_t{60000}}}}});
+    ASSERT_TRUE(expire);
+    publish(publisher);
+    expire();
+    const auto replies = outgoingSignals(waiting);
+    ASSERT_EQ(1u, replies.size());
+    EXPECT_EQ(moq::Type::SUBSCRIBE_OK, replies.front().type);
+    EXPECT_EQ(1u, waiting->getSubTrack().size());
+    EXPECT_TRUE(relay_->pendingSubscriptions_.empty());
+}
+
+TEST_F(StandaloneRelayTest, RendezvousRetriesLateNamespaceAfterCandidateRejects)
+{
+    auto first = connect();
+    auto second = connect();
+    auto waiting = connect();
+    PublishNamespace announcement{};
+    announcement.requestId = 2;
+    announcement.trackNamespace = name_.trackNamespace;
+    first->onPublishNamespace(announcement);
+    using P = moq::ParameterType;
+    nativeRequest(
+        waiting, 8,
+        {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::RENDEZVOUS_TIMEOUT, uint64_t{5000}}, {P::NEW_GROUP_REQUEST, uint64_t{4}}}}});
+    ASSERT_TRUE(first->requests_.find(1));
+    first->onRequestError({1, RequestErrorCode::TRACK_NOT_EXIST, "not here"});
+    EXPECT_TRUE(outgoingSignals(waiting).empty());
+    second->onPublishNamespace(announcement);
+    const auto pending = second->requests_.find(1);
+    ASSERT_TRUE(pending);
+    EXPECT_EQ(4u, std::get<MoqSession::SubscribeContext>(pending->context).subscribe.newGroup);
+    SubscribeOk ok{};
+    ok.requestId = 1;
+    ok.trackAlias = TrackAlias(7);
+    second->onSubscribeOk(ok);
+    const auto replies = outgoingSignals(waiting);
+    ASSERT_EQ(1u, replies.size());
+    EXPECT_EQ(moq::Type::SUBSCRIBE_OK, replies.front().type);
+    EXPECT_TRUE(relay_->pendingSubscriptions_.empty());
+}
+
+TEST_F(StandaloneRelayTest, UpdateChangesOnlyOneFilterAndCompletesAnObjectInProgress)
+{
+    using P = moq::ParameterType;
+    using Kind = moq::LocationFilter::Kind;
+    auto publisher = connect();
+    auto subscriber = connect();
+    auto other = connect();
+    publish(publisher);
+    moq::LocationFilter range{Kind::AbsoluteRange, {4, 2}, {4, 3}};
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::LOCATION_FILTER, range}}}});
+    subscribeTrack(other, subscription());
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(2u, track->subscribers_.size());
+    const auto& sub = track->subscribers_[0];
+    EXPECT_FALSE(sub.matchesLocation({4, 1}));
+    EXPECT_TRUE(sub.matchesLocation({4, 2}));
+    EXPECT_TRUE(sub.matchesLocation({4, 3}));
+    EXPECT_FALSE(sub.matchesLocation({4, 4}));
+    track->publisher_.updateLargest({4, 1});
+    SubgroupHeader group{};
+    group.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
+    group.trackAlias = TrackAlias(3);
+    group.groupId = 4;
+    track->onSubgroupBegin(group, {});
+    SubgroupObjectHeader object{};
+    object.objectId = 2;
+    object.payloadLength = 2;
+    const uint8_t payload[] = {7, 8};
+    track->onObjectHeader(group, object);
+    track->onObjectPayload(group, object, payload, 1, false, false);
+    service_.writes.clear();
+    auto update = [&](uint64_t id, moq::Parameters parameters) {
+        uint8_t bytes[128];
+        auto n = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::REQUEST_UPDATE, moq::Update{id, std::move(parameters)}});
+        ASSERT_GT(n, 0u);
+        receive(subscriber, 8, bytes, n, false, false);
+    };
+    update(2, {{P::FORWARD, uint64_t{0}},
+               {P::SUBSCRIBER_PRIORITY, uint64_t{12}},
+               {P::LOCATION_FILTER, moq::LocationFilter{Kind::RelativeStart, {0, 0}, {}}}});
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, replies.size());
+    ASSERT_EQ(moq::Type::REQUEST_OK, replies.front().type);
+    ASSERT_EQ(1u, std::get<moq::RequestOk>(replies.front().content).parameters.size());
+    EXPECT_FALSE(sub.forward);
+    EXPECT_EQ(12, sub.priority);
+    EXPECT_FALSE(sub.matchesLocation({4, 3}));
+    EXPECT_TRUE(sub.matchesLocation({5, 0}));
+    EXPECT_TRUE(track->subscribers_[1].matchesLocation({4, 3}));
+    track->onObjectPayload(group, object, payload + 1, 1, true, false);
+    const auto& writes = connections_[1]->responseStream_.pendingSends_;
+    ASSERT_FALSE(writes.empty());
+    EXPECT_EQ(std::vector<uint8_t>({8}), writes.back().data);
+    update(4, {{P::FORWARD, uint64_t{1}}, {P::LOCATION_FILTER, moq::LocationFilter{Kind::GroupEnd, {2, 3}, {5, 0}}}});
+    EXPECT_TRUE(sub.forward);
+    EXPECT_EQ(12, sub.priority);
+    EXPECT_FALSE(sub.matchesLocation({2, 2}));
+    EXPECT_TRUE(sub.matchesLocation({5, 100}));
+    EXPECT_FALSE(sub.matchesLocation({6, 0}));
+    update(6, {{P::LOCATION_FILTER, moq::LocationFilter{Kind::AbsoluteStart, {10, 1}, {}}}});
+    EXPECT_FALSE(sub.matchesLocation({10, 0}));
+    EXPECT_TRUE(sub.matchesLocation({10, 1}));
+    update(8, {{P::LOCATION_FILTER, moq::LocationFilter{}}});
+    EXPECT_TRUE(sub.matchesLocation({0, 0}));
+    service_.writes.clear();
+    update(10, {{P::SUBGROUP_FILTER, std::string(1, 'x')}});
+    const auto failed = outgoingSignals(subscriber);
+    ASSERT_EQ(2u, failed.size());
+    EXPECT_EQ(moq::RequestErrorCode::INVALID_FILTER, std::get<moq::RequestError>(failed[0].content).code);
+    EXPECT_EQ(static_cast<uint64_t>(PublishDoneStatusCode::UPDATE_FAILED), std::get<moq::PublishDone>(failed[1].content).status);
+    EXPECT_TRUE(subscriber->getSubTrack().empty());
+    EXPECT_EQ(1u, track->subscribers_.size());
+}
+
+TEST_F(StandaloneRelayTest, NewGroupRequiresDynamicGroupsAndCoalescesUntilGroupAdvances)
+{
+    using P = moq::ParameterType;
+    for (bool dynamic : {false, true}) {
+        auto publisher = connect();
+        auto subscriber = connect();
+        moq::Publish pub;
+        pub.name = name_;
+        pub.parameters = {{P::LARGEST_OBJECT, AbsoluteLocation{3, 7}}};
+        if (dynamic)
+            pub.properties = {{moq::kDynamicGroups, uint64_t{1}}};
+        nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+        service_.writes.clear();
+        nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::NEW_GROUP_REQUEST, uint64_t{4}}}}});
+        if (!dynamic) {
+            EXPECT_TRUE(outgoingSignals(publisher).empty());
+            relay_->onConnectionDestroy(subscriber->getConnId());
+            relay_->onConnectionDestroy(publisher->getConnId());
+            continue;
+        }
+        auto request = [&](uint64_t id, uint64_t group) {
+            subscriber->handleMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{id, {{P::NEW_GROUP_REQUEST, group}}}});
+        };
+        request(2, 4);
+        request(4, 5);
+        ASSERT_EQ(1u, outgoingSignals(publisher).size());
+        publisher->handleMoqMessage(8, {moq::Type::REQUEST_OK, moq::RequestOk{}});
+        auto updates = outgoingSignals(publisher);
+        ASSERT_EQ(2u, updates.size());
+        EXPECT_EQ(5u, std::get<uint64_t>(std::get<moq::Update>(updates.back().content).parameters.at(0).value));
+        publisher->handleMoqMessage(8, {moq::Type::REQUEST_OK, moq::RequestOk{}});
+        request(6, 5);
+        request(8, 0);
+        EXPECT_EQ(2u, outgoingSignals(publisher).size());
+        publisher->handleMoqMessage(8, {moq::Type::PUBLISH_STATE_NOTIFY, moq::Parameters{{P::LARGEST_OBJECT, AbsoluteLocation{5, 0}}}});
+        request(10, 5);
+        EXPECT_EQ(2u, outgoingSignals(publisher).size());
+        request(12, 0);
+        EXPECT_EQ(3u, outgoingSignals(publisher).size());
+        request(14, 6);
+        publisher->handleMoqMessage(8, {moq::Type::REQUEST_OK, moq::RequestOk{{{P::LARGEST_OBJECT, AbsoluteLocation{6, 0}}}, {}}});
+        EXPECT_EQ(3u, outgoingSignals(publisher).size());
+    }
+}
+
+TEST_F(StandaloneRelayTest, NextObjectFreezesLargestWhenAcceptingSubscription)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    moq::Publish pub;
+    pub.requestId = 0;
+    pub.name = name_;
+    pub.alias = TrackAlias(3);
+    pub.parameters.push_back({moq::ParameterType::LARGEST_OBJECT, AbsoluteLocation{4, 7}});
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    moq::LocationFilter next;
+    next.kind = moq::LocationFilter::Kind::NextObject;
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{moq::ParameterType::LOCATION_FILTER, next}}}});
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(1u, track->subscribers_.size());
+    SubgroupHeader group{};
+    group.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
+    group.trackAlias = pub.alias;
+    group.groupId = 4;
+    track->onSubgroupBegin(group, {});
+    const auto& writes = connections_[1]->responseStream_.pendingSends_;
+    auto send = [&](uint64_t id) {
+        SubgroupObjectHeader object{};
+        object.objectId = id;
+        object.payloadLength = 1;
+        const uint8_t byte = 1;
+        track->onObjectHeader(group, object);
+        track->onObjectPayload(group, object, &byte, 1, true, false);
+    };
+    ASSERT_TRUE(track->subscribers_.front().after.has_value());
+    EXPECT_EQ((AbsoluteLocation{4, 7}), *track->subscribers_.front().after);
+    send(7);
+    EXPECT_TRUE(writes.empty());
+    send(8);
+    ASSERT_FALSE(writes.empty());
+    auto count = writes.size();
+    group.subGroupId = 1;
+    send(6);
+    EXPECT_EQ(count, writes.size());
+    group.subGroupId = 0;
+    send(9);
+    EXPECT_GT(writes.size(), count);
 }
 
 TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
@@ -666,18 +1067,23 @@ TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
     publication.fullTrackName = name_;
     publication.trackAlias = TrackAlias(3);
     publication.forward = false;
-    publisher->onPublish(publication);
+    moq::Publish wire;
+    wire.requestId = publication.requestId;
+    wire.name = publication.fullTrackName;
+    wire.alias = publication.trackAlias;
+    wire.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, wire});
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
 
     auto subscribe = subscription();
     subscribe.forward = false;
-    paused->onSubscribe(subscribe);
+    subscribeTrack(paused, subscribe);
     ASSERT_EQ(1u, track->subscribers_.size());
     EXPECT_TRUE(track->subscribers_[0].haveSentSubOk);
     EXPECT_FALSE(track->publisher_.forward);
 
-    active->onSubscribe(subscription());
+    subscribeTrack(active, subscription());
     EXPECT_TRUE(track->publisher_.forward);
 
     SubgroupHeader subgroup{};
@@ -722,16 +1128,14 @@ TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
 TEST_F(StandaloneRelayTest, MissingLocalPublisherFailsWithoutLeavingPendingInterests)
 {
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     EXPECT_TRUE(subscriber->getSubTrack().empty());
     EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
     Fetch fetch;
     fetch.requestId = 6;
-    fetch.fetchType = FetchType::Standalone;
-    fetch.standalone = FetchStandalone{};
-    fetch.standalone->fullTrackName = name_;
-    fetch.standalone->startLocation = {1, 0};
-    fetch.standalone->endLocation = {1, 9};
+    fetch.range.fullTrackName = name_;
+    fetch.range.startLocation = {1, 0};
+    fetch.range.endLocation = {1, 9};
     relay_->onFetch(subscriber.get(), fetch);
     EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
     EXPECT_TRUE(subscriber->getFetchTrack().empty());
@@ -749,7 +1153,7 @@ TEST_F(StandaloneRelayTest, PublishedNamespaceRoutesSubscribeToUpstreamPublisher
     ASSERT_EQ(1u, publisher->getPubNamespace().size());
 
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
@@ -795,10 +1199,28 @@ TEST_F(StandaloneRelayTest, MultipleNamespacePublishersReceiveUpstreamSubscribe)
     EXPECT_EQ(secondPublisher.get(), relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
 
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     EXPECT_TRUE(firstPublisher->requests_.find(1).has_value());
     EXPECT_TRUE(secondPublisher->requests_.find(1).has_value());
     EXPECT_EQ(1u, subscriber->getSubTrack().size());
+}
+
+TEST_F(StandaloneRelayTest, LateNamespaceResponseCannotReplaceSelectedPublisher)
+{
+    auto first = connect();
+    auto second = connect();
+    const PublishNamespace announcement{2, name_.trackNamespace, {}};
+    first->onPublishNamespace(announcement);
+    second->onPublishNamespace(announcement);
+    auto subscriber = connect();
+    subscribeTrack(subscriber, subscription());
+    SubscribeOk ok{};
+    ok.requestId = 1;
+    ok.trackAlias = TrackAlias(9);
+    first->onSubscribeOk(ok);
+    second->onSubscribeOk(ok);
+    ASSERT_EQ(first.get(), relay_->namespaceManager_.queryPublisher(name_));
+    EXPECT_TRUE(second->getPubTrack().empty());
 }
 
 TEST_F(StandaloneRelayTest, ExactNamespacePublishersExcludePrefixesAndCanSucceedAfterOneRejects)
@@ -817,12 +1239,12 @@ TEST_F(StandaloneRelayTest, ExactNamespacePublishersExcludePrefixesAndCanSucceed
     auto subscriber = connect();
     const Subscribe subscribe = subscription();
     service_.writes.clear();
-    subscriber->onSubscribe(subscribe);
+    subscribeTrack(subscriber, subscribe);
     EXPECT_FALSE(prefixPublisher->requests_.find(1));
     ASSERT_TRUE(firstPublisher->requests_.find(1));
     ASSERT_TRUE(secondPublisher->requests_.find(1));
 
-    firstPublisher->onRequestError({1, RequestErrorCode::TRACK_NOT_EXIST, ""}, MoqMsgType::SUBSCRIBE_ERROR);
+    firstPublisher->onRequestError({1, RequestErrorCode::TRACK_NOT_EXIST, ""});
     EXPECT_TRUE(outgoingSignals(subscriber).empty());
 
     SubscribeOk ok;
@@ -832,8 +1254,8 @@ TEST_F(StandaloneRelayTest, ExactNamespacePublishersExcludePrefixesAndCanSucceed
     secondPublisher->onSubscribeOk(ok);
     const auto signals = outgoingSignals(subscriber);
     ASSERT_EQ(1u, signals.size());
-    ASSERT_EQ(MoqMsgType::SUBSCRIBE_OK, signals.front().type);
-    EXPECT_EQ(subscribe.requestId, std::get<SubscribeOk>(signals.front().content).requestId);
+    ASSERT_EQ(moq::Type::SUBSCRIBE_OK, signals.front().type);
+    EXPECT_EQ(100 + subscribe.requestId, signals.front().stream);
 }
 
 TEST_F(StandaloneRelayTest, PendingSubscriptionFailsOnceAfterAllUpstreamsFail)
@@ -855,7 +1277,7 @@ TEST_F(StandaloneRelayTest, PendingSubscriptionFailsOnceAfterAllUpstreamsFail)
     auto subscriber = connect();
     const Subscribe subscribe = subscription();
     service_.writes.clear();
-    subscriber->onSubscribe(subscribe);
+    subscribeTrack(subscriber, subscribe);
     ASSERT_TRUE(expire);
     ASSERT_TRUE(disconnectedPublisher->requests_.find(1));
 
@@ -867,10 +1289,9 @@ TEST_F(StandaloneRelayTest, PendingSubscriptionFailsOnceAfterAllUpstreamsFail)
 
     const auto signals = outgoingSignals(subscriber);
     ASSERT_EQ(1u, signals.size());
-    ASSERT_EQ(MoqMsgType::SUBSCRIBE_ERROR, signals.front().type);
-    const auto& error = std::get<RequestError>(signals.front().content);
-    EXPECT_EQ(subscribe.requestId, error.requestId);
-    EXPECT_EQ(RequestErrorCode::TIMEOUT, error.errorCode);
+    ASSERT_EQ(moq::Type::REQUEST_ERROR, signals.front().type);
+    EXPECT_EQ(100 + subscribe.requestId, signals.front().stream);
+    EXPECT_EQ(moq::RequestErrorCode::TIMEOUT, std::get<moq::RequestError>(signals.front().content).code);
     EXPECT_TRUE(subscriber->getSubTrack().empty());
     EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
 }
@@ -906,10 +1327,10 @@ TEST_F(StandaloneRelayTest, FailedUpstreamSubscribeReturnsErrorAndRemovesDownstr
     publishNamespace.requestId = 2;
     publishNamespace.trackNamespace = TrackNamespace({"tenant", "app"});
     publisher->onPublishNamespace(publishNamespace);
-    service_.closeStream(publisher->getConnId(), 1);
+    service_.rejectedBizWrite = std::make_pair(publisher->getConnId(), service_.nextRequest + 1);
 
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
 
     EXPECT_TRUE(subscriber->getSubTrack().empty());
     EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
@@ -948,7 +1369,7 @@ TEST_F(StandaloneRelayTest, LateNamespacePublishOkPreservesExplicitSubscription)
     auto publisher = connect();
     publish(publisher);
     const auto pending = subscriber->requestId_ - 2;
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     const auto alias = subscriber->channelMap_.at(name_.describe()).mockAlias;
     service_.writes.clear();
     PublishOk ok{};
@@ -960,8 +1381,8 @@ TEST_F(StandaloneRelayTest, LateNamespacePublishOkPreservesExplicitSubscription)
     EXPECT_EQ(subscriber->getSubTrack().count(pending), 0u);
     const auto signals = outgoingSignals(subscriber);
     ASSERT_EQ(signals.size(), 1u);
-    ASSERT_EQ(signals.front().type, MoqMsgType::PUBLISH_DONE);
-    EXPECT_EQ(std::get<PublishDone>(signals.front().content).streamCount, 0u);
+    ASSERT_EQ(signals.front().type, moq::Type::PUBLISH_DONE);
+    EXPECT_EQ(std::get<moq::PublishDone>(signals.front().content).streamCount, 0u);
 }
 
 TEST_F(StandaloneRelayTest, PublisherReplacementEndsBothSubscriptionKindsAndAllowsResubscribe)
@@ -975,7 +1396,7 @@ TEST_F(StandaloneRelayTest, PublisherReplacementEndsBothSubscriptionKindsAndAllo
     ns.trackNamespacePrefix = name_.trackNamespace;
     namespaceSubscriber->onSubscribeNamespace(ns);
     publish(publisher, 100);
-    directSubscriber->onSubscribe(subscription());
+    subscribeTrack(directSubscriber, subscription());
     PublishOk oldOk;
     oldOk.requestId = namespaceSubscriber->requestId_ - 2;
     oldOk.forward = true;
@@ -997,20 +1418,20 @@ TEST_F(StandaloneRelayTest, PublisherReplacementEndsBothSubscriptionKindsAndAllo
     ASSERT_EQ(replacement.get(), track->publisher_.session);
     const auto directSignals = outgoingSignals(directSubscriber);
     ASSERT_EQ(1u, directSignals.size());
-    ASSERT_EQ(MoqMsgType::PUBLISH_DONE, directSignals[0].type);
-    const auto& directDone = std::get<PublishDone>(directSignals[0].content);
-    EXPECT_EQ(PublishDoneStatusCode::TRACK_ENDED, directDone.statusCode);
-    EXPECT_EQ(4u, directDone.requestId);
+    ASSERT_EQ(moq::Type::PUBLISH_DONE, directSignals[0].type);
+    const auto& directDone = std::get<moq::PublishDone>(directSignals[0].content);
+    EXPECT_EQ(static_cast<uint64_t>(PublishDoneStatusCode::TRACK_ENDED), directDone.status);
+    EXPECT_EQ(104u, directSignals[0].stream);
 
     const auto namespaceSignals = outgoingSignals(namespaceSubscriber);
     ASSERT_EQ(2u, namespaceSignals.size());
-    ASSERT_EQ(MoqMsgType::PUBLISH_DONE, namespaceSignals[0].type);
-    const auto& namespaceDone = std::get<PublishDone>(namespaceSignals[0].content);
-    EXPECT_EQ(PublishDoneStatusCode::TRACK_ENDED, namespaceDone.statusCode);
-    EXPECT_EQ(oldOk.requestId, namespaceDone.requestId);
-    ASSERT_EQ(MoqMsgType::PUBLISH, namespaceSignals[1].type);
-    const auto& newPublish = std::get<Publish>(namespaceSignals[1].content);
-    EXPECT_EQ(name_, newPublish.fullTrackName);
+    ASSERT_EQ(moq::Type::PUBLISH_DONE, namespaceSignals[0].type);
+    const auto& namespaceDone = std::get<moq::PublishDone>(namespaceSignals[0].content);
+    EXPECT_EQ(static_cast<uint64_t>(PublishDoneStatusCode::TRACK_ENDED), namespaceDone.status);
+    EXPECT_NE(namespaceSignals[0].stream, namespaceSignals[1].stream);
+    ASSERT_EQ(moq::Type::PUBLISH, namespaceSignals[1].type);
+    const auto& newPublish = std::get<moq::Publish>(namespaceSignals[1].content);
+    EXPECT_EQ(name_, newPublish.name);
     EXPECT_NE(oldOk.requestId, newPublish.requestId);
 
     EXPECT_TRUE(publisher->getPubTrack().empty());
@@ -1030,7 +1451,7 @@ TEST_F(StandaloneRelayTest, PublisherReplacementEndsBothSubscriptionKindsAndAllo
 
     auto again = subscription();
     again.requestId = 6;
-    directSubscriber->onSubscribe(again);
+    subscribeTrack(directSubscriber, again);
     PublishOk newOk = oldOk;
     newOk.requestId = newPublish.requestId;
     namespaceSubscriber->onPublishOk(newOk);
@@ -1041,6 +1462,232 @@ TEST_F(StandaloneRelayTest, PublisherReplacementEndsBothSubscriptionKindsAndAllo
     EXPECT_TRUE(namespaceSubscriber->hasConnection());
 }
 
+TEST_F(StandaloneRelayTest, FetchRoutesToNamespaceWithoutCreatingLivePublication)
+{
+    auto prefix = connect();
+    auto exact = connect();
+    auto subscriber = connect();
+    prefix->onPublishNamespace({2, TrackNamespace({"tenant", "app"}), {}});
+    exact->onPublishNamespace({2, name_.trackNamespace, {}});
+    service_.writes.clear();
+    auto track = startFetch(subscriber);
+    ASSERT_TRUE(track);
+    EXPECT_FALSE(track->publisher_.session);
+    EXPECT_TRUE(outgoingSignals(prefix).empty());
+    const auto requests = outgoingSignals(exact);
+    ASSERT_EQ(1u, requests.size());
+    ASSERT_EQ(moq::Type::FETCH, requests[0].type);
+    const auto& fetch = std::get<moq::TrackRequest>(requests[0].content);
+    EXPECT_EQ(name_, fetch.name);
+    EXPECT_EQ(1u, fetch.requestId);
+    exact->handleMoqMessage(requests[0].stream, {moq::Type::FETCH_OK, moq::FetchOk{0, {1, 9}, {}}});
+    auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, replies.size());
+    EXPECT_EQ(moq::Type::FETCH_OK, replies[0].type);
+    EXPECT_EQ(106u, replies[0].stream);
+    exact->onFetchStreamBegin(1, 10);
+    exact->onFetchStreamEnd(1, 10);
+    relay_->onFetchSendResult(subscriber->getConnId(), 6, true);
+    EXPECT_TRUE(exact->getFetchTrack().empty());
+    EXPECT_TRUE(subscriber->getFetchTrack().empty());
+    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_EQ(exact.get(), relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
+}
+
+TEST_F(StandaloneRelayTest, NamespaceFetchTimeoutPrunesOnlyTheTemporaryTrack)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publisher->onPublishNamespace({2, name_.trackNamespace, {}});
+    std::function<void()> expire;
+    subscriber->requestScheduler_ = [&](auto, auto task) {
+        expire = std::move(task);
+        return true;
+    };
+    nativeRequest(subscriber, 8, {moq::Type::FETCH, moq::TrackRequest{0, name_, {{moq::ParameterType::FILL_TIMEOUT, uint64_t{20}}}}});
+    ASSERT_TRUE(expire);
+    ASSERT_TRUE(relay_->namespaceManager_.findTrack(name_));
+    expire();
+    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_TRUE(publisher->getFetchTrack().empty());
+    EXPECT_TRUE(subscriber->getFetchTrack().empty());
+    EXPECT_EQ(publisher.get(), relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, replies.size());
+    ASSERT_EQ(moq::Type::REQUEST_ERROR, replies.front().type);
+    EXPECT_EQ(moq::RequestErrorCode::TIMEOUT, std::get<moq::RequestError>(replies.front().content).code);
+}
+
+TEST_F(StandaloneRelayTest, NamespaceFetchKeepsIdenticalUpstreamIdsSeparate)
+{
+    auto prefix = connect();
+    auto exact = connect();
+    auto first = connect();
+    auto second = connect();
+    prefix->onPublishNamespace({2, TrackNamespace({"tenant"}), {}});
+    auto track = startFetch(first);
+    ASSERT_TRUE(track);
+    exact->onPublishNamespace({2, name_.trackNamespace, {}});
+    ASSERT_EQ(track, startFetch(second));
+    ASSERT_EQ(2u, track->fetchers_.size());
+    ASSERT_EQ(prefix.get(), track->fetchers_[0].publisherSession);
+    ASSERT_EQ(exact.get(), track->fetchers_[1].publisherSession);
+    ASSERT_EQ(1u, track->fetchers_[0].publisherRequestId);
+    ASSERT_EQ(1u, track->fetchers_[1].publisherRequestId);
+    exact->onFetchStreamBegin(1, 10);
+    EXPECT_FALSE(track->fetchers_[0].fetcherStreamStarted);
+    EXPECT_TRUE(track->fetchers_[1].fetcherStreamStarted);
+    prefix->onFetchStreamBegin(1, 10);
+    exact->onFetchStreamEnd(1, 10);
+    ASSERT_EQ(2u, track->fetchers_.size());
+    EXPECT_FALSE(track->fetchers_[0].publisherStreamEnded);
+    EXPECT_TRUE(track->fetchers_[1].publisherStreamEnded);
+    first->onFetchCancel({6});
+    EXPECT_TRUE(prefix->getFetchTrack().empty());
+    EXPECT_EQ(1u, exact->getFetchTrack().size());
+    second->onFetchCancel({6});
+    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+}
+
+TEST_F(StandaloneRelayTest, FetchPriorityUpdateUsesBoundStreamAndCoalescesUntilAck)
+{
+    using P = moq::ParameterType;
+    using T = moq::Type;
+    auto publisher = connect();
+    auto subscriber = connect();
+    auto other = connect();
+    publisher->onPublishNamespace({2, name_.trackNamespace, {}});
+    publish(other);
+    auto track = startFetch(subscriber);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(1u, track->fetchers_.size());
+    ASSERT_EQ(other.get(), track->fetchers_[0].publisherSession);
+    const auto stream = other->requestStreams_.at(1).id;
+    const moq::Message ok{T::FETCH_OK, moq::FetchOk{0, {1, 9}, {}}};
+    MoqRequestStream parser;
+    parser.locallyInitiated = true;
+    ASSERT_TRUE(parser.accept(ok));
+    other->handleMoqMessage(stream, ok);
+    service_.writes.clear();
+    updateRequest(subscriber, 106, 8, {{P::SUBSCRIBER_PRIORITY, uint64_t{0}}});
+    updateRequest(subscriber, 106, 10, {{P::SUBSCRIBER_PRIORITY, uint64_t{20}}});
+    updateRequest(subscriber, 106, 12, {{P::SUBSCRIBER_PRIORITY, uint64_t{42}}});
+    auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(3u, replies.size());
+    for (const auto& reply : replies) {
+        EXPECT_EQ(T::REQUEST_OK, reply.type);
+        EXPECT_EQ(106u, reply.stream);
+    }
+    EXPECT_EQ(42u, track->fetchers_[0].subscriberPriority);
+    auto updates = outgoingSignals(other);
+    ASSERT_EQ(1u, updates.size());
+    const moq::Message ack{T::REQUEST_OK, moq::RequestOk{}};
+    ASSERT_TRUE(parser.accept(ack));
+    other->handleMoqMessage(stream, ack);
+    updates = outgoingSignals(other);
+    ASSERT_EQ(2u, updates.size());
+    for (size_t i = 0; i < updates.size(); ++i) {
+        EXPECT_EQ(stream, updates[i].stream);
+        ASSERT_EQ(T::REQUEST_UPDATE, updates[i].type);
+        const auto& update = std::get<moq::Update>(updates[i].content);
+        EXPECT_EQ(3 + i * 2, update.requestId);
+        ASSERT_EQ(1u, update.parameters.size());
+        EXPECT_EQ(P::SUBSCRIBER_PRIORITY, update.parameters[0].type);
+        EXPECT_EQ(i == 0 ? 0u : 42u, std::get<uint64_t>(update.parameters[0].value));
+    }
+    other->handleMoqMessage(stream, ack);
+    EXPECT_TRUE(other->pendingUpdates_.empty());
+    EXPECT_TRUE(other->hasConnection());
+    EXPECT_TRUE(outgoingSignals(publisher).empty());
+}
+
+TEST_F(StandaloneRelayTest, FetchPriorityBeforeFetchOkPreservesInitialError)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publisher->onPublishNamespace({2, name_.trackNamespace, {}});
+    ASSERT_TRUE(startFetch(subscriber));
+    const auto stream = publisher->requestStreams_.at(1).id;
+    updateRequest(subscriber, 106, 8, {{moq::ParameterType::SUBSCRIBER_PRIORITY, uint64_t{17}}});
+    ASSERT_TRUE(publisher->pendingUpdates_.count(1));
+    service_.writes.clear();
+    publisher->handleMoqMessage(stream, {moq::Type::REQUEST_ERROR, moq::RequestError{moq::RequestErrorCode::INVALID_RANGE, 0, {}, std::nullopt}});
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, replies.size());
+    ASSERT_EQ(moq::Type::REQUEST_ERROR, replies[0].type);
+    EXPECT_EQ(moq::RequestErrorCode::INVALID_RANGE, std::get<moq::RequestError>(replies[0].content).code);
+    EXPECT_TRUE(publisher->pendingUpdates_.empty());
+    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+}
+
+TEST_F(StandaloneRelayTest, NamespacePrefixUpdateReplaysNewSuffixAndStopsOldNotifications)
+{
+    using T = moq::Type;
+    auto publisher = connect();
+    auto subscriber = connect();
+    const TrackNamespace previous({"old"});
+    const TrackNamespace prefix({"tenant", "app"});
+    publisher->onPublishNamespace({2, name_.trackNamespace, {}});
+    nativeRequest(subscriber, 8, {T::SUBSCRIBE_NAMESPACE, moq::NamespaceRequest{0, previous, {}}});
+    service_.writes.clear();
+    updateRequest(subscriber, 8, 2, {{moq::ParameterType::TRACK_NAMESPACE_PREFIX, prefix}});
+    publisher->onPublishNamespace({4, previous, {}});
+    publisher->onPublishNamespace({6, TrackNamespace({"tenant", "app", "live"}), {}});
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(3u, replies.size());
+    EXPECT_EQ(T::REQUEST_OK, replies[0].type);
+    ASSERT_EQ(T::NAMESPACE, replies[1].type);
+    ASSERT_EQ(T::NAMESPACE, replies[2].type);
+    EXPECT_EQ(TrackNamespace({"room", "publisher"}), std::get<TrackNamespace>(replies[1].content));
+    EXPECT_EQ(TrackNamespace({"live"}), std::get<TrackNamespace>(replies[2].content));
+    for (const auto& reply : replies)
+        EXPECT_EQ(8u, reply.stream);
+    EXPECT_EQ(prefix, subscriber->getSubNamespace().at(0).fullTrackName.trackNamespace);
+    subscriber->closeNativeRequest(8);
+    EXPECT_TRUE(subscriber->getSubNamespace().empty());
+}
+
+TEST_F(StandaloneRelayTest, SubscribeTracksMovesPrefixAndAppliesForwardToNewOffers)
+{
+    using T = moq::Type;
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    const TrackNamespace prefix({"tenant"});
+    nativeRequest(subscriber, 8, {T::SUBSCRIBE_TRACKS, moq::NamespaceRequest{0, TrackNamespace({"old"}), {}}});
+    nativeRequest(subscriber, 12, {T::SUBSCRIBE_NAMESPACE, moq::NamespaceRequest{2, prefix, {}}});
+    service_.writes.clear();
+    updateRequest(subscriber, 8, 4, {{P::FORWARD, uint64_t{0}}, {P::TRACK_NAMESPACE_PREFIX, prefix}});
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(2u, replies.size());
+    EXPECT_EQ(T::REQUEST_OK, replies[0].type);
+    ASSERT_EQ(T::PUBLISH, replies[1].type);
+    const auto& offer = std::get<moq::Publish>(replies[1].content);
+    EXPECT_EQ(name_, offer.name);
+    EXPECT_TRUE(std::any_of(offer.parameters.begin(), offer.parameters.end(),
+                            [](const auto& p) { return p.type == P::FORWARD && std::get<uint64_t>(p.value) == 0; }));
+}
+
+TEST_F(StandaloneRelayTest, OverlappingPrefixUpdateClosesOnlyTheUpdatedRequest)
+{
+    using T = moq::Type;
+    for (auto type : {T::SUBSCRIBE_NAMESPACE, T::SUBSCRIBE_TRACKS}) {
+        auto subscriber = connect();
+        nativeRequest(subscriber, 8, {type, moq::NamespaceRequest{0, TrackNamespace({"old"}), {}}});
+        nativeRequest(subscriber, 12, {type, moq::NamespaceRequest{2, TrackNamespace({"tenant"}), {}}});
+        service_.writes.clear();
+        updateRequest(subscriber, 8, 4, {{moq::ParameterType::TRACK_NAMESPACE_PREFIX, name_.trackNamespace}});
+        const auto replies = outgoingSignals(subscriber);
+        ASSERT_EQ(1u, replies.size());
+        ASSERT_EQ(T::REQUEST_ERROR, replies[0].type);
+        EXPECT_EQ(moq::RequestErrorCode::PREFIX_OVERLAP, std::get<moq::RequestError>(replies[0].content).code);
+        EXPECT_FALSE(subscriber->getSubNamespace().count(0));
+        EXPECT_TRUE(subscriber->getSubNamespace().count(2));
+        EXPECT_TRUE(subscriber->hasConnection());
+    }
+}
+
 TEST_F(StandaloneRelayTest, FetchUsesLocalPublisherAndDisconnectClearsIt)
 {
     auto publisher = connect();
@@ -1048,11 +1695,9 @@ TEST_F(StandaloneRelayTest, FetchUsesLocalPublisherAndDisconnectClearsIt)
     auto subscriber = connect();
     Fetch fetch;
     fetch.requestId = 6;
-    fetch.fetchType = FetchType::Standalone;
-    fetch.standalone = FetchStandalone{};
-    fetch.standalone->fullTrackName = name_;
-    fetch.standalone->startLocation = {1, 0};
-    fetch.standalone->endLocation = {1, 9};
+    fetch.range.fullTrackName = name_;
+    fetch.range.startLocation = {1, 0};
+    fetch.range.endLocation = {1, 9};
     relay_->onFetch(subscriber.get(), fetch);
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
@@ -1063,7 +1708,675 @@ TEST_F(StandaloneRelayTest, FetchUsesLocalPublisherAndDisconnectClearsIt)
     EXPECT_TRUE(track->fetchers_.empty());
 }
 
-TEST_F(StandaloneRelayTest, DirectFetchPayloadStatusAndFinBeforeOkPreserveLifecycle)
+TEST_F(StandaloneRelayTest, RequestGoAwayAcceptsOnlyOneClientHintPerStream)
+{
+    const moq::Message hint{moq::Type::GOAWAY, moq::GoAway{"", 50}};
+    MoqRequestStream local;
+    local.locallyInitiated = true;
+    EXPECT_TRUE(local.accept(hint));
+    EXPECT_FALSE(local.accept(hint));
+    MoqRequestStream remote;
+    EXPECT_FALSE(remote.accept(hint));
+    ASSERT_TRUE(remote.accept({moq::Type::SUBSCRIBE, moq::TrackRequest{}}));
+    EXPECT_FALSE(remote.accept({moq::Type::GOAWAY, moq::GoAway{"moqt://other.example", 0}}));
+    EXPECT_TRUE(remote.accept(hint));
+    EXPECT_FALSE(remote.accept(hint));
+}
+
+TEST_F(StandaloneRelayTest, RequestGoAwayResetsOnlyItsLiveStream)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    subscribeTrack(subscriber, subscription());
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE_NAMESPACE, moq::NamespaceRequest{6, name_.trackNamespace, {}}});
+    std::function<void()> expire;
+    subscriber->requestScheduler_ = [&](auto delay, auto callback) {
+        EXPECT_EQ(std::chrono::milliseconds(50), delay);
+        expire = std::move(callback);
+        return true;
+    };
+    service_.writes.clear();
+    EXPECT_FALSE(subscriber->sendRequestGoAway(99, {}));
+    EXPECT_FALSE(subscriber->sendRequestGoAway(4, GoAway{std::string(8193, 'x'), 50}));
+    EXPECT_TRUE(subscriber->sendRequestGoAway(4, GoAway{"moqt://other.example", 50}));
+    EXPECT_FALSE(subscriber->sendRequestGoAway(4, {}));
+    ASSERT_TRUE(expire);
+    const auto signals = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, signals.size());
+    EXPECT_EQ(104u, signals[0].stream);
+    EXPECT_EQ("moqt://other.example", std::get<moq::GoAway>(signals[0].content).uri);
+    expire();
+    expire();
+    EXPECT_EQ(4u, service_.resetReasons.at({subscriber->getConnId(), 104}));
+    EXPECT_TRUE(subscriber->hasConnection());
+    EXPECT_TRUE(subscriber->getSubTrack().empty());
+    EXPECT_TRUE(subscriber->requestStreams_.count(6));
+    service_.writes.clear();
+    nativeRequest(subscriber, 12, {moq::Type::TRACK_STATUS, moq::TrackRequest{8, name_, {}}});
+    ASSERT_EQ(1u, outgoingSignals(subscriber).size());
+    EXPECT_EQ(moq::Type::REQUEST_OK, outgoingSignals(subscriber).front().type);
+}
+
+TEST_F(StandaloneRelayTest, RequestGoAwayTimerIgnoresReleasedStreamAndZeroTimeout)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    subscribeTrack(subscriber, subscription());
+    std::function<void()> expire;
+    subscriber->requestScheduler_ = [&](auto, auto callback) {
+        expire = std::move(callback);
+        return true;
+    };
+    ASSERT_TRUE(subscriber->sendRequestGoAway(4, GoAway{"", 100}));
+    ASSERT_TRUE(expire);
+    subscriber->closeNativeRequest(104);
+    expire();
+    EXPECT_FALSE(service_.resetReasons.count({subscriber->getConnId(), 104}));
+    expire = {};
+    auto next = subscription();
+    next.requestId = 6;
+    subscribeTrack(subscriber, next);
+    ASSERT_TRUE(subscriber->sendRequestGoAway(6, {}));
+    EXPECT_FALSE(expire);
+    EXPECT_TRUE(subscriber->getSubTrack().count(6));
+}
+
+TEST_F(StandaloneRelayTest, PublisherGoAwayOnlyDrainsSubscribersOfThatTrack)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    moq::Publish pub;
+    pub.name = name_;
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    subscribeTrack(subscriber, subscription());
+    service_.writes.clear();
+    uint8_t bytes[32];
+    auto n = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::GOAWAY, moq::GoAway{"", 0}});
+    ASSERT_GT(n, 0u);
+    receive(publisher, 8, bytes, n, false, false);
+    auto hints = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, hints.size());
+    EXPECT_EQ(104u, hints[0].stream);
+    EXPECT_EQ(moq::Type::GOAWAY, hints[0].type);
+    EXPECT_FALSE(publisher->peerGoingAway_);
+    EXPECT_FALSE(subscriber->goingAway_);
+    EXPECT_TRUE(subscriber->getSubTrack().count(4));
+    EXPECT_TRUE(publisher->getPubTrack().count(0));
+}
+
+TEST_F(StandaloneRelayTest, UpstreamGoAwaySwapsAliasOnlyAfterReplacementSucceeds)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publisher->onPublishNamespace({2, name_.trackNamespace, {}});
+    subscribeTrack(subscriber, subscription());
+    const auto stream = publisher->requestStreams_.at(1).id;
+    publisher->handleMoqMessage(stream, {moq::Type::SUBSCRIBE_OK, moq::SubscribeOk{TrackAlias(7), {}, {}}});
+    service_.writes.clear();
+    publisher->handleMoqMessage(stream, {moq::Type::GOAWAY, moq::GoAway{"", 25}});
+    EXPECT_TRUE(outgoingSignals(publisher).empty());
+    EXPECT_EQ(1u, service_.resetReasons.at({publisher->getConnId(), stream}));
+    publisher->handleStreamClose(stream, {});
+    const auto reissued = outgoingSignals(publisher);
+    ASSERT_EQ(1u, reissued.size());
+    ASSERT_EQ(moq::Type::SUBSCRIBE, reissued[0].type);
+    const auto next = std::get<moq::TrackRequest>(reissued[0].content).requestId;
+    EXPECT_NE(1u, next);
+    EXPECT_FALSE(publisher->requestStreams_.count(1));
+    EXPECT_TRUE(service_.bizResets.count({publisher->getConnId(), stream}));
+    ASSERT_TRUE(publisher->trackMap_.count(7));
+    publisher->handleMoqMessage(reissued[0].stream, {moq::Type::SUBSCRIBE_OK, moq::SubscribeOk{TrackAlias(9), {}, {}}});
+    EXPECT_FALSE(publisher->trackMap_.count(7));
+    EXPECT_EQ(next, publisher->trackMap_.at(9).requestId);
+    EXPECT_FALSE(publisher->requestStreams_.count(1));
+    publisher->closeNativeRequest(stream);
+    const auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    EXPECT_EQ(next, track->publisher_.requestId);
+    EXPECT_EQ(1u, track->subscribers_.size());
+    EXPECT_TRUE(outgoingSignals(subscriber).empty());
+}
+
+TEST_F(StandaloneRelayTest, ReplacementFailureReleasesOldAliasAndNotifiesSubscriber)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publisher->onPublishNamespace({2, name_.trackNamespace, {}});
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{moq::ParameterType::GROUP_ORDER, uint64_t{2}}}}});
+    const auto first = publisher->requestStreams_.at(1).id;
+    publisher->handleMoqMessage(first, {moq::Type::SUBSCRIBE_OK, moq::SubscribeOk{TrackAlias(7), {}, {}}});
+    service_.writes.clear();
+    publisher->handleMoqMessage(first, {moq::Type::GOAWAY, moq::GoAway{}});
+    publisher->handleStreamClose(first, {});
+    const auto retry = outgoingSignals(publisher);
+    ASSERT_EQ(1u, retry.size());
+    const auto& params = std::get<moq::TrackRequest>(retry[0].content).parameters;
+    ASSERT_FALSE(params.empty());
+    EXPECT_EQ(moq::ParameterType::GROUP_ORDER, params.front().type);
+    EXPECT_EQ(2u, std::get<uint64_t>(params.front().value));
+    publisher->handleMoqMessage(retry[0].stream, {moq::Type::REQUEST_ERROR, moq::RequestError{}});
+    EXPECT_TRUE(publisher->trackMap_.empty());
+    EXPECT_TRUE(publisher->getPubTrack().empty());
+    EXPECT_TRUE(subscriber->getSubTrack().empty());
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, replies.size());
+    EXPECT_EQ(moq::Type::PUBLISH_DONE, replies.front().type);
+    EXPECT_TRUE(subscriber->hasConnection());
+}
+
+TEST_F(StandaloneRelayTest, GoAwayReissuesAnAcceptedNamespaceOfferOnlyOnce)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE_TRACKS, moq::NamespaceRequest{0, name_.trackNamespace, {}}});
+    const auto offer = subscriber->requestStreams_.at(1).id;
+    subscriber->handleMoqMessage(offer, {moq::Type::REQUEST_OK, moq::RequestOk{}});
+    ASSERT_TRUE(subscriber->getSubTrack().count(1));
+    service_.writes.clear();
+    subscriber->handleMoqMessage(offer, {moq::Type::GOAWAY, moq::GoAway{}});
+    subscriber->handleStreamClose(offer, {});
+    subscriber->handleStreamClose(offer, {});
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, replies.size());
+    ASSERT_EQ(moq::Type::PUBLISH, replies[0].type);
+    const auto& next = std::get<moq::Publish>(replies[0].content);
+    EXPECT_NE(1u, next.requestId);
+    EXPECT_EQ(name_, next.name);
+    subscriber->handleMoqMessage(replies[0].stream, {moq::Type::REQUEST_OK, moq::RequestOk{}});
+    EXPECT_TRUE(subscriber->getSubTrack().count(next.requestId));
+    EXPECT_FALSE(subscriber->getSubTrack().count(1));
+    EXPECT_TRUE(subscriber->requestStreams_.count(0));
+}
+
+TEST_F(StandaloneRelayTest, FetchGoAwayReissuesBeforeDataWithoutDuplicatingOk)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    auto track = startFetch(subscriber);
+    ASSERT_TRUE(track);
+    const auto first = publisher->requestStreams_.at(1).id;
+    const moq::Message ok{moq::Type::FETCH_OK, moq::FetchOk{0, {1, 9}, {}}};
+    publisher->handleMoqMessage(first, ok);
+    service_.writes.clear();
+    publisher->handleMoqMessage(first, {moq::Type::GOAWAY, moq::GoAway{"", 0}});
+    ASSERT_EQ(1u, track->fetchers_.size());
+    const auto next = *track->fetchers_.front().publisherRequestId;
+    ASSERT_NE(1u, next);
+    EXPECT_FALSE(publisher->getFetchTrack().count(1));
+    publisher->handleMoqMessage(publisher->requestStreams_.at(next).id, ok);
+    EXPECT_TRUE(outgoingSignals(subscriber).empty());
+    EXPECT_TRUE(subscriber->getFetchTrack().count(6));
+}
+
+TEST_F(StandaloneRelayTest, GoAwayRejectsNewRequestsAndExpiresOnlyOutstandingRequests)
+{
+    auto publisher = connect();
+    publish(publisher);
+    for (bool drain : {false, true}) {
+        auto subscriber = connect();
+        subscribeTrack(subscriber, subscription());
+        std::function<void()> expire;
+        subscriber->requestScheduler_ = [&](auto delay, auto callback) {
+            EXPECT_EQ(std::chrono::milliseconds(250), delay);
+            expire = std::move(callback);
+            return true;
+        };
+        subscriber->sendGoAway(GoAway{"moqt://new.example/moq", 250});
+        ASSERT_TRUE(expire);
+        service_.writes.clear();
+        nativeRequest(subscriber, 8, {moq::Type::TRACK_STATUS, moq::TrackRequest{6, name_, {}}});
+        const auto replies = outgoingSignals(subscriber);
+        ASSERT_EQ(1u, replies.size());
+        EXPECT_EQ(moq::RequestErrorCode::GOING_AWAY, std::get<moq::RequestError>(replies.front().content).code);
+        if (drain)
+            subscriber->closeNativeRequest(104);
+        expire();
+        EXPECT_EQ(!drain, subscriber->closeReasonCode() == "goaway_timeout");
+    }
+}
+
+TEST_F(StandaloneRelayTest, ObjectTimeoutResetsOnceAndUpdateRestoresDatagrams)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::OBJECT_DELIVERY_TIMEOUT, uint64_t{5}}}}});
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    auto& sink = *connections_.back();
+    SubgroupHeader group{0x34, TrackAlias(3), 2, 1, std::nullopt};
+    group.receivedAt = moq::Clock::now() - std::chrono::seconds(2);
+    track->onSubgroupBegin(group, {});
+    SubgroupObjectHeader object{};
+    object.payloadLength = 1;
+    track->onObjectHeader(group, object);
+    EXPECT_EQ(1u, sink.closedResponseStreams);
+    EXPECT_EQ(0x02u, sink.responseStream_.resetCode_);
+    group.receivedAt = moq::Clock::now();
+    object.objectId = 1;
+    track->onObjectHeader(group, object);
+    EXPECT_EQ(1u, sink.closedResponseStreams);
+    track->onEndOfStream(group);
+    EXPECT_TRUE(sink.subgroups_.empty());
+
+    DatagramObjectHeader d{};
+    d.trackAlias = TrackAlias(3);
+    d.groupId = 3;
+    d.length = 1;
+    d.receivedAt = moq::Clock::now() - std::chrono::seconds(2);
+    const uint8_t byte = 7;
+    track->onDatagram(d, &byte, 1);
+    EXPECT_TRUE(sink.lastDatagram.empty());
+    subscriber->handleMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{2, {{P::OBJECT_DELIVERY_TIMEOUT, uint64_t{0}}}}});
+    d.objectId = 1;
+    track->onDatagram(d, &byte, 1);
+    EXPECT_FALSE(sink.lastDatagram.empty());
+}
+
+TEST_F(StandaloneRelayTest, SubgroupDeliveryTimerStartsAtFin)
+{
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    subscribeTrack(subscriber, subscription());
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    std::function<void()> expire;
+    subscriber->requestScheduler_ = [&](auto delay, auto callback) {
+        EXPECT_GT(delay.count(), 0);
+        expire = std::move(callback);
+        return true;
+    };
+    SubgroupHeader group{0x34, TrackAlias(3), 2, 1, std::nullopt};
+    group.firstObject.subgroup = 1000;
+    track->onSubgroupBegin(group, {});
+    SubgroupObjectHeader object{};
+    object.payloadLength = 1;
+    const uint8_t byte = 7;
+    track->onObjectHeader(group, object);
+    track->onObjectPayload(group, object, &byte, 1, true, false);
+    EXPECT_FALSE(expire);
+    group.receivedAt = moq::Clock::now();
+    track->onEndOfStream(group);
+    ASSERT_TRUE(expire);
+    expire();
+    EXPECT_EQ(1u, connections_.back()->closedResponseStreams);
+}
+
+TEST_F(StandaloneRelayTest, FillUsesSubscriptionIdAndDoesNotCloseTheLiveRequest)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    moq::Publish pub;
+    pub.name = name_;
+    pub.parameters = {{P::LARGEST_OBJECT, AbsoluteLocation{7, 4}}};
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    // Start live at the next object, but fill the current group from its beginning.
+    moq::LocationFilter next{moq::LocationFilter::Kind::NextObject, {}, {}};
+    nativeRequest(
+        subscriber, 8,
+        {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::LOCATION_FILTER, next}, {P::FILL_PARAMETERS, std::string{1, 0x21, 1, 1}}}}});
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(1u, track->fetchers_.size());
+    const auto& fill = track->fetchers_.front();
+    ASSERT_TRUE(fill.publisherRequestId);
+    EXPECT_EQ(0u, fill.fetcherRequestId);
+    EXPECT_EQ((AbsoluteLocation{7, 0}), fill.range.startLocation);
+    EXPECT_EQ((AbsoluteLocation{7, 4}), fill.range.endLocation);
+    const auto upstream = *fill.publisherRequestId;
+    const auto stream = publisher->requestStreams_.at(upstream).id;
+    publisher->handleMoqMessage(stream, {moq::Type::FETCH_OK, moq::FetchOk{0, {7, 4}, {}}});
+    publisher->onFetchStreamBegin(upstream, 10);
+    publisher->onFetchStreamEnd(upstream, 10);
+    relay_->onFetchSendResult(subscriber->getConnId(), 0, true);
+    EXPECT_TRUE(track->fetchers_.empty());
+    const auto& writes = connections_.back()->responseStream_.pendingSends_;
+    ASSERT_FALSE(writes.empty());
+    EXPECT_EQ((std::vector<uint8_t>{5, 0}), writes.front().data);
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(1u, replies.size());
+    EXPECT_EQ(moq::Type::SUBSCRIBE_OK, replies.front().type);
+    EXPECT_TRUE(subscriber->getFetchTrack().empty());
+    EXPECT_EQ(1u, subscriber->getSubTrack().size());
+    subscriber->handleMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{2, {{P::FORWARD, uint64_t{0}}}}});
+    EXPECT_FALSE(track->subscribers_.front().forward);
+}
+
+TEST_F(StandaloneRelayTest, PausedFillIsNotStickyAndCancellationStopsAllUpdateFills)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->publisher_.updateLargest({8, 7});
+    const moq::Parameter fill{P::FILL_PARAMETERS, std::string{0}};
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::FORWARD, uint64_t{0}}, fill}}});
+    EXPECT_TRUE(track->fetchers_.empty());
+    subscriber->handleMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{2, {{P::FORWARD, uint64_t{1}}}}});
+    EXPECT_TRUE(track->fetchers_.empty());
+    for (uint64_t id : {4, 6})
+        subscriber->handleMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{id, {fill}}});
+    ASSERT_EQ(2u, track->fetchers_.size());
+    EXPECT_EQ(4u, track->fetchers_[0].fetcherRequestId);
+    EXPECT_EQ(6u, track->fetchers_[1].fetcherRequestId);
+    subscriber->closeNativeRequest(8);
+    EXPECT_TRUE(track->fetchers_.empty());
+    EXPECT_TRUE(publisher->getFetchTrack().empty());
+    EXPECT_TRUE(subscriber->getFetchTrack().empty());
+    EXPECT_TRUE(subscriber->getSubTrack().empty());
+}
+
+TEST_F(StandaloneRelayTest, FailedFillResetsOnlyTheFillStream)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->publisher_.updateLargest({8, 7});
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::FILL_PARAMETERS, std::string{0}}}}});
+    ASSERT_EQ(1u, track->fetchers_.size());
+    publisher->handleMoqMessage(publisher->requestStreams_.at(1).id, {moq::Type::REQUEST_ERROR, moq::RequestError{}});
+    EXPECT_TRUE(track->fetchers_.empty());
+    EXPECT_EQ(1u, outgoingSignals(subscriber).size());
+    EXPECT_EQ(1u, subscriber->getSubTrack().size());
+    EXPECT_TRUE(subscriber->requestStreams_.count(0));
+    EXPECT_EQ(1u, connections_.back()->closedResponseStreams);
+}
+
+TEST_F(StandaloneRelayTest, UpdateFillInheritsTheOriginalNextObjectBoundary)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->publisher_.updateLargest({5, 2});
+    moq::LocationFilter next{moq::LocationFilter::Kind::NextObject, {}, {}};
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::LOCATION_FILTER, next}}}});
+    track->publisher_.updateLargest({6, 1});
+    subscriber->handleMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{2, {{P::FILL_PARAMETERS, std::string{0}}}}});
+    ASSERT_EQ(1u, track->fetchers_.size());
+    EXPECT_EQ((AbsoluteLocation{5, 3}), track->fetchers_.front().range.startLocation);
+    EXPECT_EQ((AbsoluteLocation{6, 1}), track->fetchers_.front().range.endLocation);
+}
+
+TEST_F(StandaloneRelayTest, TimeoutUsesFetchOkEndAndExistingStreamBeforeFirstObject)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    std::function<void()> expire;
+    subscriber->requestScheduler_ = [&](auto delay, auto callback) {
+        EXPECT_EQ(std::chrono::milliseconds(60), delay);
+        expire = std::move(callback);
+        return true;
+    };
+    nativeRequest(subscriber, 8, {moq::Type::FETCH, moq::TrackRequest{0, name_, {{P::FILL_TIMEOUT, uint64_t{60}}}}});
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_TRUE(expire);
+    ASSERT_EQ(1u, track->fetchers_.size());
+    const auto upstream = *track->fetchers_.front().publisherRequestId;
+    publisher->handleMoqMessage(publisher->requestStreams_.at(upstream).id, {moq::Type::FETCH_OK, moq::FetchOk{0, {7, 4}, {}}});
+    publisher->onFetchStreamBegin(upstream, 10);
+    expire();
+    expire();
+    const auto& writes = connections_.back()->responseStream_.pendingSends_;
+    ASSERT_EQ(3u, writes.size());
+    moq::FetchDecoder decoder;
+    FetchObjectHeader header;
+    ErrorCode error{};
+    ASSERT_EQ(writes[1].data.size(), decoder.decode(writes[1].data.data(), writes[1].data.size(), header, error));
+    EXPECT_EQ(0x20cu, header.flags);
+    EXPECT_EQ(7u, header.groupId);
+    EXPECT_EQ(4u, header.objectId);
+    EXPECT_TRUE(writes.back().end);
+    relay_->onFetchSendResult(subscriber->getConnId(), 0, true);
+    EXPECT_TRUE(track->fetchers_.empty());
+    EXPECT_TRUE(publisher->getFetchTrack().empty());
+}
+
+TEST_F(StandaloneRelayTest, FillTimeoutDuringPayloadOrFinalGroupOnlyResetsTheFill)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    publish(publisher);
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->publisher_.updateLargest({5, 4});
+    for (bool partial : {true, false}) {
+        auto subscriber = connect();
+        std::function<void()> expire;
+        subscriber->requestScheduler_ = [&](auto delay, auto callback) {
+            EXPECT_EQ(std::chrono::milliseconds(25), delay);
+            expire = std::move(callback);
+            return true;
+        };
+        nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::FILL_PARAMETERS, std::string{1, 10, 25}}}}});
+        ASSERT_TRUE(expire);
+        ASSERT_EQ(1u, track->fetchers_.size());
+        const auto id = *track->fetchers_.front().publisherRequestId;
+        publisher->onFetchStreamBegin(id, 10);
+        FetchObjectHeader object;
+        object.groupId = 5;
+        object.objectId = partial ? 4 : 3;
+        object.payloadLength = 2;
+        ASSERT_TRUE(moq::rebaseFetchHeader(object, std::nullopt, false));
+        publisher->onFetchObjectHeader(id, 10, object);
+        const uint8_t bytes[] = {1, 2};
+        publisher->onFetchObjectPayload(id, 10, object, bytes, partial ? 1 : 2, !partial, false);
+        auto& sink = *connections_.back();
+        const auto writes = sink.responseStream_.pendingSends_.size();
+        expire();
+        expire();
+        EXPECT_EQ(writes, sink.responseStream_.pendingSends_.size());
+        EXPECT_EQ(1u, sink.closedResponseStreams);
+        EXPECT_EQ(0x06u, sink.responseStream_.resetCode_);
+        EXPECT_TRUE(track->fetchers_.empty());
+        EXPECT_TRUE(publisher->getFetchTrack().empty());
+        EXPECT_TRUE(subscriber->getFetchTrack().empty());
+        EXPECT_TRUE(subscriber->getSubTrack().count(0));
+        EXPECT_TRUE(subscriber->requestStreams_.count(0));
+    }
+}
+
+TEST_F(StandaloneRelayTest, DescendingFillTimeoutEndsAtTheTailOfTheLowestGroup)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->publisher_.updateLargest({9, 2});
+    moq::LocationFilter range{moq::LocationFilter::Kind::AbsoluteRange, {4, 3}, {8, 1}};
+    nativeRequest(subscriber, 8,
+                  {moq::Type::FETCH,
+                   moq::TrackRequest{0, name_, {{P::FILL_TIMEOUT, uint64_t{0}}, {P::LOCATION_FILTER, range}, {P::GROUP_ORDER, uint64_t{2}}}}});
+    ASSERT_TRUE(publisher->getFetchTrack().empty());
+    const auto& writes = connections_.back()->responseStream_.pendingSends_;
+    ASSERT_EQ(3u, writes.size());
+    moq::FetchDecoder decoder;
+    decoder.descending = true;
+    FetchObjectHeader marker;
+    ErrorCode error{};
+    ASSERT_EQ(writes[1].data.size(), decoder.decode(writes[1].data.data(), writes[1].data.size(), marker, error));
+    EXPECT_EQ(0x20cu, marker.flags);
+    EXPECT_EQ(4u, marker.groupId);
+    EXPECT_EQ(UINT64_MAX, marker.objectId);
+    EXPECT_TRUE(writes[2].end);
+}
+
+TEST_F(StandaloneRelayTest, ZeroFillTimeoutReportsGapWithoutUpstreamRequest)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    publish(publisher);
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->publisher_.updateLargest({5, 2});
+    nativeRequest(subscriber, 8, {moq::Type::FETCH, moq::TrackRequest{0, name_, {{P::FILL_TIMEOUT, uint64_t{0}}}}});
+    EXPECT_TRUE(publisher->getFetchTrack().empty());
+    const auto& writes = connections_.back()->responseStream_.pendingSends_;
+    ASSERT_EQ(3u, writes.size());
+    moq::FetchDecoder decoder;
+    FetchObjectHeader header;
+    ErrorCode error{};
+    ASSERT_EQ(writes[1].data.size(), decoder.decode(writes[1].data.data(), writes[1].data.size(), header, error));
+    EXPECT_EQ(0x20cu, header.flags);
+    EXPECT_EQ(5u, header.groupId);
+    EXPECT_EQ(2u, header.objectId);
+    EXPECT_TRUE(writes[2].end);
+    relay_->onFetchSendResult(subscriber->getConnId(), 0, true);
+    EXPECT_TRUE(track->fetchers_.empty());
+}
+
+TEST_F(StandaloneRelayTest, DescendingFetchFiltersAndRebasesBeforeFetchOk)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    publish(publisher);
+    auto subscriber = connect();
+    nativeRequest(subscriber, 8,
+                  {moq::Type::FETCH, moq::TrackRequest{6, name_, {{P::GROUP_ORDER, uint64_t{2}}, {P::OBJECTID_FILTER, std::string{0, 3}}}}});
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(1u, track->fetchers_.size());
+    auto& connection = *connections_[0];
+    ASSERT_TRUE(connection.ingressStreamCreate(10, MCUniStream, CreateDir::Passive, 400));
+    // Groups 7, 6, 5. The middle object does not pass. Group 5 inherits priority.
+    const uint8_t bytes[] = {5, 1, 0x1c, 7, 4, 30, 1, 'a', 0x1c, 0, 2, 40, 1, 'b', 0x0c, 0, 3, 1, 'c'};
+    receive(publisher, 10, bytes, sizeof(bytes), true, false);
+    const auto& writes = connections_.back()->responseStream_.pendingSends_;
+    ASSERT_GE(writes.size(), 5u);
+    EXPECT_EQ((std::vector<uint8_t>{5, 6}), writes[0].data);
+    EXPECT_EQ((std::vector<uint8_t>{'a'}), writes[2].data);
+    EXPECT_EQ((std::vector<uint8_t>{'c'}), writes[4].data);
+    moq::FetchDecoder decoder;
+    decoder.descending = true;
+    ErrorCode error{};
+    FetchObjectHeader header;
+    for (size_t index : {1, 3}) {
+        const auto& data = writes[index].data;
+        ASSERT_EQ(data.size(), decoder.decode(data.data(), data.size(), header, error));
+        EXPECT_EQ(index == 1 ? 7u : 5u, header.groupId);
+        EXPECT_EQ(index == 1 ? 30u : 40u, header.priority);
+    }
+    EXPECT_TRUE(writes.back().end);
+    relay_->onFetchSendResult(subscriber->getConnId(), 6, true);
+    publisher->handleMoqMessage(publisher->requestStreams_.at(1).id, {moq::Type::FETCH_OK, moq::FetchOk{0, {7, 4}, {}}});
+    EXPECT_TRUE(track->fetchers_.empty());
+}
+
+TEST_F(StandaloneRelayTest, SubscriptionFiltersApplyIndependentlyAndCanBeCleared)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto filtered = connect();
+    auto other = connect();
+    moq::Publish pub;
+    pub.name = name_;
+    pub.properties = {{14, uint64_t{30}}};
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    nativeRequest(filtered, 8,
+                  {moq::Type::SUBSCRIBE,
+                   moq::TrackRequest{0, name_, {{P::OBJECTID_FILTER, std::string{0, 3, 0}}, {P::PRIORITY_FILTER, std::string{0, 30, 0}}}}});
+    subscribeTrack(other, subscription());
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(2u, track->subscribers_.size());
+    SubgroupHeader group{0x34, 0, 2, 1, std::nullopt};
+    const auto& writes = connections_[1]->responseStream_.pendingSends_;
+    auto send = [&](uint64_t id) {
+        SubgroupObjectHeader object{};
+        object.objectId = id;
+        object.payloadLength = 1;
+        uint8_t byte = id;
+        track->onObjectHeader(group, object);
+        track->onObjectPayload(group, object, &byte, 1, true, false);
+    };
+    send(2);
+    EXPECT_TRUE(writes.empty());
+    EXPECT_FALSE(connections_[2]->responseStream_.pendingSends_.empty());
+    send(3);
+    ASSERT_FALSE(writes.empty());
+    const auto count = writes.size();
+    send(4);
+    EXPECT_EQ(count, writes.size());
+    filtered->handleMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{2, {{P::OBJECTID_FILTER, std::string{}}}}});
+    send(5);
+    EXPECT_GT(writes.size(), count);
+}
+
+TEST_F(StandaloneRelayTest, IncludePropertiesOnlyAffectsTheRequestedResponse)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    moq::Publish pub;
+    pub.name = name_;
+    pub.properties = {{14, uint64_t{30}}};
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    moq::Parameters omit{{P::INCLUDE_PROPERTIES, uint64_t{0}}};
+    nativeRequest(subscriber, 8, {moq::Type::TRACK_STATUS, moq::TrackRequest{0, name_, omit}});
+    nativeRequest(subscriber, 12, {moq::Type::SUBSCRIBE, moq::TrackRequest{2, name_, omit}});
+    nativeRequest(subscriber, 16, {moq::Type::FETCH, moq::TrackRequest{4, name_, omit}});
+    publisher->handleMoqMessage(publisher->requestStreams_.at(1).id, {moq::Type::FETCH_OK, moq::FetchOk{0, {7, 4}, pub.properties}});
+    nativeRequest(subscriber, 20, {moq::Type::TRACK_STATUS, moq::TrackRequest{6, name_, {}}});
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(4u, replies.size());
+    EXPECT_TRUE(std::get<moq::RequestOk>(replies[0].content).properties.empty());
+    EXPECT_TRUE(std::get<moq::SubscribeOk>(replies[1].content).properties.empty());
+    EXPECT_TRUE(std::get<moq::FetchOk>(replies[2].content).properties.empty());
+    EXPECT_EQ(1u, std::get<moq::RequestOk>(replies[3].content).properties.size());
+}
+
+TEST_F(StandaloneRelayTest, TrackPropertyFilterAppliesToExistingAndLaterOffers)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto subscriber = connect();
+    auto announce = [&](uint64_t id, uint64_t value) {
+        moq::Publish pub;
+        pub.requestId = id;
+        pub.name = name_;
+        pub.name.trackName += std::to_string(id);
+        pub.alias = TrackAlias(id);
+        pub.properties = {{14, value}};
+        nativeRequest(publisher, 8 + 2 * id, {moq::Type::PUBLISH, pub});
+    };
+    announce(0, 12);
+    announce(2, 14);
+    nativeRequest(subscriber, 8,
+                  {moq::Type::SUBSCRIBE_TRACKS,
+                   moq::NamespaceRequest{
+                       0, name_.trackNamespace, {{P::TRACK_PROPERTY_FILTER, std::string{0, 14, 12, 0}}, {P::INCLUDE_PROPERTIES, uint64_t{0}}}}});
+    announce(4, 12);
+    announce(6, 14);
+    const auto replies = outgoingSignals(subscriber);
+    ASSERT_EQ(3u, replies.size());
+    EXPECT_EQ(moq::Type::REQUEST_OK, replies[0].type);
+    EXPECT_TRUE(std::get<moq::Publish>(replies[1].content).properties.empty());
+    EXPECT_TRUE(std::get<moq::Publish>(replies[2].content).properties.empty());
+    EXPECT_EQ(name_.trackName + "0", std::get<moq::Publish>(replies[1].content).name.trackName);
+    EXPECT_EQ(name_.trackName + "4", std::get<moq::Publish>(replies[2].content).name.trackName);
+}
+
+TEST_F(StandaloneRelayTest, DirectFetchPayloadRangeAndFinBeforeOkPreserveLifecycle)
 {
     auto publisher = connect();
     publish(publisher);
@@ -1072,24 +2385,25 @@ TEST_F(StandaloneRelayTest, DirectFetchPayloadStatusAndFinBeforeOkPreserveLifecy
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     const uint64_t requestId = *track->fetchers_[0].publisherRequestId;
-    track->onFetchStreamBegin(requestId, 9);
+    publisher->onFetchStreamBegin(requestId, 9);
     ASSERT_TRUE(track->fetchers_[0].fetcherStreamStarted);
 
     FetchObjectHeader header;
     header.groupId = 1;
     header.payloadLength = 3;
+    header.wireHeader = {0x1c, 1, 0, 128, 3};
     const uint8_t payload[] = {1, 2, 3};
-    track->onFetchObjectHeader(requestId, 9, header);
-    track->onFetchObjectPayload(requestId, 9, header, payload, sizeof(payload), true, false);
+    publisher->onFetchObjectHeader(requestId, 9, header);
+    publisher->onFetchObjectPayload(requestId, 9, header, payload, sizeof(payload), true, false);
     ASSERT_EQ(1u, track->fetchers_.size());
     header.objectId = 1;
     header.payloadLength = 0;
-    header.objectStatus = ObjectStatus::END_OF_GROUP;
-    track->onFetchObjectStatus(requestId, 9, header);
+    header.wireHeader = {0x80, 0x8c, 0, 1};
+    publisher->onFetchObjectHeader(requestId, 9, header);
     ASSERT_EQ(1u, track->fetchers_.size());
     EXPECT_EQ(5u, connections_.back()->fetchSendStreams_.at(6));
-    track->onFetchStreamEnd(requestId, 9);
-    track->onFetchStreamEnd(requestId, 9);
+    publisher->onFetchStreamEnd(requestId, 9);
+    publisher->onFetchStreamEnd(requestId, 9);
     ASSERT_EQ(1u, track->fetchers_.size());
     EXPECT_TRUE(track->fetchers_[0].publisherStreamEnded);
     EXPECT_FALSE(track->fetchers_[0].fetcherStreamEnded);
@@ -1128,7 +2442,7 @@ TEST_F(StandaloneRelayTest, DirectDatachannelFragmentsAreForwardedWithoutInspect
     auto publisher = connect();
     publish(publisher);
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
@@ -1209,21 +2523,20 @@ TEST_F(StandaloneRelayTest, InboundSubgroupResumesFromFirstObjectAndStaysBoundTo
 
     StandaloneTestConnection conn(100);
     conn.setIngressObserver(&receiver);
+    setupIngress(conn);
     ASSERT_TRUE(conn.ingressStreamCreate(6, MCUniStream, CreateDir::Passive, 4));
 
-    MoqMsgWriter writer;
-    writer.setVersion(kRelayMoqVersion);
     SubgroupHeader subgroup{};
     subgroup.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
     subgroup.trackAlias = TrackAlias(3);
     uint8_t wire[64]{};
-    auto size = writer.writeSubgroupHeader(wire, sizeof(wire), subgroup);
+    auto size = moq::encodeSubgroup(wire, sizeof(wire), subgroup);
     ASSERT_GT(size, 0);
     ASSERT_TRUE(conn.ingressData(6, wire, size, false, false));
 
     SubgroupObjectHeader object{};
     object.payloadLength = 2;
-    size = writer.writeSubgroupObjectHeader(wire, sizeof(wire), subgroup, object);
+    size = moq::encodeObjectHeader(wire, sizeof(wire), subgroup, object);
     ASSERT_GT(size, 0);
     wire[size++] = 11;
     ASSERT_TRUE(conn.ingressData(6, wire, size, false, false));
@@ -1239,7 +2552,7 @@ TEST_F(StandaloneRelayTest, InboundSubgroupResumesFromFirstObjectAndStaysBoundTo
     ASSERT_TRUE(conn.ingressData(6, wire, 1, false, false));
 
     object.payloadLength = 1;
-    size = writer.writeSubgroupObjectHeader(wire, sizeof(wire), subgroup, object);
+    size = moq::encodeObjectHeader(wire, sizeof(wire), subgroup, object);
     ASSERT_GT(size, 0);
     wire[size++] = 21;
     ASSERT_TRUE(conn.ingressData(6, wire, size, false, false));
@@ -1252,7 +2565,7 @@ TEST_F(StandaloneRelayTest, InboundSubgroupResumesFromFirstObjectAndStaysBoundTo
     ASSERT_TRUE(conn.ingressData(6, wire, size, true, false));
     EXPECT_EQ(receiver.objects.size(), 2u);
     ASSERT_TRUE(conn.ingressStreamCreate(10, MCUniStream, CreateDir::Passive, 4));
-    const auto headerSize = writer.writeSubgroupHeader(wire, sizeof(wire), subgroup);
+    const auto headerSize = moq::encodeSubgroup(wire, sizeof(wire), subgroup);
     ASSERT_GT(headerSize, 0);
     ASSERT_TRUE(conn.ingressData(10, wire, headerSize, false, false));
     EXPECT_EQ(receiver.publications, (std::vector<uint64_t>{1, 2}));
@@ -1281,19 +2594,18 @@ TEST_F(StandaloneRelayTest, CompleteSubgroupWaitsForAliasThroughTransportClose)
         receiver.events.clear();
         StandaloneTestConnection conn(100);
         conn.setIngressObserver(&receiver);
+        setupIngress(conn);
         ASSERT_TRUE(conn.ingressStreamCreate(6, MCUniStream, CreateDir::Passive, 4));
 
-        MoqMsgWriter writer;
-        writer.setVersion(kRelayMoqVersion);
         SubgroupHeader subgroup{};
         subgroup.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
         subgroup.trackAlias = TrackAlias(3);
         uint8_t wire[64]{};
-        const auto headerSize = writer.writeSubgroupHeader(wire, sizeof(wire), subgroup);
+        const auto headerSize = moq::encodeSubgroup(wire, sizeof(wire), subgroup);
         ASSERT_GT(headerSize, 0);
         SubgroupObjectHeader object{};
         object.payloadLength = 1;
-        const auto objectSize = writer.writeSubgroupObjectHeader(wire + headerSize, sizeof(wire) - headerSize, subgroup, object);
+        const auto objectSize = moq::encodeObjectHeader(wire + headerSize, sizeof(wire) - headerSize, subgroup, object);
         ASSERT_GT(objectSize, 0);
         wire[headerSize + objectSize] = 42;
         ASSERT_TRUE(conn.ingressData(6, wire, headerSize + objectSize + 1, true, false));
@@ -1330,13 +2642,14 @@ TEST_F(StandaloneRelayTest, WebSocketControlFinStopsFurtherOwnerIngress)
     } receiver;
     StandaloneTestConnection conn(100, QuicConnTypeWebSocket);
     conn.setIngressObserver(&receiver);
-    ASSERT_TRUE(conn.ingressStreamCreate(1, MCBidiStream, CreateDir::Passive, 4));
-    ASSERT_TRUE(conn.ingressData(1, nullptr, 0, true, false));
+    ASSERT_TRUE(conn.ingressStreamCreate(1, MCUniStream, CreateDir::Passive, 4));
+    const uint8_t setup[] = {0xaf, 0, 0, 0};
+    ASSERT_TRUE(conn.ingressData(1, setup, sizeof(setup), true, false));
     ASSERT_TRUE(conn.ingressStreamCreate(7, MCBidiStream, CreateDir::Passive, 4));
     const uint8_t byte = 1;
     ASSERT_TRUE(conn.ingressData(7, &byte, 1, false, false));
     ASSERT_EQ(receiver.violations.size(), 1u);
-    EXPECT_EQ(receiver.violations[0], std::make_pair(std::string("signal_stream_closed"), uint16_t{1000}));
+    EXPECT_EQ(receiver.violations[0], std::make_pair(std::string("control_stream_closed"), uint16_t{1000}));
     EXPECT_EQ(receiver.business, 0u);
 }
 
@@ -1354,11 +2667,10 @@ TEST_F(StandaloneRelayTest, OwnerReportsFetchInterruptionOnlyAfterHeaderAndBefor
     } receiver;
     StandaloneTestConnection conn(100);
     conn.setIngressObserver(&receiver);
-    MoqMsgWriter writer;
-    writer.setVersion(kRelayMoqVersion);
-    uint8_t wire[16]{};
-    const auto size = writer.writeFetchHeader(wire, sizeof(wire), 0);
-    ASSERT_GT(size, 1);
+    setupIngress(conn);
+    // FETCH stream type followed by request ID 128 encoded as a two-byte vi64.
+    const uint8_t wire[] = {0x05, 0x80, 0x80};
+    const auto size = sizeof(wire);
     for (const StreamId stream : {6, 10, 14})
         ASSERT_TRUE(conn.ingressStreamCreate(stream, MCUniStream, CreateDir::Passive, 4));
     ASSERT_TRUE(conn.ingressData(6, wire, size, false, false));
@@ -1367,7 +2679,61 @@ TEST_F(StandaloneRelayTest, OwnerReportsFetchInterruptionOnlyAfterHeaderAndBefor
     ASSERT_TRUE(conn.ingressStreamClose(10));
     ASSERT_TRUE(conn.ingressData(14, wire, size - 1, false, false));
     ASSERT_TRUE(conn.ingressStreamClose(14));
-    EXPECT_EQ(receiver.interruptions, (std::vector<std::pair<StreamId, uint64_t>>{{6, 0}}));
+    EXPECT_EQ(receiver.interruptions, (std::vector<std::pair<StreamId, uint64_t>>{{6, 128}}));
+}
+
+TEST_F(StandaloneRelayTest, NativeRequestIdsAreUniqueAcrossStreamsAndAfterRejection)
+{
+    auto session = connectNative();
+    for (uint64_t id : {4, 0, 2}) {
+        nativeRequest(session, id + 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{id, name_, {}}});
+        ASSERT_TRUE(session->hasConnection());
+        ASSERT_FALSE(service_.writes.empty());
+        const auto& response = service_.writes.back();
+        EXPECT_EQ(response.streamId, id + 8);
+        EXPECT_TRUE(response.fin);
+        moq::Message message;
+        size_t n;
+        ASSERT_EQ(moq::decodeMessage(response.bytes.data(), response.bytes.size(), message, n), ErrorCode::NO_ERROR);
+        ASSERT_EQ(message.type, moq::Type::REQUEST_ERROR);
+        EXPECT_EQ(std::get<moq::RequestError>(message.body).code, moq::RequestErrorCode::DOES_NOT_EXIST);
+    }
+    EXPECT_EQ(session->peerRequestRanges_.size(), 1u);
+    nativeRequest(session, 18, {moq::Type::SUBSCRIBE, moq::TrackRequest{2, name_, {}}});
+    EXPECT_FALSE(session->hasConnection());
+    auto other = connectNative();
+    nativeRequest(other, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{1, name_, {}}});
+    EXPECT_FALSE(other->hasConnection());
+}
+
+TEST_F(StandaloneRelayTest, NativeCancellationOnlyDetachesItsRequest)
+{
+    auto publisher = connectNative();
+    auto subscriber = connectNative();
+    moq::Publish pub;
+    pub.name = name_;
+    pub.alias = 128;
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {}}});
+    auto track = relay_->namespaceManager_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(track->subscribers_.size(), 1u);
+    subscriber->handleStreamClose(8, {});
+    EXPECT_TRUE(track->subscribers_.empty());
+    EXPECT_TRUE(subscriber->hasConnection());
+    EXPECT_TRUE(subscriber->channelMap_.empty());
+    nativeRequest(subscriber, 10, {moq::Type::SUBSCRIBE, moq::TrackRequest{2, name_, {}}});
+    ASSERT_EQ(track->subscribers_.size(), 1u);
+    publisher->handleStreamClose(8, {});
+    EXPECT_TRUE(publisher->hasConnection());
+    EXPECT_TRUE(publisher->trackMap_.empty());
+    EXPECT_TRUE(subscriber->channelMap_.empty());
+    ASSERT_FALSE(service_.writes.empty());
+    const auto& last = service_.writes.back();
+    EXPECT_EQ(last.streamId, 10u);
+    EXPECT_TRUE(last.fin);
+    ASSERT_FALSE(last.bytes.empty());
+    EXPECT_EQ(last.bytes.front(), static_cast<uint8_t>(moq::Type::PUBLISH_DONE));
 }
 
 TEST_F(StandaloneRelayTest, NativeSubgroupUsesVi64AfterStreamClassification)
@@ -1467,13 +2833,13 @@ TEST_F(StandaloneRelayTest, NativeRejectsMisplacedSetupAndRepeatedControl)
     }
 }
 
-TEST_F(StandaloneRelayTest, OwnerAdoptsActiveWebTransportControlWithoutCreateCallback)
+TEST_F(StandaloneRelayTest, OwnerDecodesWebTransportSetupOnUnidirectionalStream)
 {
     struct Receiver : QServiceObserver
     {
         void onConnectionCreate(uint64_t, ConnectionType) override {}
         void onConnectionDestroy(uint64_t) override {}
-        void onServerSetup(uint64_t, StreamId stream, const ServerSetup&, bool) override
+        void onMoqMessage(uint64_t, StreamId stream, const moq::Message&, size_t) override
         {
             setupStream = stream;
         }
@@ -1486,16 +2852,9 @@ TEST_F(StandaloneRelayTest, OwnerAdoptsActiveWebTransportControlWithoutCreateCal
     } receiver;
     StandaloneTestConnection conn(100);
     conn.setIngressObserver(&receiver);
-    MoqMsgWriter writer;
-    writer.setVersion(kRelayMoqVersion);
-    ServerSetup setup{};
-    setup.selectedVersion = kRelayMoqVersion;
-    uint8_t wire[64]{};
-    ErrorCode error = ErrorCode::NO_ERROR;
-    const auto size = writer.writeServerSetup(wire, sizeof(wire), setup, error);
-    ASSERT_GT(size, 0);
-    // The fixture registers stream 1 as an active WebTransport bidi shell, with no ingress create event.
-    ASSERT_TRUE(conn.ingressData(1, wire, size, false, true));
+    const uint8_t setup[] = {0xaf, 0, 0, 0};
+    ASSERT_TRUE(conn.ingressStreamCreate(1, MCUniStream, CreateDir::Passive, 4));
+    ASSERT_TRUE(conn.ingressData(1, setup, sizeof(setup), false, true));
     EXPECT_EQ(receiver.setupStream, 1u);
     EXPECT_EQ(receiver.rawCallbacks, 0u);
 }
@@ -1507,15 +2866,12 @@ TEST_F(StandaloneRelayTest, QueuedSubgroupCannotAttachToReplacementWithSameAlias
     const auto firstPublication = publisher->trackMap_.at(3).publication;
     auto* conn = service_.connections.at(publisher->getConnId());
     ASSERT_TRUE(conn->ingressStreamCreate(6, MCUniStream, CreateDir::Passive, relay_->moqStreamLimit()));
-    publisher->handleStreamCreate(6, MCUniStream, CreateDir::Passive, false);
 
     SubgroupHeader subgroup{};
     subgroup.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
     subgroup.trackAlias = TrackAlias(3);
-    MoqMsgWriter writer;
-    writer.setVersion(kRelayMoqVersion);
     uint8_t wire[64]{};
-    const auto size = writer.writeSubgroupHeader(wire, sizeof(wire), subgroup);
+    const auto size = moq::encodeSubgroup(wire, sizeof(wire), subgroup);
     ASSERT_GT(size, 0);
     struct QueuedBegin : QServiceObserver
     {
@@ -1554,9 +2910,13 @@ TEST_F(StandaloneRelayTest, QueuedSubgroupCannotAttachToReplacementWithSameAlias
 TEST_F(StandaloneRelayTest, OwnerClosesIdleIngressOnlyAboveThresholdAndCountsPartialReads)
 {
     StandaloneTestConnection conn(100);
-    for (StreamId stream = 5; stream < 305; ++stream)
+    conn.setIngressObserver(relay_.get());
+    setupIngress(conn);
+    const uint8_t type = 0x14;
+    for (StreamId stream = 5; stream < 305; ++stream) {
         ASSERT_TRUE(conn.ingressStreamCreate(stream, MCUniStream, CreateDir::Passive, 400));
-
+        ASSERT_TRUE(conn.ingressData(stream, &type, 1, false, false));
+    }
     auto& media = conn.incomingMedia_.at(5);
     auto now = std::chrono::steady_clock::now();
     media.lastActive = now - std::chrono::seconds(30);
@@ -1564,8 +2924,8 @@ TEST_F(StandaloneRelayTest, OwnerClosesIdleIngressOnlyAboveThresholdAndCountsPar
     EXPECT_EQ(conn.closedResponseStreams, 0u);
 
     ASSERT_TRUE(conn.ingressStreamCreate(305, MCUniStream, CreateDir::Passive, 400));
-    conn.setIngressObserver(relay_.get());
-    const uint8_t partialType = 0x40;
+    ASSERT_TRUE(conn.ingressData(305, &type, 1, false, false));
+    const uint8_t partialType = 0x80;
     ASSERT_TRUE(conn.ingressData(5, &partialType, 1, false, false));
     now = std::chrono::steady_clock::now();
     EXPECT_GT(media.lastActive, now - std::chrono::seconds(1));
@@ -1585,7 +2945,7 @@ TEST_F(StandaloneRelayTest, PublishDonePreservesLateSubgroupUntilFin)
     auto publisher = connect();
     publish(publisher);
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     PublishDone done{};
     done.requestId = 2;
     done.statusCode = PublishDoneStatusCode::TRACK_ENDED;
@@ -1593,15 +2953,12 @@ TEST_F(StandaloneRelayTest, PublishDonePreservesLateSubgroupUntilFin)
     publisher->onPublishDone(done);
     ASSERT_TRUE(publisher->getPubTrack().count(2));
     ASSERT_TRUE(service_.connections.at(publisher->getConnId())->ingressStreamCreate(6, MCUniStream, CreateDir::Passive, relay_->moqStreamLimit()));
-    publisher->handleStreamCreate(6, MCUniStream, CreateDir::Passive, false);
 
     SubgroupHeader subgroup{};
     subgroup.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
     subgroup.trackAlias = TrackAlias(3);
     uint8_t bytes[64]{};
-    MoqMsgWriter writer;
-    writer.setVersion(0xff00000e);
-    int size = writer.writeSubgroupHeader(bytes, sizeof(bytes), subgroup);
+    auto size = moq::encodeSubgroup(bytes, sizeof(bytes), subgroup);
     ASSERT_GT(size, 0);
     receive(publisher, 6, bytes, size, false, false);
     ASSERT_TRUE(publisher->getPubTrack().count(2));
@@ -1627,14 +2984,11 @@ TEST_F(StandaloneRelayTest, PublishDoneDeadlineProtectsOpenStreamAndReusedAlias)
     auto begin = [&](StreamId id) {
         auto* conn = service_.connections.at(publisher->getConnId());
         ASSERT_TRUE(conn->ingressStreamCreate(id, MCUniStream, CreateDir::Passive, relay_->moqStreamLimit()));
-        publisher->handleStreamCreate(id, MCUniStream, CreateDir::Passive, false);
         SubgroupHeader subgroup{};
         subgroup.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
         subgroup.trackAlias = TrackAlias(3);
         uint8_t bytes[64]{};
-        MoqMsgWriter writer;
-        writer.setVersion(0xff00000e);
-        const int size = writer.writeSubgroupHeader(bytes, sizeof(bytes), subgroup);
+        const auto size = moq::encodeSubgroup(bytes, sizeof(bytes), subgroup);
         ASSERT_GT(size, 0);
         receive(publisher, id, bytes, size, false, false);
     };
@@ -1654,7 +3008,7 @@ TEST_F(StandaloneRelayTest, PublishDoneDeadlineProtectsOpenStreamAndReusedAlias)
     replacement.forward = true;
     publisher->onPublish(replacement);
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     begin(10);
     done.requestId = 4;
     done.streamCount = 2;
@@ -1666,7 +3020,7 @@ TEST_F(StandaloneRelayTest, PublishDoneDeadlineProtectsOpenStreamAndReusedAlias)
     timers[1]();
     auto signals = outgoingSignals(subscriber);
     ASSERT_EQ(signals.size(), 1u);
-    EXPECT_EQ(signals[0].type, MoqMsgType::PUBLISH_DONE);
+    EXPECT_EQ(signals[0].type, moq::Type::PUBLISH_DONE);
     EXPECT_TRUE(publisher->getPubTrack().count(4));
     receive(publisher, 10, nullptr, 0, true, false);
     EXPECT_FALSE(publisher->getPubTrack().count(4));
@@ -1678,7 +3032,7 @@ TEST_F(StandaloneRelayTest, DatagramUsesApplicationAliasBeforeTheOwnerReceivesTh
     auto publisher = connect();
     publish(publisher);
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
 
@@ -1689,10 +3043,8 @@ TEST_F(StandaloneRelayTest, DatagramUsesApplicationAliasBeforeTheOwnerReceivesTh
     sourceHeader.priority = 17;
     const uint8_t payload[] = {0xaa, 0xbb, 0xcc};
     sourceHeader.length = sizeof(payload);
-    MoqMsgWriter writer;
-    writer.setVersion(kRelayMoqVersion);
     uint8_t incoming[64];
-    const int incomingSize = writer.writeDatagramObject(incoming, sizeof(incoming), sourceHeader, payload, sizeof(payload));
+    const auto incomingSize = moq::encodeDatagram(incoming, sizeof(incoming), sourceHeader, payload, sizeof(payload));
     ASSERT_GT(incomingSize, 0);
     auto& connection = *connections_.front();
     const auto publication = publisher->trackMap_.at(sourceHeader.trackAlias.value).publication;
@@ -1701,20 +3053,11 @@ TEST_F(StandaloneRelayTest, DatagramUsesApplicationAliasBeforeTheOwnerReceivesTh
 
     const auto& encoded = connections_.back()->lastDatagram;
     ASSERT_FALSE(encoded.empty());
-    uint64_t type = 0;
-    const int typeLength = QuicUtil::readVint(encoded.data(), encoded.data() + encoded.size(), &type);
-    ASSERT_GT(typeLength, 0);
     DatagramObjectHeader actual;
-    ErrorCode code = ErrorCode::NO_ERROR;
-    MoqMsgParser parser;
-    parser.setVersion(0xff00000E);
-    const int headerLength = parser.parseDatagramObjectHeader(encoded.data() + typeLength,
-                                                               encoded.size() - typeLength,
-                                                               static_cast<DatagramType>(type),
-                                                               actual,
-                                                               code);
-    ASSERT_GT(headerLength, 0);
-    EXPECT_EQ(ErrorCode::NO_ERROR, code);
+    const auto headerLength = moq::decodeDatagram(encoded.data(), encoded.size(), actual);
+    ASSERT_GT(headerLength, 0u);
+    ASSERT_EQ(encoded.size(), headerLength + sizeof(payload));
+    EXPECT_TRUE(std::equal(std::begin(payload), std::end(payload), encoded.begin() + headerLength));
     EXPECT_EQ(subscriber->channelMap_.at(name_.describe()).mockAlias.value, actual.trackAlias.value);
     EXPECT_EQ(sourceHeader.groupId, actual.groupId);
     EXPECT_EQ(sourceHeader.objectId, actual.objectId);
@@ -1734,13 +3077,13 @@ TEST_F(StandaloneRelayTest, DirectFetchCancelAbortsStreamAndIgnoresLateFin)
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     const uint64_t requestId = *track->fetchers_[0].publisherRequestId;
-    track->onFetchStreamBegin(requestId, 9);
+    publisher->onFetchStreamBegin(requestId, 9);
     EXPECT_EQ(1u, track->removeFetchers(FetcherFilter::bySession(subscriber.get()), FetcherRemoveEvent::cancelled()));
     EXPECT_EQ(1u, connections_[1]->closedResponseStreams);
     EXPECT_TRUE(track->fetchers_.empty());
     EXPECT_TRUE(subscriber->getFetchTrack().empty());
     EXPECT_TRUE(publisher->getFetchTrack().empty());
-    track->onFetchStreamEnd(requestId, 9);
+    publisher->onFetchStreamEnd(requestId, 9);
     EXPECT_EQ(1u, connections_[1]->closedResponseStreams);
 }
 
@@ -1753,11 +3096,11 @@ TEST_F(StandaloneRelayTest, DirectFetchStatusSendFailureClearsBothContexts)
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     const uint64_t requestId = *track->fetchers_[0].publisherRequestId;
-    track->onFetchStreamBegin(requestId, 9);
+    publisher->onFetchStreamBegin(requestId, 9);
     service_.closeStream(subscriber->getConnId(), 5);
     FetchObjectHeader status;
     status.objectStatus = ObjectStatus::OBJECT_NOT_EXIST;
-    track->onFetchObjectStatus(requestId, 9, status);
+    publisher->onFetchObjectStatus(requestId, 9, status);
     EXPECT_TRUE(track->fetchers_.empty());
     EXPECT_TRUE(subscriber->getFetchTrack().empty());
     EXPECT_TRUE(publisher->getFetchTrack().empty());
@@ -1793,8 +3136,8 @@ TEST_F(StandaloneRelayTest, FetchOwnerFailureCancelsPendingCompletion)
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     const uint64_t requestId = *track->fetchers_[0].publisherRequestId;
-    track->onFetchStreamBegin(requestId, 9);
-    track->onFetchStreamEnd(requestId, 9);
+    publisher->onFetchStreamBegin(requestId, 9);
+    publisher->onFetchStreamEnd(requestId, 9);
     ASSERT_TRUE(track->fetchers_[0].publisherStreamEnded);
 
     FetchOk ok;
@@ -1816,7 +3159,7 @@ TEST_F(StandaloneRelayTest, PendingQueueOverflowClosesTruncatedMediaStream)
     auto publisher = connect();
     publish(publisher);
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
@@ -1858,7 +3201,7 @@ TEST_F(StandaloneRelayTest, TerminalStatusQueueOverflowClosesUnfinishedStream)
     auto publisher = connect();
     publish(publisher);
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
     auto& channel = subscriber->channelMap_.at(name_.describe());
@@ -1889,7 +3232,7 @@ TEST_F(StandaloneRelayTest, FailedEmptyFinClosesUnfinishedStreamExactlyOnce)
     auto publisher = connect();
     publish(publisher);
     auto subscriber = connect();
-    subscriber->onSubscribe(subscription());
+    subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceManager_.findTrack(name_);
     ASSERT_TRUE(track);
     auto& channel = subscriber->channelMap_.at(name_.describe());
@@ -1933,7 +3276,7 @@ TEST_F(StandaloneRelayTest, BizRoutesOnlyOnReadySameNameChannelsInTheSameRoom)
     openBiz(alice, 3, FullTrackName{TrackNamespace({"room", "alice"}), "chat"});
     openBiz(bob, 3, FullTrackName{TrackNamespace({"room", "bob"}), "file"});
     openBiz(breakoutBob, 3, FullTrackName{TrackNamespace({"room", "breakout", "bob"}), "chat"});
-    ASSERT_EQ(6u, service_.writes.size());
+    ASSERT_EQ(3u, service_.writes.size());
     ASSERT_EQ(MoqBizMsgType::OPEN_OK, parseBiz(service_.writes.back()).type);
 
     service_.writes.clear();
@@ -2013,7 +3356,7 @@ TEST_F(StandaloneRelayTest, BizOpenAndCloseTimersFollowTheChannelPhase)
     EXPECT_TRUE(service_.bizResets.empty());
 
     service_.bizStreams.emplace(session->getConnId(), 7);
-    relay_->onStreamCreate(session->getConnId(), 7, MCBidiStream, CreateDir::Passive, false);
+    session->bizSession().handleStreamCreate(7);
     session->bizSession().onChannelTimeout(7, true);
     EXPECT_EQ(1u, service_.bizResets.count({session->getConnId(), 7}));
 

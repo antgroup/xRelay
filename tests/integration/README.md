@@ -1,7 +1,7 @@
 # Relay end-to-end smoke tests
 
 `stress_pubsub_client` uses the pinned `alibaba/xquic` revision and xRelay's
-MoQ draft-14 codecs. See the [dependency versions and licenses](../../docs/Dependencies.md).
+MoQ draft-22 codecs. See the [dependency versions and licenses](../../docs/Dependencies.md).
 
 The two publish/subscribe smoke tests open separate publisher and subscriber connections for three tracks
 named `audio`, `video`, and `data`. Once all three subscriptions succeed, the

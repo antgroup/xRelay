@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "QServerDef.h"
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <sys/types.h>
@@ -34,6 +35,8 @@ public:
     virtual void setObserver(QuicStreamObserver*) {}
     virtual void markClosedFromCallback() {}
 
+    std::chrono::steady_clock::time_point objectDeadline_ = std::chrono::steady_clock::time_point::max();
+    uint64_t resetCode_ = 0;
     std::optional<SubgroupKey> subgroupKey_;
     std::optional<uint64_t> fetchSendRequestId_;
     std::optional<uint64_t> lastObjectId_;

@@ -28,13 +28,10 @@
 #include "MoqMessageDef.h"
 #include <xquic_typedef.h>
 
-#define XQC_VINT_MASK ((1 << 6) - 1)
-#define xqc_cpymem(dst, src, n) (((unsigned char*)memcpy(dst, src, n)) + (n))
-
 constexpr uint64_t kEightByteLimit = (UINT64_C(1) << (7 * 8)) - 1;
 constexpr AbsoluteLocation kLocationMin;
 constexpr AbsoluteLocation kLocationMax{kEightByteLimit, kEightByteLimit};
-constexpr uint8_t SG_HAS_EXTENSIONS = 0x1;
+constexpr uint8_t SG_HAS_PROPERTIES = 0x1;
 constexpr uint8_t SG_SUBGROUP_VALUE = 0x2;
 constexpr uint8_t SG_HAS_SUBGROUP_ID = 0x4;
 constexpr uint8_t SG_HAS_END_OF_GROUP = 0x8;
@@ -100,16 +97,16 @@ public:
         return out;
     }
 
-    static std::optional<uint64_t> extractSeqTimestamp(const Parameters& params)
+    static std::optional<uint64_t> extractSeqTimestamp(const RelayParameters& params)
     {
-        for (const auto& param : params) {
-            if (param.key != PARAM_KEY_SEQ_TIMESTAMP) {
+        for (const auto& [key, value] : params) {
+            if (key != PARAM_KEY_SEQ_TIMESTAMP) {
                 continue;
             }
 
             neb::CJsonObject obj;
-            if (!obj.Parse(param.asString)) {
-                MOQ_LOG_WARN("[MoqUtil][extractSeqTimestamp] parse failed:{}", param.asString);
+            if (!obj.Parse(value)) {
+                MOQ_LOG_WARN("[MoqUtil][extractSeqTimestamp] parse failed:{}", value);
                 return std::nullopt;
             }
 
@@ -127,17 +124,16 @@ public:
         return std::nullopt;
     }
 
-    static void upsertSeqTimestamp(Parameters& params, uint64_t seqTimestamp)
+    static void upsertSeqTimestamp(RelayParameters& params, uint64_t seqTimestamp)
     {
-        for (size_t i = 0; i < params.size(); ++i) {
-            const auto& param = params.at(i);
-            if (param.key != PARAM_KEY_SEQ_TIMESTAMP) {
+        for (auto& [key, value] : params) {
+            if (key != PARAM_KEY_SEQ_TIMESTAMP) {
                 continue;
             }
 
             neb::CJsonObject obj;
-            if (!param.asString.empty()) {
-                obj.Parse(param.asString);
+            if (!value.empty()) {
+                obj.Parse(value);
             }
             uint64_t oldSeqTimestamp = 0;
             if (obj.Get("seqTimestamp", oldSeqTimestamp)) {
@@ -146,13 +142,13 @@ public:
             else {
                 obj.Add("seqTimestamp", static_cast<uint64>(seqTimestamp));
             }
-            params.modifyString(i, obj.ToString());
+            value = obj.ToString();
             return;
         }
 
         neb::CJsonObject obj;
         obj.Add("seqTimestamp", static_cast<uint64>(seqTimestamp));
-        params.insertParam(Parameter(PARAM_KEY_SEQ_TIMESTAMP, obj.ToString()));
+        params.emplace_back(PARAM_KEY_SEQ_TIMESTAMP, obj.ToString());
     }
 
     static std::string getExecDir()
@@ -164,60 +160,6 @@ public:
             return std::string(dirname(path));
         }
         return ".";
-    }
-
-    static bool checkMsgAllowed(MoqMsgType type)
-    {
-        switch (type) {
-            case MoqMsgType::CLIENT_SETUP:
-            case MoqMsgType::SERVER_SETUP:
-            case MoqMsgType::PUBLISH_NAMESPACE:
-            case MoqMsgType::PUBLISH:
-            case MoqMsgType::SUBSCRIBE:
-            case MoqMsgType::PUBLISH_DONE:
-            case MoqMsgType::UNSUBSCRIBE:
-                return true;
-
-            default:
-                return false;
-        }
-        return false;
-    }
-
-    static void printBinary(const uint8_t* buf, size_t bufLen, const char* prefix = nullptr)
-    {
-        // if (!buf || buf_len == 0) {
-        //     printf("%s<empty buffer>\n", prefix ? prefix : "");
-        //     return;
-        // }
-
-        // for (size_t i = 0; i < buf_len; ++i) {
-        //     // Insert a newline every 16 bytes, except before the first byte.
-        //     if (i % 16 == 0) {
-        //         if (i != 0) putchar('\n');
-        //         if (prefix) printf("%s", prefix);
-        //     } else if (i % 8 == 0) {
-        //         putchar(' ');  // Group every eight bytes with a space.
-        //     }
-        //     putchar(' ');  // Space between bytes.
-
-        //     // Print each byte in binary, from most significant to least significant bit.
-        //     for (int j = 7; j >= 0; --j) {
-        //         putchar((buf[i] >> j) & 0x1 ? '1' : '0');
-        //     }
-        // }
-        // putchar('\n');
-        // putchar('\n');
-    }
-
-    static uint64_t getDraftMajorVersion(uint64_t version)
-    {
-        if (version & 0x00ff0000) {
-            return (version & 0x00ff0000) >> 16;
-        }
-        else {
-            return (version & 0x0000ffff);
-        }
     }
 
     static SubscribeRange toSubscribeRange(std::optional<AbsoluteLocation> start,
@@ -263,7 +205,7 @@ public:
         return toSubscribeRange(sub.start, end, sub.locType, std::move(largest));
     }
 
-    static bool isValidSubgroupType(uint64_t version, uint64_t streamType)
+    static bool isValidSubgroupType(uint64_t streamType)
     {
         if ((streamType & 0x10) == 0) {  // subgroup bit
             return false;
@@ -271,35 +213,28 @@ public:
         if ((streamType & 0x06) == 0x06) {  // invalid subgroup type
             return false;
         }
-        const uint64_t max = version == kNativeMoqVersion ? 0x7D : 0x1D;
-        return (streamType <= max);
+        return streamType <= 0x7D;
     }
 
-    static SubgroupOptions getSubgroupOptions(uint64_t version, StreamType streamType)
+    static SubgroupOptions getSubgroupOptions(StreamType streamType)
     {
         SubgroupOptions options;
         auto streamTypeInt = static_cast<int>(streamType);
-        auto majorVersion = MoqUtil::getDraftMajorVersion(version);
 
-        options.hasExtensions = streamTypeInt & SG_HAS_EXTENSIONS;
+        options.hasProperties = streamTypeInt & SG_HAS_PROPERTIES;
         options.subgroupIdFormat = streamTypeInt & SG_HAS_SUBGROUP_ID  ? SubgroupIDFormat::Present :
                                    (streamTypeInt & SG_SUBGROUP_VALUE) ? SubgroupIDFormat::FirstObject :
                                                                          SubgroupIDFormat::Zero;
         options.hasEndOfGroup = static_cast<int>(streamType) & SG_HAS_END_OF_GROUP;
-        // In Draft 15+, check if priority is not present
-        if (majorVersion >= 15) {
-            options.priorityPresent = !(streamTypeInt & SG_PRIORITY_NOT_PRESENT);
-        }
+        options.priorityPresent = !(streamTypeInt & SG_PRIORITY_NOT_PRESENT);
         return options;
     }
 
-    static StreamType
-    getSubgroupStreamType(uint64_t version, SubgroupIDFormat format, bool includeExtensions, bool endOfGroup, bool priorityPresent = true)
+    static StreamType getSubgroupStreamType(SubgroupIDFormat format, bool includeProperties, bool endOfGroup, bool priorityPresent = true)
     {
-        auto majorVersion = MoqUtil::getDraftMajorVersion(version);
         return StreamType(static_cast<int>(StreamType::SUBGROUP_HEADER_MASK) | (format == SubgroupIDFormat::Present ? SG_HAS_SUBGROUP_ID : 0) |
-                          (format == SubgroupIDFormat::FirstObject ? SG_SUBGROUP_VALUE : 0) | (includeExtensions ? SG_HAS_EXTENSIONS : 0) |
-                          (endOfGroup ? SG_HAS_END_OF_GROUP : 0) | (majorVersion >= 15 && !priorityPresent ? SG_PRIORITY_NOT_PRESENT : 0));
+                          (format == SubgroupIDFormat::FirstObject ? SG_SUBGROUP_VALUE : 0) | (includeProperties ? SG_HAS_PROPERTIES : 0) |
+                          (endOfGroup ? SG_HAS_END_OF_GROUP : 0) | (!priorityPresent ? SG_PRIORITY_NOT_PRESENT : 0));
     }
 
     // Generate a random uint64 in the inclusive range [min, max].

@@ -11,7 +11,6 @@
 
 #define XQC_VINT_MASK ((1 << 6) - 1)
 #define xqc_cpymem(dst, src, n) (((unsigned char*)memcpy(dst, src, n)) + (n))
-#define XQC_MOQ_MSG_LENGTH_FIXED_SIZE 2
 
 class QuicUtil {
 public:
@@ -54,12 +53,6 @@ public:
                 *valp = val;
                 return 8;
         }
-    }
-
-    static uint16_t readVarintLength(const uint8_t* p, uint64_t* valp)
-    {
-        *valp = ((uint16_t)p[0] << 8) | (uint16_t)p[1];
-        return XQC_MOQ_MSG_LENGTH_FIXED_SIZE;
     }
 
     static size_t getVarintLen(uint64_t n)
@@ -106,14 +99,6 @@ public:
         rv = writeUint64be(p, value);
         *p |= 0xc0;
         return rv;
-    }
-
-    // The protocol uses a 16-bit length.
-    static uint8_t* writeVarintLength(uint8_t* p, uint64_t value)
-    {
-        p[0] = (uint8_t)((value >> 8) & 0xff);
-        p[1] = (uint8_t)(value & 0xff);
-        return p + XQC_MOQ_MSG_LENGTH_FIXED_SIZE;
     }
 
     static inline uint8_t* writeUint64be(uint8_t* p, uint64_t n)

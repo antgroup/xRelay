@@ -11,8 +11,11 @@
 #include "spdlog/spdlog.h"
 #include "util/Util.h"
 #include <algorithm>
+#include <arpa/inet.h>
+#include <cctype>
 #include <chrono>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -21,19 +24,50 @@ namespace {
 constexpr auto kPublishResponseTimeout = std::chrono::seconds(60);
 constexpr auto kSubscribeResponseTimeout = std::chrono::seconds(10);
 
-std::optional<uint64_t> parseBidiChannelVersion(const Parameters& parameters)
+bool validUriPart(std::string_view part, bool path)
 {
-    std::optional<uint64_t> version;
-    for (const auto& parameter : parameters) {
-        if (parameter.key != PARAM_KEY_BIDI_CHANNEL) {
+    const std::string_view allowed = path ? "-._~!$&'()*+,;=:@/?" : "-._~!$&'()*+,;=";
+    for (size_t i = 0; i < part.size(); ++i) {
+        const unsigned char ch = part[i];
+        if (std::isalnum(ch) || allowed.find(ch) != std::string_view::npos)
             continue;
-        }
-        if (version.has_value()) {
-            return std::nullopt;
-        }
-        version = parameter.asUint64;
+        if (ch != '%' || i + 2 >= part.size() || !std::isxdigit(static_cast<unsigned char>(part[i + 1])) ||
+            !std::isxdigit(static_cast<unsigned char>(part[i + 2])))
+            return false;
+        i += 2;
     }
-    return version;
+    return true;
+}
+
+bool validAuthority(std::string_view authority)
+{
+    if (authority.empty())
+        return false;
+    if (authority.front() == '[') {
+        const auto end = authority.find(']');
+        in6_addr address{};
+        if (end == std::string_view::npos || authority.find(char(0)) != std::string_view::npos ||
+            inet_pton(AF_INET6, std::string(authority.substr(1, end - 1)).c_str(), &address) != 1)
+            return false;
+        authority.remove_prefix(end + 1);
+    }
+    else {
+        auto host = authority.substr(0, authority.find(':'));
+        if (host.empty() || !validUriPart(host, false))
+            return false;
+        authority.remove_prefix(host.size());
+    }
+    return authority.empty() || (authority.front() == ':' && authority.find_first_not_of("0123456789", 1) == std::string_view::npos);
+}
+
+bool hasRangeFilter(const moq::Parameters& parameters)
+{
+    return std::any_of(parameters.begin(), parameters.end(), [](const auto& p) { return moq::isRangeFilter(p.type); });
+}
+
+bool unsupportedProperties(const moq::Properties& properties)
+{
+    return std::any_of(properties.begin(), properties.end(), [](const auto& p) { return p.type >= 0x4000 && p.type <= 0x7fff; });
 }
 
 }  // namespace
@@ -46,8 +80,8 @@ MoqSession::MoqSession(uint64_t sessionId,
     : config_(c), requestId_(localRole == SessionRole::Server ? 1 : 0), requestScheduler_(std::move(requestScheduler)),
       requestExecutor_(std::move(requestExecutor)), localRole_(localRole), bizSession_(*this)
 {
-    sessionId_ = sessionId;
     msgWriter_ = std::make_unique<MoqMsgWriter>();
+    sessionId_ = sessionId;
 
     updateLogPrefix();
     sendBuffer_ = std::make_unique<uint8_t[]>(sendBufferSize_);
@@ -75,6 +109,11 @@ void MoqSession::clearTrack()
             sObs_->onSubscribeError(this, std::get<SubscribeContext>(pending.context).subscribe.fullTrackName, RequestErrorCode::TRACK_NOT_EXIST);
         }
     }
+    requestStreams_.clear();
+    streamRequests_.clear();
+    pendingUpdates_.clear();
+    authTokens_ = {};
+    peerRequestRanges_.clear();
     pubNodeMap_.clear();
     subNodeMap_.clear();
     fetchNodeMap_.clear();
@@ -111,8 +150,6 @@ void MoqSession::detachConnection()
     status_ = SessionStatusClosed;
     sendControlId_ = receiveControlId_ = 0;
     peerGoingAway_ = false;
-    signalStreamId_ = 0;
-    signalStreamEstablished_ = false;
     bizSession_.onDetached();
     bidiChannelVersion_ = 0;
 }
@@ -125,10 +162,173 @@ void MoqSession::setSignalObserver(MoqSessionSignalObserver* obs)
 void MoqSession::sendSetup()
 {
     sendControlId_ = qService_->openStream(connId_, MCUniStream);
-    uint8_t bytes[64];
-    const auto size = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::SETUP, moq::Setup{{{7, std::string("xRelay")}}}});
-    if (!sendControlId_ || !size || qService_->sendStream(connId_, sendControlId_, bytes, size, false) != static_cast<ssize_t>(size))
+    if (!sendControlId_ || !sendNative(sendControlId_,
+                                       {moq::Type::SETUP, moq::Setup{{{4, moq::AuthTokenCache::capacity},
+                                                                      {6, moq::kMaxFilterRanges},
+                                                                      {7, std::string("xRelay")},
+                                                                      {PARAM_KEY_BIDI_CHANNEL, BIDI_CHANNEL_VERSION}}}},
+                                       false))
         closeConnection("setup_send_failed");
+}
+
+bool MoqSession::acceptPeerRequest(uint64_t requestId)
+{
+    // Independent QUIC streams can arrive out of order. Keep inclusive ranges
+    // of client sequence numbers so completed IDs cannot be replayed.
+    const uint64_t sequence = requestId >> 1;
+    auto next = peerRequestRanges_.upper_bound(sequence);
+    auto prev = next == peerRequestRanges_.begin() ? peerRequestRanges_.end() : std::prev(next);
+    if ((requestId & 1) || (prev != peerRequestRanges_.end() && prev->second >= sequence)) {
+        closeConnection("invalid_request_id");
+        return false;
+    }
+    uint64_t last = sequence;
+    if (next != peerRequestRanges_.end() && next->first == sequence + 1) {
+        last = next->second;
+        peerRequestRanges_.erase(next);
+    }
+    if (prev != peerRequestRanges_.end() && prev->second + 1 == sequence)
+        prev->second = last;
+    else
+        peerRequestRanges_.emplace(sequence, last);
+    if (peerRequestRanges_.size() > static_cast<size_t>(config_.maxSessionResources_)) {
+        closeConnection("resource_limit");
+        return false;
+    }
+    return true;
+}
+
+bool MoqSession::sendNative(StreamId stream, const moq::Message& message, bool fin)
+{
+    if (!hasConnection())
+        return false;
+    auto n = moq::encodeMessage(sendBuffer_.get(), sendBufferSize_, message);
+    if (!n && sendBufferSize_ < UINT16_MAX + 11u) {
+        sendBufferSize_ = UINT16_MAX + 11u;
+        sendBuffer_ = std::make_unique<uint8_t[]>(sendBufferSize_);
+        n = moq::encodeMessage(sendBuffer_.get(), sendBufferSize_, message);
+    }
+    if (n && qService_->sendStream(connId_, stream, sendBuffer_.get(), n, fin) == static_cast<ssize_t>(n))
+        return true;
+    qService_->closeStream(connId_, stream);
+    return false;
+}
+
+bool MoqSession::includeProperties(uint64_t requestId) const
+{
+    auto it = requestStreams_.find(requestId);
+    return it == requestStreams_.end() || it->second.includeProperties;
+}
+
+void MoqSession::forgetNative(uint64_t requestId)
+{
+    auto it = requestStreams_.find(requestId);
+    if (it == requestStreams_.end())
+        return;
+    streamRequests_.erase(it->second.id);
+    requestStreams_.erase(it);
+    pendingUpdates_.erase(requestId);
+}
+
+bool MoqSession::openNativeRequest(uint64_t id, const moq::Message& message)
+{
+    const auto stream = hasConnection() && !goingAway_ && !peerGoingAway_ ? qService_->openStream(connId_, MCBidiStream) : 0;
+    if (!stream || !sendNative(stream, message, false)) {
+        requests_.take(id);
+        return false;
+    }
+    requestStreams_.emplace(id, RequestStream{stream});
+    streamRequests_.emplace(stream, id);
+    return true;
+}
+
+void MoqSession::abortNativeRequest(uint64_t id)
+{
+    auto it = requestStreams_.find(id);
+    if (it == requestStreams_.end())
+        return;
+    auto stream = it->second.id;
+    forgetNative(id);
+    if (hasConnection())
+        qService_->closeStream(connId_, stream);
+}
+
+bool MoqSession::replyNative(uint64_t requestId, const moq::Message& message, bool fin)
+{
+    auto it = requestStreams_.find(requestId);
+    if (it == requestStreams_.end())
+        return false;
+    const bool sent = sendNative(it->second.id, message, fin);
+    if (fin)
+        forgetNative(requestId);
+    return sent;
+}
+
+void MoqSession::closeNativeRequest(StreamId stream)
+{
+    auto it = streamRequests_.find(stream);
+    if (it == streamRequests_.end())
+        return;
+    const auto id = it->second;
+    const auto request = requestStreams_.at(id);
+    const bool reissue = request.reissueOnClose && !request.sentGoAway;
+    forgetNative(id);
+    if (reissue && sObs_ && hasConnection() && !goingAway_ && !peerGoingAway_) {
+        handleRequestGoAway(id, {});
+        return;
+    }
+    if (requests_.find(id)) {
+        onRequestError({id, RequestErrorCode::CANCELLED, "upstream request closed"});
+        return;
+    }
+    if (auto pub = pubNamespaceMap_.find(id); pub != pubNamespaceMap_.end()) {
+        if (sObs_)
+            sObs_->onPublishNamespaceDone(this, pub->second.fullTrackName.trackNamespace, id);
+        pubNamespaceMap_.erase(pub);
+    }
+    else if (auto sub = subNamespaceMap_.find(id); sub != subNamespaceMap_.end()) {
+        auto prefix = sub->second.fullTrackName.trackNamespace;
+        subNamespaceMap_.erase(sub);
+        if (sObs_)
+            sObs_->onUnSubscribeNamespace(this, prefix, id);
+    }
+    else if (subNodeMap_.count(id))
+        onUnSubscribe(UnSubscribe{id});
+    else if (auto fetch = fetchNodeMap_.find(id); fetch != fetchNodeMap_.end()) {
+        if (trackFetchMap_.count(id)) {
+            const auto name = fetch->second;
+            if (sObs_)
+                sObs_->onFetchError(this, name, {id, RequestErrorCode::CANCELLED, "upstream FETCH closed"});
+        }
+        else
+            onFetchCancel({id});
+    }
+    else if (pubNodeMap_.count(id)) {
+        PublishDone done{};
+        done.requestId = id;
+        done.statusCode = PublishDoneStatusCode::INTERNAL_ERROR;
+        done.reasonPhrase = "publisher stream closed";
+        onPublishDone(std::move(done));
+    }
+}
+
+bool MoqSession::checkTokens(const moq::Parameters& parameters, const std::function<void(moq::RequestErrorCode)>& reject)
+{
+    std::vector<std::string_view> tokens;
+    for (const auto& p : parameters)
+        if (p.type == moq::ParameterType::AUTHORIZATION_TOKEN)
+            tokens.emplace_back(std::get<std::string>(p.value));
+    if (tokens.empty())
+        return true;
+    // Alias state is session-local, even for a request that routing subsequently rejects.
+    const auto error = authTokens_.process(tokens, false);
+    if (error == ErrorCode::NO_ERROR)
+        return true;
+    if (error == ErrorCode::MALFORMED_AUTH_TOKEN)
+        reject(moq::RequestErrorCode::MALFORMED_AUTH_TOKEN);
+    else
+        closeConnection("invalid_auth_token", static_cast<uint16_t>(error));
+    return false;
 }
 
 void MoqSession::handleMoqMessage(StreamId stream, const moq::Message& message)
@@ -136,8 +336,38 @@ void MoqSession::handleMoqMessage(StreamId stream, const moq::Message& message)
     if (!connectionAlive_)
         return;
     if (message.type == moq::Type::SETUP) {
+        if (isSetupOk()) {
+            closeConnection("duplicate_setup");
+            return;
+        }
+        std::vector<std::string_view> tokens;
+        for (const auto& option : std::get<moq::Setup>(message.body).options) {
+            if (option.type == 1 || option.type == 5) {
+                const bool path = option.type == 1;
+                if (connectionType_ == ConnectionType::WebTransport) {
+                    closeConnection(path ? "invalid_path" : "invalid_authority",
+                                    static_cast<uint16_t>(path ? ErrorCode::INVALID_PATH : ErrorCode::INVALID_AUTHORITY));
+                    return;
+                }
+                const auto& text = std::get<std::string>(option.value);
+                if (path ? ((!text.empty() && text.front() != '/' && text.front() != '?') || !validUriPart(text, true)) : !validAuthority(text)) {
+                    closeConnection(path ? "malformed_path" : "malformed_authority",
+                                    connectionType_ == ConnectionType::WebSocket ?
+                                        4001 :
+                                        static_cast<uint16_t>(path ? ErrorCode::MALFORMED_PATH : ErrorCode::MALFORMED_AUTHORITY));
+                    return;
+                }
+            }
+            if (option.type == PARAM_KEY_AUTH_TOKEN)
+                tokens.emplace_back(std::get<std::string>(option.value));
+            if (option.type == PARAM_KEY_BIDI_CHANNEL && std::get<uint64_t>(option.value) == BIDI_CHANNEL_VERSION)
+                bidiChannelVersion_ = BIDI_CHANNEL_VERSION;
+        }
+        if (auto error = authTokens_.process(tokens, true); error != ErrorCode::NO_ERROR) {
+            closeConnection("invalid_setup_token", static_cast<uint16_t>(error));
+            return;
+        }
         receiveControlId_ = stream;
-        selectedVersion_ = kNativeMoqVersion;
         status_ = SessionStatusSetupOk;
         qService_->setSessionReady(connId_);
         if (sObs_)
@@ -147,105 +377,585 @@ void MoqSession::handleMoqMessage(StreamId stream, const moq::Message& message)
     if (message.type == moq::Type::GOAWAY) {
         if (stream == receiveControlId_)
             peerGoingAway_ = true;
+        else if (auto it = streamRequests_.find(stream); it != streamRequests_.end() && !goingAway_ && !peerGoingAway_) {
+            const auto id = it->second;
+            // Reset and replacement can arrive out of order on independent streams.
+            // Wait for the transport close before opening another subscription or offer.
+            if ((id & 1) && !trackFetchMap_.count(id)) {
+                requestStreams_.at(id).reissueOnClose = true;
+                qService_->closeStream(connId_, stream, static_cast<uint64_t>(ResetStreamErrorCode::CANCELLED));
+            }
+            else
+                handleRequestGoAway(id, std::get<moq::GoAway>(message.body));
+        }
         return;
     }
-    // The initial request gets one terminal response on its own stream.
-    if (message.type == moq::Type::REQUEST_UPDATE || message.type == moq::Type::PUBLISH_DONE)
-        return;
-    moq::RequestError error;
-    error.code = peerGoingAway_ ? moq::RequestErrorCode::GOING_AWAY : moq::RequestErrorCode::NOT_SUPPORTED;
-    uint8_t bytes[32];
-    const auto size = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::REQUEST_ERROR, error});
-    if (!size || qService_->sendStream(connId_, stream, bytes, size, true) != static_cast<ssize_t>(size))
-        qService_->closeStream(connId_, stream);
+    using Type = moq::Type;
+    if (message.type == Type::SUBSCRIBE_OK || message.type == Type::FETCH_OK || message.type == Type::REQUEST_UPDATE ||
+        message.type == Type::PUBLISH_DONE || message.type == Type::REQUEST_OK || message.type == Type::REQUEST_ERROR ||
+        message.type == Type::PUBLISH_STATE_NOTIFY)
+        handleNativeFollowup(stream, message);
+    else
+        handleNativeRequest(stream, message);
 }
 
-void MoqSession::handleStreamCreate(StreamId streamId, MCStreamType streamType, CreateDir createDir, bool beforeSetup)
+void MoqSession::handleNativeResponse(uint64_t id, const moq::Message& message)
 {
-    if (!connectionAlive_ || connectionType_ == ConnectionType::Quic)
-        return;
-    if (connectionType_ == ConnectionType::WebSocket && (beforeSetup || !isSetupOk()) &&
-        (streamType != MCBidiStream || signalStreamEstablished_ || createDir != CreateDir::Passive)) {
-        closeConnection("websocket_before_setup", 4001);
+    using Type = moq::Type;
+    auto pending = requests_.find(id);
+    if (!pending) {
+        closeConnection("unexpected_response");
         return;
     }
-    MOQ_LOG_DEBUG("{}[onStreamCreate] create Stream begin:{}", logPreffix_, streamId);
-    if (streamType == MCBidiStream) {
-        if (streamId == signalStreamId_) {
-            signalStreamEstablished_ = true;
-            MOQ_LOG_DEBUG("{}[onStreamCreate] activate signal Stream:{}", logPreffix_, streamId);
-            return;
-        }
-        if (!signalStreamEstablished_) {
-            signalStreamId_ = streamId;
-            signalStreamEstablished_ = true;
-            MOQ_LOG_DEBUG("{}[onStreamCreate] create signal Stream:{}", logPreffix_, streamId);
-            return;
-        }
-        if (createDir != CreateDir::Passive) {
-            qService_->closeStream(connId_, streamId);
-            return;
-        }
-        if (recvStreams_.size() + bizSession_.streamCount() >= static_cast<size_t>(config_.maxSessionResources_)) {
-            closeConnection("stream_limit");
-            return;
-        }
-        bizSession_.handleStreamCreate(streamId);
+    if ((message.type == Type::SUBSCRIBE_OK && unsupportedProperties(std::get<moq::SubscribeOk>(message.body).properties)) ||
+        (message.type == Type::FETCH_OK && unsupportedProperties(std::get<moq::FetchOk>(message.body).properties))) {
+        abortNativeRequest(id);
+        onRequestError({id, RequestErrorCode::UNSUPPORTED_EXTENSION, "unsupported mandatory track property"});
+        return;
     }
-    else if (streamType == MCUniStream) {
-        if (createDir == CreateDir::Passive) {
-            if (recvStreams_.size() + bizSession_.streamCount() >= static_cast<size_t>(config_.maxSessionResources_)) {
-                closeConnection("stream_limit");
-                return;
-            }
-            recvStreams_[streamId].id = streamId;
-            MOQ_LOG_DEBUG("{}[onStreamCreate] create media Stream:{} recvStreams size:{}", logPreffix_, streamId, recvStreams_.size());
+    if (message.type == Type::REQUEST_ERROR) {
+        const auto& error = std::get<moq::RequestError>(message.body);
+        auto code = RequestErrorCode::INTERNAL_ERROR;
+        switch (error.code) {
+            case moq::RequestErrorCode::UNSUPPORTED_EXTENSION:
+                code = RequestErrorCode::UNSUPPORTED_EXTENSION;
+                break;
+            case moq::RequestErrorCode::DOES_NOT_EXIST:
+                code = RequestErrorCode::TRACK_NOT_EXIST;
+                break;
+            case moq::RequestErrorCode::INVALID_RANGE:
+                code = RequestErrorCode::INVALID_RANGE;
+                break;
+            case moq::RequestErrorCode::TIMEOUT:
+                code = RequestErrorCode::TIMEOUT;
+                break;
+            case moq::RequestErrorCode::NOT_SUPPORTED:
+                code = RequestErrorCode::NOT_SUPPORTED;
+                break;
+            default:
+                break;
+        }
+        const auto stream = requestStreams_.at(id).id;
+        forgetNative(id);
+        qService_->sendStream(connId_, stream, nullptr, 0, true);
+        onRequestError({id, code, error.reason});
+        return;
+    }
+    if (message.type == Type::SUBSCRIBE_OK && std::holds_alternative<SubscribeContext>(pending->context)) {
+        const auto& wire = std::get<moq::SubscribeOk>(message.body);
+        if (trackMap_.count(wire.alias.value)) {
+            closeConnection("duplicate_track_alias");
+            return;
+        }
+        SubscribeOk ok{};
+        ok.requestId = id;
+        ok.trackAlias = wire.alias;
+        ok.properties = wire.properties;
+        for (const auto& param : wire.parameters) {
+            if (param.type == moq::ParameterType::LARGEST_OBJECT)
+                ok.largest = std::get<AbsoluteLocation>(param.value);
+        }
+        onSubscribeOk(ok);
+        if (!pubNodeMap_.count(id))
+            abortNativeRequest(id);
+        return;
+    }
+    if (message.type == Type::REQUEST_OK && std::holds_alternative<PublishContext>(pending->context)) {
+        PublishOk ok{};
+        ok.requestId = id;
+        ok.forward = std::get<PublishContext>(pending->context).publish.forward;
+        ok.subscriberPriority = 128;
+        ok.groupOrder = GroupOrder::OldestFirst;
+        ok.locType = LocationType::LargestObject;
+        onPublishOk(ok);
+        return;
+    }
+    if (message.type == Type::FETCH_OK && std::holds_alternative<FetchRequestContext>(pending->context)) {
+        const auto& wire = std::get<moq::FetchOk>(message.body);
+        FetchOk ok;
+        ok.requestId = id;
+        ok.endOfTrack = wire.endOfTrack;
+        ok.endLocation = wire.end;
+        ok.properties = wire.properties;
+        const auto& range = std::get<FetchRequestContext>(pending->context).fetch.range;
+        if (wire.end < range.startLocation) {
+            closeConnection("invalid_fetch_end");
+            return;
+        }
+        // FETCH_OK and the last data byte can arrive in either order.
+        // Keep the request stream cancellable until Track releases the fetch.
+        onFetchOk(ok);
+        return;
+    }
+    closeConnection("mismatched_response");
+}
+
+bool MoqSession::overlapsNamespace(const TrackNamespace& prefix, bool discovery, uint64_t id) const
+{
+    for (const auto& [key, sub] : subNamespaceMap_) {
+        const auto& existing = sub.fullTrackName.trackNamespace;
+        if (key != id && sub.discoveryOnly == discovery && (prefix.startsWith(existing) || existing.startsWith(prefix)))
+            return true;
+    }
+    return false;
+}
+
+void MoqSession::handleNativeFollowup(StreamId stream, const moq::Message& message)
+{
+    using Type = moq::Type;
+    using P = moq::ParameterType;
+    const auto it = streamRequests_.find(stream);
+    if (message.type == Type::REQUEST_UPDATE && !acceptPeerRequest(std::get<moq::Update>(message.body).requestId))
+        return;
+    if (it == streamRequests_.end() || requestStreams_.at(it->second).reissueOnClose)
+        return;  // Already rejected, completed or being migrated.
+    const auto id = it->second;
+    if (message.type == Type::SUBSCRIBE_OK || message.type == Type::FETCH_OK ||
+        ((message.type == Type::REQUEST_OK || message.type == Type::REQUEST_ERROR) && (!pendingUpdates_.count(id) || requests_.find(id)))) {
+        handleNativeResponse(id, message);
+        return;
+    }
+    if (message.type == Type::PUBLISH_DONE) {
+        const auto& wire = std::get<moq::PublishDone>(message.body);
+        PublishDone done{};
+        done.requestId = id;
+        done.statusCode = static_cast<PublishDoneStatusCode>(wire.status);
+        done.streamCount = wire.streamCount;
+        done.reasonPhrase = wire.reason;
+        forgetNative(id);
+        onPublishDone(std::move(done));
+        if (qService_->sendStream(connId_, stream, nullptr, 0, true) < 0)
+            qService_->closeStream(connId_, stream);
+        return;
+    }
+    if (message.type == Type::REQUEST_ERROR) {
+        qService_->closeStream(connId_, stream);
+        closeNativeRequest(stream);
+        return;
+    }
+    if (message.type == Type::PUBLISH_STATE_NOTIFY || message.type == Type::REQUEST_OK) {
+        const auto& parameters =
+            message.type == Type::REQUEST_OK ? std::get<moq::RequestOk>(message.body).parameters : std::get<moq::Parameters>(message.body);
+        auto pub = pubNodeMap_.find(id);
+        if (pub != pubNodeMap_.end() && sObs_) {
+            for (const auto& p : parameters)
+                if (p.type == P::LARGEST_OBJECT)
+                    sObs_->onPublisherLocation(this, pub->second.fullTrackName, id, std::get<AbsoluteLocation>(p.value));
+        }
+        if (message.type != Type::REQUEST_OK)
+            return;
+        auto pending = pendingUpdates_.extract(id);
+        if (pending.empty())
+            return;
+        auto& next = pending.mapped();
+        // Objects or a publisher notification may have satisfied the queued request.
+        if (next.newGroup.value_or(0) && pub != pubNodeMap_.end() && sObs_) {
+            const auto status = sObs_->trackStatus(pub->second.fullTrackName);
+            if (status && std::any_of(status->parameters.begin(), status->parameters.end(), [&](const auto& p) {
+                    return p.type == P::LARGEST_OBJECT && std::get<AbsoluteLocation>(p.value).group >= *next.newGroup;
+                }))
+                next.newGroup.reset();
+        }
+        if (next.forward || next.newGroup || next.subscriberPriority)
+            sendRequestUpdate(std::move(next));
+        return;
+    }
+
+    const auto& wire = std::get<moq::Update>(message.body);
+    auto sub = subNodeMap_.find(id);
+    using Error = moq::RequestErrorCode;
+    auto reject = [&](Error code) {
+        replyNative(id, {Type::REQUEST_ERROR, moq::RequestError{code, 0, {}, std::nullopt}});
+        if (sub != subNodeMap_.end()) {
+            PublishDone done{};
+            done.requestId = id;
+            done.statusCode = PublishDoneStatusCode::UPDATE_FAILED;
+            sendPublishDone(sub->second.fullTrackName, TrackAlias(0), done);
+            onUnSubscribe(UnSubscribe{id});
         }
         else {
-            MOQ_LOG_DEBUG("{}[onStreamCreate] skip Positive UniStream:{} not adding to recvStreams", logPreffix_, streamId);
+            qService_->sendStream(connId_, stream, nullptr, 0, true);
+            closeNativeRequest(stream);
+        }
+    };
+    if (!checkTokens(wire.parameters, reject))
+        return;
+    if (!wire.parameters.empty() &&
+        std::all_of(wire.parameters.begin(), wire.parameters.end(), [](const auto& p) { return p.type == P::AUTHORIZATION_TOKEN; })) {
+        replyNative(id, {Type::REQUEST_OK, moq::RequestOk{}});
+        return;
+    }
+    if (sub == subNodeMap_.end()) {
+        if (auto fetch = fetchNodeMap_.find(id); fetch != fetchNodeMap_.end() && !trackFetchMap_.count(id)) {
+            std::optional<uint8_t> priority;
+            for (const auto& p : wire.parameters) {
+                if (p.type == P::SUBSCRIBER_PRIORITY)
+                    priority = std::get<uint64_t>(p.value);
+                else if (p.type != P::AUTHORIZATION_TOKEN) {
+                    reject(Error::NOT_SUPPORTED);
+                    return;
+                }
+            }
+            if (priority && (!sObs_ || !sObs_->onFetchPriority(this, fetch->second, id, *priority))) {
+                reject(Error::INTERNAL_ERROR);
+                return;
+            }
+            replyNative(id, {Type::REQUEST_OK, moq::RequestOk{}});
+            return;
+        }
+        auto ns = subNamespaceMap_.find(id);
+        if (ns == subNamespaceMap_.end() || !sObs_) {
+            reject(Error::NOT_SUPPORTED);
+            return;
+        }
+        auto& state = ns->second;
+        const auto oldPrefix = state.fullTrackName.trackNamespace;
+        SubscribeNamespace next{id, oldPrefix, {}, state.discoveryOnly, state.forward, state.filters};
+        for (const auto& p : wire.parameters) {
+            if (p.type == P::TRACK_NAMESPACE_PREFIX)
+                next.trackNamespacePrefix = std::get<TrackNamespace>(p.value);
+            else if (!state.discoveryOnly && p.type == P::FORWARD)
+                next.forward = std::get<uint64_t>(p.value) != 0;
+            else if (p.type != P::AUTHORIZATION_TOKEN && (state.discoveryOnly || p.type != P::TRACK_PROPERTY_FILTER)) {
+                reject(Error::NOT_SUPPORTED);
+                return;
+            }
+        }
+        if (!moq::applyRangeFilters(wire.parameters, next.filters, true)) {
+            reject(Error::INVALID_FILTER);
+            return;
+        }
+        const auto& prefix = next.trackNamespacePrefix;
+        if (!(prefix == oldPrefix)) {
+            if (prefix.size() && prefix[0] == ".session") {
+                reject(Error::DOES_NOT_EXIST);
+                return;
+            }
+            if (overlapsNamespace(prefix, state.discoveryOnly, id)) {
+                reject(Error::PREFIX_OVERLAP);
+                return;
+            }
+            // Reuse registration to acknowledge the update before replaying the new subtree.
+            sObs_->onUnSubscribeNamespace(this, oldPrefix, id);
+            sObs_->onSubscribeNamespace(this, next);
+            return;
+        }
+        state.forward = next.forward;
+        state.filters = std::move(next.filters);
+        replyNative(id, {Type::REQUEST_OK, moq::RequestOk{}});
+        return;
+    }
+    SubscribeUpdate update;
+    update.requestId = wire.requestId;
+    update.subscriptionRequestId = id;
+    update.changeFilters = hasRangeFilter(wire.parameters);
+    update.filters = sub->second.filters;
+    if (!moq::applyRangeFilters(wire.parameters, update.filters, true)) {
+        reject(Error::INVALID_FILTER);
+        return;
+    }
+    for (const auto& p : wire.parameters) {
+        if (p.type == P::AUTHORIZATION_TOKEN || (moq::isRangeFilter(p.type) && p.type != P::TRACK_PROPERTY_FILTER))
+            continue;
+        switch (p.type) {
+            case P::OBJECT_DELIVERY_TIMEOUT:
+                update.timeouts.object = std::get<uint64_t>(p.value);
+                break;
+            case P::SUBGROUP_DELIVERY_TIMEOUT:
+                update.timeouts.subgroup = std::get<uint64_t>(p.value);
+                break;
+            case P::FILL_PARAMETERS: {
+                const auto result = moq::decodeFill(std::get<std::string>(p.value), update.filters, update.fill.emplace());
+                if (result == moq::FillResult::Malformed) {
+                    closeConnection("invalid_fill_parameters", static_cast<uint16_t>(ErrorCode::PROTOCOL_VIOLATION));
+                    return;
+                }
+                if (result == moq::FillResult::InvalidFilter) {
+                    reject(Error::INVALID_FILTER);
+                    return;
+                }
+                break;
+            }
+            case P::FORWARD:
+                update.forward = std::get<uint64_t>(p.value) != 0;
+                break;
+            case P::SUBSCRIBER_PRIORITY:
+                update.subscriberPriority = std::get<uint64_t>(p.value);
+                break;
+            case P::NEW_GROUP_REQUEST:
+                update.newGroup = std::get<uint64_t>(p.value);
+                break;
+            case P::LOCATION_FILTER:
+                if (update.filter) {
+                    reject(Error::INVALID_FILTER);
+                    return;
+                }
+                update.filter = std::get<moq::LocationFilter>(p.value);
+                if (update.filter->kind == moq::LocationFilter::Kind::AbsoluteRange && update.filter->end < update.filter->start) {
+                    reject(Error::INVALID_FILTER);
+                    return;
+                }
+                break;
+            default:
+                reject(hasRangeFilter(wire.parameters) ? Error::INVALID_FILTER : Error::NOT_SUPPORTED);
+                return;
         }
     }
+    if (update.fill && !admitResource())
+        return;
+    sub->second.filters = update.filters;
+    onSubscribeUpdate(update);
+    moq::RequestOk ok;
+    if ((update.filter || update.fill) && sObs_) {
+        if (auto status = sObs_->trackStatus(sub->second.fullTrackName))
+            ok.parameters = std::move(status->parameters);
+    }
+    replyNative(id, {Type::REQUEST_OK, std::move(ok)});
 }
 
-void MoqSession::handleStreamOpenFailed(StreamId streamId, MCStreamType streamType)
+void MoqSession::handleNativeRequest(StreamId stream, const moq::Message& message)
 {
-    MOQ_LOG_WARN("{}[handleStreamOpenFailed] streamId:{} type:{}", logPreffix_, streamId, static_cast<int>(streamType));
-    if (connectionType_ == ConnectionType::Quic) {
-        if (connectionAlive_ && streamId == sendControlId_)
-            closeConnection("control_stream_open_failed");
+    using Type = moq::Type;
+    using P = moq::ParameterType;
+    using Error = moq::RequestErrorCode;
+    const auto* publish = std::get_if<moq::Publish>(&message.body);
+    const moq::TrackRequest* track = publish;
+    if (!track)
+        track = std::get_if<moq::TrackRequest>(&message.body);
+    const auto id = track ? track->requestId : std::get<moq::NamespaceRequest>(message.body).requestId;
+    if (!acceptPeerRequest(id))
+        return;
+    auto reject = [&](Error code) { sendNative(stream, {Type::REQUEST_ERROR, moq::RequestError{code, 0, {}, std::nullopt}}, true); };
+    const auto& parameters = track ? track->parameters : std::get<moq::NamespaceRequest>(message.body).parameters;
+    if (!checkTokens(parameters, reject))
+        return;
+    const bool withProperties = std::none_of(parameters.begin(), parameters.end(),
+                                             [](const auto& p) { return p.type == P::INCLUDE_PROPERTIES && std::get<uint64_t>(p.value) == 0; });
+    if (publish && unsupportedProperties(publish->properties)) {
+        reject(Error::UNSUPPORTED_EXTENSION);
         return;
     }
-    if (!connectionAlive_ || !qService_ || streamType != MCBidiStream)
-        return;
-    if (streamId == signalStreamId_) {
-        signalStreamId_ = 0;
-        signalStreamEstablished_ = false;
-        closeConnection("signal_stream_open_failed");
+    moq::Filters filters;
+    if (!moq::applyRangeFilters(parameters, filters)) {
+        reject(Error::INVALID_FILTER);
         return;
     }
-    bizSession_.handleStreamClose(streamId);
+    if (goingAway_ || peerGoingAway_) {
+        reject(Error::GOING_AWAY);
+        return;
+    }
+    if (const auto* request = std::get_if<moq::NamespaceRequest>(&message.body)) {
+        const auto& prefix = request->prefix;
+        if (prefix.size() && prefix[0] == ".session") {
+            reject(Error::DOES_NOT_EXIST);
+            return;
+        }
+        bool forward = true;
+        for (const auto& p : request->parameters) {
+            if (p.type == P::AUTHORIZATION_TOKEN || p.type == P::INCLUDE_PROPERTIES || moq::isRangeFilter(p.type))
+                continue;
+            if (p.type != P::FORWARD) {
+                reject(Error::NOT_SUPPORTED);
+                return;
+            }
+            forward = std::get<uint64_t>(p.value) != 0;
+        }
+        const bool discovery = message.type == Type::SUBSCRIBE_NAMESPACE;
+        if (message.type != Type::PUBLISH_NAMESPACE && overlapsNamespace(prefix, discovery, id)) {
+            reject(Error::PREFIX_OVERLAP);
+            return;
+        }
+        requestStreams_.emplace(id, RequestStream{stream, withProperties});
+        streamRequests_.emplace(stream, id);
+        if (message.type == Type::PUBLISH_NAMESPACE)
+            onPublishNamespace({id, prefix, {}});
+        else
+            onSubscribeNamespace({id, prefix, {}, discovery, forward, filters});
+        return;
+    }
+    const auto& wire = *track;
+    const auto& ns = wire.name.trackNamespace.trackNamespace;
+    if (!ns.empty() && ns.front() == ".session") {
+        reject(Error::DOES_NOT_EXIST);
+        return;
+    }
+    if (message.type == Type::TRACK_STATUS) {
+        auto status = sObs_ ? sObs_->trackStatus(wire.name) : std::nullopt;
+        if (status && !withProperties)
+            status->properties.clear();
+        if (status)
+            sendNative(stream, {Type::REQUEST_OK, *status}, true);
+        else
+            reject(Error::DOES_NOT_EXIST);
+        return;
+    }
+    if (publish && trackMap_.count(publish->alias.value)) {
+        auto existing = pubNodeMap_.find(trackMap_.at(publish->alias.value).requestId);
+        if (existing != pubNodeMap_.end() && existing->second.fullTrackName == wire.name)
+            reject(Error::NOT_SUPPORTED);
+        else
+            closeConnection("duplicate_track_alias");
+        return;
+    }
+    if (message.type == Type::SUBSCRIBE &&
+        std::any_of(subNodeMap_.begin(), subNodeMap_.end(), [&](const auto& sub) { return sub.second.fullTrackName == wire.name; })) {
+        reject(Error::NOT_SUPPORTED);
+        return;
+    }
+    bool forward = true;
+    uint8_t priority = 128;
+    GroupOrder order = GroupOrder::Default;
+    std::optional<AbsoluteLocation> largest;
+    uint64_t rendezvousTimeoutMs = 0;
+    std::optional<uint64_t> newGroup;
+    std::optional<moq::Fill> fill;
+    moq::DeliveryTimeouts timeouts;
+    std::optional<uint64_t> fillTimeout;
+    std::optional<moq::LocationFilter> filter;
+    for (const auto& parameter : wire.parameters) {
+        if (parameter.type == P::AUTHORIZATION_TOKEN || parameter.type == P::INCLUDE_PROPERTIES || moq::isRangeFilter(parameter.type))
+            continue;
+        switch (parameter.type) {
+            case P::OBJECT_DELIVERY_TIMEOUT:
+                timeouts.object = std::get<uint64_t>(parameter.value);
+                break;
+            case P::SUBGROUP_DELIVERY_TIMEOUT:
+                timeouts.subgroup = std::get<uint64_t>(parameter.value);
+                break;
+            case P::FILL_TIMEOUT:
+                fillTimeout = std::get<uint64_t>(parameter.value);
+                break;
+            case P::FILL_PARAMETERS: {
+                const auto result = moq::decodeFill(std::get<std::string>(parameter.value), filters, fill.emplace());
+                if (result == moq::FillResult::Malformed) {
+                    closeConnection("invalid_fill_parameters", static_cast<uint16_t>(ErrorCode::PROTOCOL_VIOLATION));
+                    return;
+                }
+                if (result == moq::FillResult::InvalidFilter) {
+                    reject(Error::INVALID_FILTER);
+                    return;
+                }
+                break;
+            }
+            case P::FORWARD:
+                forward = std::get<uint64_t>(parameter.value) != 0;
+                break;
+            case P::SUBSCRIBER_PRIORITY:
+                priority = std::get<uint64_t>(parameter.value);
+                break;
+            case P::GROUP_ORDER:
+                order = static_cast<GroupOrder>(std::get<uint64_t>(parameter.value));
+                break;
+            case P::LARGEST_OBJECT:
+                largest = std::get<AbsoluteLocation>(parameter.value);
+                break;
+            case P::RENDEZVOUS_TIMEOUT:
+                rendezvousTimeoutMs = std::get<uint64_t>(parameter.value);
+                break;
+            case P::NEW_GROUP_REQUEST:
+                newGroup = std::get<uint64_t>(parameter.value);
+                break;
+            case P::LOCATION_FILTER:
+                if (filter) {
+                    reject(Error::INVALID_FILTER);
+                    return;
+                }
+                filter = std::get<moq::LocationFilter>(parameter.value);
+                if (filter->kind == moq::LocationFilter::Kind::AbsoluteRange && filter->end < filter->start) {
+                    reject(Error::INVALID_FILTER);
+                    return;
+                }
+                if (publish && filter->kind != moq::LocationFilter::Kind::None) {
+                    reject(Error::NOT_SUPPORTED);
+                    return;
+                }
+                break;
+            default:
+                reject(Error::NOT_SUPPORTED);
+                return;
+        }
+    }
+    requestStreams_.emplace(id, RequestStream{stream, withProperties});
+    streamRequests_.emplace(stream, id);
+    if (message.type == Type::FETCH) {
+        Fetch fetch;
+        fetch.requestId = id;
+        fetch.subscriberPriority = priority;
+        fetch.groupOrder = order;
+        fetch.range = {wire.name, {0, 0}, {UINT64_MAX, UINT64_MAX}, filter, filters, std::nullopt, fillTimeout};
+        using Kind = moq::LocationFilter::Kind;
+        if (filter && (filter->kind == Kind::AbsoluteRange || filter->kind == Kind::AbsoluteStart || filter->kind == Kind::GroupEnd)) {
+            fetch.range.startLocation = filter->start;
+            if (filter->kind == Kind::AbsoluteRange)
+                fetch.range.endLocation = filter->end;
+            if (filter->kind == Kind::GroupEnd)
+                fetch.range.endLocation.group = filter->end.group;
+        }
+        onFetch(fetch);
+    }
+    else if (publish) {
+        Publish pub;
+        pub.requestId = id;
+        pub.fullTrackName = wire.name;
+        pub.trackAlias = publish->alias;
+        pub.groupOrder = order;
+        pub.forward = forward;
+        pub.largest = largest;
+        pub.timeouts = timeouts;
+        pub.properties = publish->properties;
+        onPublish(pub);
+    }
+    else {
+        Subscribe sub{};
+        sub.requestId = id;
+        sub.fullTrackName = wire.name;
+        sub.groupOrder = order;
+        sub.priority = priority;
+        sub.forward = forward;
+        sub.locType = LocationType::LargestObject;
+        sub.filters = filters;
+        sub.timeouts = timeouts;
+        sub.fill = std::move(fill);
+        sub.rendezvousTimeoutMs = rendezvousTimeoutMs;
+        sub.newGroup = newGroup;
+        if (filter)
+            sub.filter = *filter;
+        onSubscribe(sub);
+    }
 }
 
-void MoqSession::handleStreamClose(StreamId streamId, const StreamCloseStats& stats)
+void MoqSession::handleStreamOpenFailed(StreamId streamId, MCStreamType)
 {
-    if (connectionType_ == ConnectionType::Quic) {
-        if (connectionAlive_ && (streamId == sendControlId_ || streamId == receiveControlId_))
+    if (!connectionAlive_)
+        return;
+    if (streamId == sendControlId_)
+        closeConnection("control_stream_open_failed");
+    else {
+        auto stream = streamRequests_.find(streamId);
+        if (stream != streamRequests_.end()) {
+            auto pending = requests_.find(stream->second);
+            if (pending && std::holds_alternative<PublishContext>(pending->context))
+                sendPublishSkipped(std::get<PublishContext>(pending->context).publish.fullTrackName);
+        }
+        closeNativeRequest(streamId);
+    }
+}
+
+void MoqSession::handleStreamClose(StreamId streamId, const StreamCloseStats&)
+{
+    if (streamId == sendControlId_ || streamId == receiveControlId_) {
+        if (connectionAlive_)
             closeConnection("control_stream_closed");
         return;
     }
-    // Do not rely on GetStreamType: the stream may already be absent from streams_, yielding MCInvlidValue.
-    // Determine the stream type from the containers and signalStreamId_ instead.
     auto it = recvStreams_.find(streamId);
     if (it != recvStreams_.end()) {
         retireMediaStream(it->second);
         recvStreams_.erase(it);
     }
-    bizSession_.handleStreamClose(streamId);
-    if (signalStreamId_ == streamId) {
-        signalStreamId_ = 0;
-        signalStreamEstablished_ = false;
-        MOQ_LOG_WARN("{}[onStreamClose] control Stream closed, terminate Session stream:{}", logPreffix_, streamId);
-        closeConnection("signal_stream_closed");
+    else {
+        closeNativeRequest(streamId);
+        bizSession_.handleStreamClose(streamId);
     }
 }
 
@@ -259,7 +969,7 @@ void MoqSession::handleFetchStreamInterruption(uint64_t requestId)
     error.errorCode = RequestErrorCode::INTERNAL_ERROR;
     error.reasonPhrase = "Fetch response stream closed before FIN";
     if (requests_.find(requestId).has_value())
-        onRequestError(error, MoqMsgType::FETCH_ERROR);
+        onRequestError(error);
     else
         sObs_->onFetchError(this, fetch->second, error);
 }
@@ -268,31 +978,26 @@ bool MoqSession::acceptInput(StreamId id, bool beforeSetup)
 {
     if (!connectionAlive_)
         return false;
-    if (connectionType_ == ConnectionType::WebSocket && ((beforeSetup && isSetupOk()) || ((beforeSetup || !isSetupOk()) && id != signalStreamId_))) {
+    if (connectionType_ == ConnectionType::WebSocket && beforeSetup) {
         closeConnection("websocket_before_setup", 4001);
         return false;
     }
     return true;
 }
 
-bool MoqSession::acceptSignal(StreamId id, bool beforeSetup)
-{
-    if (!acceptInput(id, beforeSetup))
-        return false;
-    if (!signalStreamEstablished_ && connectionType_ != ConnectionType::WebSocket) {
-        signalStreamId_ = id;
-        signalStreamEstablished_ = true;
-    }
-    return signalStreamId_ == id;
-}
-
 void MoqSession::handleBizData(StreamId streamId, const uint8_t* data, size_t len, bool end)
 {
+    if (!isSetupOk() || !isBidiChannelEnabled()) {
+        qService_->closeStream(connId_, streamId);
+        return;
+    }
+    bizSession_.handleStreamCreate(streamId);
     bizSession_.handleStreamData(streamId, data, len, end);
 }
 
 void MoqSession::handleMediaEvent(StreamId id, const std::function<void(MoqSession&)>& event)
 {
+    recvStreams_[id].id = id;
     auto it = recvStreams_.find(id);
     if (it == recvStreams_.end())
         return;
@@ -312,88 +1017,9 @@ void MoqSession::handleMediaEvent(StreamId id, const std::function<void(MoqSessi
     }
 }
 
-/* ==================== singal ==================== */
-
-void MoqSession::onClientSetup(const ClientSetup& clientSetup)
-{
-    MOQ_LOG_INFO("{}[onClientSetup] supportedVersions size:{}", logPreffix_, clientSetup.supportedVersions.size());
-
-    if (isSetupOk() || status_ == SessionStatusClosed) {
-        closeConnection("setup_repeated");
-        return;
-    }
-    if (clientSetup.supportedVersions.empty()) {
-        MOQ_LOG_ERROR("{}[onClientSetup] supportedVersions is empty", logPreffix_);
-        closeConnection("setup_versions_empty");
-        return;
-    }
-
-    // 1. Negotiate the version.
-    const auto& supportedVersions = clientSetup.supportedVersions;
-    auto versionIt = std::find(supportedVersions.begin(), supportedVersions.end(), kRelayMoqVersion);
-
-    if (versionIt == supportedVersions.end()) {
-        ServerSetup serverSetup;
-        serverSetup.selectedVersion = kRelayMoqVersion;
-        sendServerSetup(serverSetup);
-        closeConnection("setup_version_mismatch");
-        return;
-    }
-
-    // 4. Complete setup.
-    ServerSetup serverSetup;
-    selectedVersion_ = kRelayMoqVersion;
-    serverSetup.selectedVersion = selectedVersion_;
-    const auto bidiVersion = parseBidiChannelVersion(clientSetup.params);
-    bidiChannelVersion_ = bidiVersion == BIDI_CHANNEL_VERSION ? BIDI_CHANNEL_VERSION : 0;
-    if (isBidiChannelEnabled()) {
-        serverSetup.params.insertParam(Parameter(PARAM_KEY_BIDI_CHANNEL, BIDI_CHANNEL_VERSION));
-    }
-
-    msgWriter_->setVersion(selectedVersion_);
-    sendServerSetup(serverSetup);
-    if (!isSetupOk()) {
-        return;
-    }
-
-    if (sObs_) {
-        sObs_->onClientSetup(this);
-    }
-
-    MOQ_LOG_INFO("{}[onClientSetup] success, selectedVersion={} bidiChannelVersion={}", logPreffix_, selectedVersion_, bidiChannelVersion_);
-}
-
-void MoqSession::onServerSetup(const ServerSetup&)
-{
-    closeConnection("unexpected_server_setup");
-}
-
-void MoqSession::onMaxRequestId(const MaxRequestId& maxRequestId)
-{
-    if (peerMaxRequestId_.has_value() && maxRequestId.requestId <= *peerMaxRequestId_) {
-        MOQ_LOG_ERROR("{}[onMaxRequestId] non-increasing request ID, previous:{} received:{}", logPreffix_, *peerMaxRequestId_,
-                      maxRequestId.requestId);
-        closeConnection("max_request_id_not_increasing");
-        return;
-    }
-
-    peerMaxRequestId_ = maxRequestId.requestId;
-    MOQ_LOG_INFO("{}[onMaxRequestId] peer maximum request ID updated to {}", logPreffix_, maxRequestId.requestId);
-}
-
-void MoqSession::onRequestsBlocked(const RequestsBlocked& requestsBlocked)
-{
-    MOQ_LOG_INFO("{}[onRequestsBlocked] peer blocked at maximum request ID {}", logPreffix_, requestsBlocked.maxRequestId);
-}
-
 MoqSession::RequestKey MoqSession::makeTrackRequestKey(const FullTrackName& fullTrackName)
 {
     return "track:" + fullTrackName.describe();
-}
-
-MoqSession::RequestKey MoqSession::makeNamespaceRequestKey(const TrackNamespace& trackNamespace)
-{
-    return "namespace:" + trackNamespace.describe();
 }
 
 MoqSession::RequestKey MoqSession::makeUserTrackRequestKey(const FullTrackName& fullTrackName)
@@ -406,42 +1032,10 @@ MoqSession::RequestKey MoqSession::makeFetchRequestKey(uint64_t requestId) const
     return "fetch:" + std::to_string(requestId);
 }
 
-MoqSession::RequestKey MoqSession::makeRemoteRequestKey(const RequestContext& request)
-{
-    if (const auto* context = std::get_if<SubscribeContext>(&request)) {
-        return makeTrackRequestKey(context->subscribe.fullTrackName);
-    }
-    if (const auto* context = std::get_if<SubscribeNamespaceContext>(&request)) {
-        return makeNamespaceRequestKey(context->subscribeNamespace.trackNamespacePrefix);
-    }
-    return {};
-}
-
-void MoqSession::sendServerSetup(const ServerSetup& serverSetup)
-{
-    ServerSetup setup = serverSetup;
-
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int bufLen = 128 + setup.params.byteSize();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writeServerSetup(buf.get(), bufLen, setup, code);
-    if (ret <= 0 || !hasConnection() || signalStreamId_ == 0) {
-        closeConnection("setup_send_failed");
-        return;
-    }
-    const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-    MOQ_LOG_INFO("{}[sendServerSetup] version:{} size:{}", logPreffix_, MoqUtil::getDraftMajorVersion(setup.selectedVersion), sendRet);
-    if (sendRet <= 0) {
-        closeConnection("setup_send_failed");
-        return;
-    }
-    status_ = SessionStatusSetupOk;
-    qService_->setSessionReady(connId_);
-}
-
 bool MoqSession::admitResource(std::optional<uint64_t> requestId)
 {
-    const size_t resources = pubNodeMap_.size() + subNodeMap_.size() + subNamespaceMap_.size() + fetchNodeMap_.size() + requests_.size();
+    const size_t resources =
+        pubNodeMap_.size() + subNodeMap_.size() + pubNamespaceMap_.size() + subNamespaceMap_.size() + fetchNodeMap_.size() + requests_.size();
     if (!isSetupOk())
         return false;
     if (requestId &&
@@ -462,6 +1056,8 @@ void MoqSession::onPublishNamespace(const PublishNamespace& publishNamespace)
     if (!isSetupOk() || !sObs_) {
         return;
     }
+    if (!admitResource(publishNamespace.requestId))
+        return;
     onPublishNamespaceRestore(publishNamespace, sObs_->onPublishNamespace(this, publishNamespace));
 }
 
@@ -472,7 +1068,7 @@ void MoqSession::onPublishNamespaceRestore(const PublishNamespace& publishNamesp
         error.requestId = publishNamespace.requestId;
         error.errorCode = result;
         error.reasonPhrase = "publish namespace register rejected";
-        sendRequestError(error, MoqMsgType::PUBLISH_NAMESPACE_ERROR);
+        sendRequestError(error);
         return;
     }
     if (!isSetupOk() || !hasConnection()) {
@@ -542,7 +1138,7 @@ void MoqSession::onPublishRestore(const Publish& publish, RequestErrorCode resul
         error.requestId = publish.requestId;
         error.errorCode = errorCode;
         error.reasonPhrase = "publish register rejected";
-        sendRequestError(error, MoqMsgType::PUBLISH_ERROR);
+        sendRequestError(error);
         return;
     }
     if (!isSetupOk() || !hasConnection())
@@ -553,22 +1149,7 @@ void MoqSession::onPublishRestore(const Publish& publish, RequestErrorCode resul
     qService_->bindInboundAlias(connId_, publish.trackAlias.value, publication);
     pubNodeMap_.insert_or_assign(publish.requestId, PubSubInfo{publish.fullTrackName, true});
 
-    PublishOk publishOK;
-    publishOK.requestId = publish.requestId;
-    publishOK.forward = publish.forward;
-    publishOK.subscriberPriority = 128;
-    publishOK.groupOrder = publish.groupOrder;
-    publishOK.locType = LocationType::AbsoluteRange;
-    publishOK.start = kLocationMin;
-    publishOK.endGroup = kLocationMax.group;
-
-    ErrorCode code = ErrorCode::NO_ERROR;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(1024);
-    int ret = msgWriter_->writePublishOk(buf.get(), 1024, publishOK, code);
-    if (ret > 0 && signalStreamId_ != 0) {
-        qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[onPublishRestore] send publishOK", logPreffix_);
-    }
+    replyNative(publish.requestId, {moq::Type::REQUEST_OK, moq::RequestOk{}});
 }
 
 TrackAlias MoqSession::downstreamAlias(const FullTrackName& name, uint64_t generation)
@@ -615,34 +1196,42 @@ bool MoqSession::bindAliasChannel(const FullTrackName& fullTrackName,
     return true;
 }
 
+bool MoqSession::scheduleOnReactor(std::chrono::milliseconds delay, std::function<void(MoqSession&)> callback)
+{
+    if (!requestScheduler_ || !requestExecutor_)
+        return false;
+    auto weak = weak_from_this();
+    return requestScheduler_(delay, [weak, callback = std::move(callback)] {
+        if (auto self = weak.lock())
+            self->requestExecutor_([weak, callback] {
+                if (auto session = weak.lock())
+                    callback(*session);
+            });
+    });
+}
+
 bool MoqSession::scheduleRequestTimeout(uint64_t requestId, std::chrono::milliseconds timeout)
 {
-    if (!requestScheduler_ || !requestExecutor_) {
-        return false;
-    }
-    std::weak_ptr<MoqSession> weakSelf = weak_from_this();
-    return requestScheduler_(timeout, [weakSelf, requestId]() {
-        auto self = weakSelf.lock();
-        if (!self) {
-            return;
-        }
-        self->requestExecutor_([weakSelf, requestId]() {
-            if (auto reactorSelf = weakSelf.lock()) {
-                reactorSelf->onRequestTimeout(requestId);
-            }
-        });
-    });
+    return scheduleOnReactor(timeout, [requestId](MoqSession& session) { session.onRequestTimeout(requestId); });
 }
 
 void MoqSession::onRequestTimeout(uint64_t requestId)
 {
+    if (auto sub = subNodeMap_.find(requestId); sub != subNodeMap_.end() && sub->second.waitingForPublisher) {
+        sendRequestError({requestId, RequestErrorCode::TIMEOUT, "publisher wait expired"});
+        onUnSubscribe(UnSubscribe{requestId});
+        return;
+    }
     auto timedOut = requests_.take(requestId);
     if (!timedOut) {
         return;
     }
+    abortNativeRequest(requestId);
     MOQ_LOG_WARN("{}[onRequestTimeout] requestId:{} key:{}", logPreffix_, requestId, timedOut->dedupKey.value_or(""));
     if (const auto* subscribe = std::get_if<SubscribeContext>(&timedOut->context)) {
-        if (sObs_)
+        if (subscribe->replaces)
+            onPublishDone({*subscribe->replaces, PublishDoneStatusCode::GOING_AWAY});
+        else if (sObs_)
             sObs_->onSubscribeError(this, subscribe->subscribe.fullTrackName, RequestErrorCode::TIMEOUT);
         return;
     }
@@ -651,17 +1240,50 @@ void MoqSession::onRequestTimeout(uint64_t requestId)
         error.requestId = requestId;
         error.errorCode = RequestErrorCode::TIMEOUT;
         error.reasonPhrase = "upstream FETCH response timeout";
-        if (sObs_ && fetch->fetch.standalone.has_value()) {
-            sObs_->onFetchError(this, fetch->fetch.standalone->fullTrackName, error);
+        if (sObs_) {
+            sObs_->onFetchError(this, fetch->fetch.range.fullTrackName, error);
         }
+        return;
+    }
+}
+
+void MoqSession::sendPublishSkipped(const FullTrackName& name)
+{
+    for (const auto& [id, sub] : subNamespaceMap_) {
+        const auto& prefix = sub.fullTrackName.trackNamespace;
+        if (sub.discoveryOnly || !name.trackNamespace.startsWith(prefix))
+            continue;
+        const auto& path = name.trackNamespace.trackNamespace;
+        FullTrackName suffix;
+        suffix.trackNamespace.trackNamespace.assign(path.begin() + prefix.size(), path.end());
+        suffix.trackName = name.trackName;
+        replyNative(id, {moq::Type::PUBLISH_SKIPPED, std::move(suffix)});
         return;
     }
 }
 
 uint64_t MoqSession::sendPublish(Publish publish)
 {
-    if (!admitResource())
+    bool withProperties = true;
+    for (const auto& [id, sub] : subNamespaceMap_) {
+        if (sub.discoveryOnly || !publish.fullTrackName.trackNamespace.startsWith(sub.fullTrackName.trackNamespace))
+            continue;
+        if (sub.filters && !sub.filters->matches(publish.properties))
+            return 0;
+        withProperties = includeProperties(id);
+        publish.filters = sub.filters;
+        publish.forward = sub.forward;
+        break;
+    }
+    for (const auto& [id, sub] : subNodeMap_)
+        if (sub.passive && sub.fullTrackName == publish.fullTrackName)
+            return 0;
+    auto skip = [&]() -> uint64_t {
+        sendPublishSkipped(publish.fullTrackName);
         return 0;
+    };
+    if (!admitResource())
+        return skip();
     RequestKey requestKey = makeUserTrackRequestKey(publish.fullTrackName);
     if (requests_.contains(requestKey)) {
         MOQ_LOG_INFO("{}[sendPublish] duplicate pending publish, skip, ftn:{}", logPreffix_, publish.fullTrackName.describe());
@@ -685,27 +1307,20 @@ uint64_t MoqSession::sendPublish(Publish publish)
     if (!scheduleRequestTimeout(requestId, kPublishResponseTimeout)) {
         requests_.take(requestId);
         MOQ_LOG_WARN("{}[sendPublish] schedule timeout failed, requestId:{} ftn:{}", logPreffix_, requestId, publish.fullTrackName.describe());
-        return 0;
+        return skip();
     }
 
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const int bufLen = 512 + publish.params.byteSize();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writePublish(buf.get(), bufLen, publish, code);
-    if (ret <= 0 || !hasConnection() || signalStreamId_ == 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendPublish] local write failed, requestId:{} ftn:{}", logPreffix_, requestId, publish.fullTrackName.describe());
-        return 0;
-    }
-    const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-    if (sendRet <= 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendPublish] SendStream failed, requestId:{} ftn:{} ret:{}", logPreffix_, requestId, publish.fullTrackName.describe(),
-                     sendRet);
-        return 0;
-    }
-    MOQ_LOG_INFO("{}[sendPublish] requestId:{} ftn:{} size:{}", logPreffix_, requestId, publish.fullTrackName.describe(), sendRet);
-    return requestId;
+    moq::Publish wire;
+    wire.requestId = requestId;
+    wire.name = publish.fullTrackName;
+    wire.alias = publish.trackAlias;
+    if (withProperties)
+        wire.properties = publish.properties;
+    if (publish.largest)
+        wire.parameters.push_back({moq::ParameterType::LARGEST_OBJECT, *publish.largest});
+    if (!publish.forward)
+        wire.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
+    return openNativeRequest(requestId, {moq::Type::PUBLISH, std::move(wire)}) ? requestId : skip();
 }
 
 void MoqSession::onPublishOk(const PublishOk& publishOk)
@@ -740,7 +1355,7 @@ void MoqSession::onPublishOk(const PublishOk& publishOk)
         MOQ_LOG_WARN("{}[onPublishOk] overwrite publish context, requestId:{} old ftn:{} new ftn:{}", logPreffix_, publishOk.requestId,
                      existingIt->second.fullTrackName.describe(), publish.fullTrackName.describe());
     }
-    subNodeMap_.insert_or_assign(publishOk.requestId, PubSubInfo{publish.fullTrackName, false, LocationType::NextGroupStart, std::nullopt});
+    subNodeMap_.insert_or_assign(publishOk.requestId, PubSubInfo{publish.fullTrackName, false, false, publish.filters});
     if (sObs_) {
         sObs_->onPublishOk(this, publish, publishOk);
     }
@@ -842,24 +1457,8 @@ void MoqSession::sendPublishDone(const FullTrackName& fullTrackName, const Track
         publishDone.streamCount = *count;
     }
 
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const size_t bufLen = 40 + publishDone.reasonPhrase.size();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writePublishDone(buf.get(), bufLen, publishDone, code);
-    if (ret <= 0) {
-        MOQ_LOG_ERROR("{}[sendPublishDone] WritePublishDone fail", logPreffix_);
-        return;
-    }
-    if (signalStreamId_ != 0) {
-        ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendPublishDone] send publishDone size:{}", logPreffix_, sendRet);
-        if (sendRet > 0) {
-            publishDone.fullTrackName = fullTrackName;
-        }
-    }
-    else {
-        MOQ_LOG_ERROR("{}[sendPublishDone] send publishDone fail", logPreffix_);
-    }
+    moq::PublishDone done{static_cast<uint64_t>(publishDone.statusCode), publishDone.streamCount, publishDone.reasonPhrase};
+    replyNative(publishDone.requestId, {moq::Type::PUBLISH_DONE, std::move(done)}, true);
 }
 
 void MoqSession::onSubscribe(const Subscribe& subscribe)
@@ -878,9 +1477,19 @@ void MoqSession::onSubscribe(const Subscribe& subscribe)
         if (!MoqUtil::extractSeqTimestamp(normalizedSubscribe.params).has_value()) {
             MoqUtil::upsertSeqTimestamp(normalizedSubscribe.params, MoqUtil::currentTimeMillis());
         }
-        subNodeMap_.insert_or_assign(normalizedSubscribe.requestId,
-                                     PubSubInfo{normalizedSubscribe.fullTrackName, true, normalizedSubscribe.locType, std::nullopt});
+        const auto id = subscribe.requestId;
+        PubSubInfo info{normalizedSubscribe.fullTrackName, true};
+        info.filters = subscribe.filters;
+        info.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
+        subNodeMap_.insert_or_assign(id, std::move(info));
         sObs_->onSubscribe(this, normalizedSubscribe);
+        auto sub = subNodeMap_.find(id);
+        if (sub != subNodeMap_.end() && sub->second.waitingForPublisher) {
+            const auto limit = std::chrono::duration_cast<std::chrono::milliseconds>(kSubscribeResponseTimeout);
+            const auto delay = std::chrono::milliseconds(std::min<uint64_t>(subscribe.rendezvousTimeoutMs, limit.count()));
+            if (!scheduleRequestTimeout(id, delay))
+                onRequestTimeout(id);
+        }
     }
 }
 
@@ -913,73 +1522,11 @@ void MoqSession::onFetch(const Fetch& fetch)
         return;
     }
 
-    const auto sendFetchError = [this, requestId = fetch.requestId](FetchErrorCode code, const std::string& reason) {
-        RequestError error;
-        error.requestId = requestId;
-        error.errorCode = static_cast<RequestErrorCode>(static_cast<uint32_t>(code));
-        error.reasonPhrase = reason;
-        sendRequestError(error, MoqMsgType::FETCH_ERROR);
-    };
-
     if (!sObs_) {
-        sendFetchError(FetchErrorCode::INTERNAL_ERROR, "Fetch observer is unavailable");
+        sendRequestError({fetch.requestId, RequestErrorCode::INTERNAL_ERROR, "Fetch observer is unavailable"});
         return;
     }
-
-    Fetch resolvedFetch = fetch;
-    if (fetch.fetchType == FetchType::RelativeJoining || fetch.fetchType == FetchType::AbsoluteJoining) {
-        if (!fetch.joining.has_value()) {
-            sendFetchError(FetchErrorCode::INVALID_JOINING_REQUEST_ID, "joining Fetch parameters are missing");
-            return;
-        }
-
-        const auto subscription = subNodeMap_.find(fetch.joining->joiningRequestId);
-        if (subscription == subNodeMap_.end() || !subscription->second.passive) {
-            sendFetchError(FetchErrorCode::INVALID_JOINING_REQUEST_ID, "joining subscription does not exist");
-            return;
-        }
-        if (subscription->second.locType != LocationType::LargestObject) {
-            closeConnection("joining Fetch requires LargestObject subscription");
-            return;
-        }
-        if (!subscription->second.largestLocation.has_value() ||
-            subscription->second.largestLocation->object == std::numeric_limits<uint64_t>::max()) {
-            sendFetchError(FetchErrorCode::INVALID_RANGE, "joining subscription has no valid largest object");
-            return;
-        }
-
-        const AbsoluteLocation largest = *subscription->second.largestLocation;
-        FetchStandalone standalone;
-        standalone.fullTrackName = subscription->second.fullTrackName;
-        standalone.endLocation = AbsoluteLocation{largest.group, largest.object + 1};
-        if (fetch.fetchType == FetchType::RelativeJoining) {
-            if (fetch.joining->joiningStart > largest.group) {
-                sendFetchError(FetchErrorCode::INVALID_RANGE, "relative joining start precedes group zero");
-                return;
-            }
-            standalone.startLocation = AbsoluteLocation{largest.group - fetch.joining->joiningStart, 0};
-        }
-        else {
-            standalone.startLocation = AbsoluteLocation{fetch.joining->joiningStart, 0};
-        }
-        if (!(standalone.startLocation < standalone.endLocation)) {
-            sendFetchError(FetchErrorCode::INVALID_RANGE, "joining Fetch range is empty or reversed");
-            return;
-        }
-
-        resolvedFetch.fetchType = FetchType::Standalone;
-        resolvedFetch.standalone = std::move(standalone);
-        resolvedFetch.joining.reset();
-        MOQ_LOG_INFO("{}[onFetch] resolved joining requestId:{} joiningRequestId:{} range:{}/{}-{}/{}", logPreffix_, fetch.requestId,
-                     fetch.joining->joiningRequestId, resolvedFetch.standalone->startLocation.group, resolvedFetch.standalone->startLocation.object,
-                     resolvedFetch.standalone->endLocation.group, resolvedFetch.standalone->endLocation.object);
-    }
-    else if (fetch.fetchType != FetchType::Standalone) {
-        closeConnection("unsupported Fetch type");
-        return;
-    }
-
-    sObs_->onFetch(this, resolvedFetch);
+    sObs_->onFetch(this, fetch);
 }
 
 void MoqSession::onSubscribeRestore(const Subscribe& subscribe, RequestErrorCode result)
@@ -993,19 +1540,18 @@ void MoqSession::onSubscribeRestore(const Subscribe& subscribe, RequestErrorCode
         error.requestId = subscribe.requestId;
         error.errorCode = result;
         error.reasonPhrase = "subscribe register rejected";
-        sendRequestError(error, MoqMsgType::SUBSCRIBE_ERROR);
+        sendRequestError(error);
         return;
     }
     if (!isSetupOk() || !hasConnection())
         return;
     auto context = subNodeMap_.find(subscribe.requestId);
     if (context == subNodeMap_.end()) {
-        subNodeMap_.emplace(subscribe.requestId, PubSubInfo{subscribe.fullTrackName, true, subscribe.locType, std::nullopt});
+        subNodeMap_.emplace(subscribe.requestId, PubSubInfo{subscribe.fullTrackName, true});
     }
     else {
         context->second.fullTrackName = subscribe.fullTrackName;
         context->second.passive = true;
-        context->second.locType = subscribe.locType;
     }
 }
 
@@ -1035,20 +1581,24 @@ void MoqSession::onSubscribeNamespaceRestore(const SubscribeNamespace& subscribe
         error.requestId = subscribeNamespace.requestId;
         error.errorCode = result;
         error.reasonPhrase = "subscribe namespace register rejected";
-        sendRequestError(error, MoqMsgType::SUBSCRIBE_NAMESPACE_ERROR);
+        sendRequestError(error);
         return;
     }
     if (!isSetupOk() || !hasConnection())
         return;
-    subNamespaceMap_.insert_or_assign(subscribeNamespace.requestId, PubSubInfo{{subscribeNamespace.trackNamespacePrefix, ""}, true});
+    subNamespaceMap_.insert_or_assign(subscribeNamespace.requestId, PubSubInfo{{subscribeNamespace.trackNamespacePrefix, ""},
+                                                                               true,
+                                                                               subscribeNamespace.discoveryOnly,
+                                                                               subscribeNamespace.filters,
+                                                                               subscribeNamespace.forward});
     SubscribeNamespaceOk ok;
     ok.requestId = subscribeNamespace.requestId;
     sendSubscribeNamespaceOk(ok);
 }
 
-bool MoqSession::sendSubscribe(Subscribe subscribe)
+bool MoqSession::sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replaces)
 {
-    if (!isSetupOk() || !hasConnection() || signalStreamId_ == 0) {
+    if (!isSetupOk() || !hasConnection()) {
         MOQ_LOG_WARN("{}[sendSubscribe] session is not writable, ftn:{}", logPreffix_, subscribe.fullTrackName.describe());
         return false;
     }
@@ -1062,12 +1612,9 @@ bool MoqSession::sendSubscribe(Subscribe subscribe)
 
     subscribe.requestId = requestId_;
     requestId_ += 2;
-    subscribe.priority = 128;
-    subscribe.groupOrder = GroupOrder::OldestFirst;
-    subscribe.locType = LocationType::NextGroupStart;
     const uint64_t requestId = subscribe.requestId;
 
-    if (requests_.addPending(requestId, requestKey, SubscribeContext{subscribe}) != Requests::AddResult::Added) {
+    if (requests_.addPending(requestId, requestKey, SubscribeContext{subscribe, replaces}) != Requests::AddResult::Added) {
         MOQ_LOG_INFO("{}[sendSubscribe] duplicate request, requestId:{} ftn:{}", logPreffix_, requestId, subscribe.fullTrackName.describe());
         return false;
     }
@@ -1077,54 +1624,52 @@ bool MoqSession::sendSubscribe(Subscribe subscribe)
         return false;
     }
 
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const int bufLen = 256;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writeSubscribe(buf.get(), bufLen, subscribe, code);
-    if (ret <= 0 || !hasConnection() || signalStreamId_ == 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendSubscribe] local write failed, requestId:{} ftn:{}", logPreffix_, requestId, subscribe.fullTrackName.describe());
-        return false;
-    }
-    const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-    if (sendRet <= 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendSubscribe] SendStream failed, requestId:{} ftn:{} ret:{}", logPreffix_, requestId, subscribe.fullTrackName.describe(),
-                     sendRet);
-        return false;
-    }
-    MOQ_LOG_INFO("{}[sendSubscribe] requestId:{} ftn:{} size:{}", logPreffix_, requestId, subscribe.fullTrackName.describe(), sendRet);
-    return true;
+    moq::TrackRequest wire{requestId, subscribe.fullTrackName, {}};
+    if (!subscribe.forward)
+        wire.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
+    if (subscribe.priority != 128)
+        wire.parameters.push_back({moq::ParameterType::SUBSCRIBER_PRIORITY, uint64_t{subscribe.priority}});
+    if (subscribe.groupOrder != GroupOrder::Default)
+        wire.parameters.push_back({moq::ParameterType::GROUP_ORDER, static_cast<uint64_t>(subscribe.groupOrder)});
+    if (subscribe.newGroup)
+        wire.parameters.push_back({moq::ParameterType::NEW_GROUP_REQUEST, *subscribe.newGroup});
+    return openNativeRequest(requestId, {moq::Type::SUBSCRIBE, std::move(wire)});
 }
 
-bool MoqSession::sendSubscribeUpdate(SubscribeUpdate subscribeUpdate)
+void MoqSession::cancelPendingSubscribe(const FullTrackName& name)
 {
-    if (!isSetupOk() || !hasConnection() || signalStreamId_ == 0) {
-        MOQ_LOG_WARN("{}[sendSubscribeUpdate] signal stream unavailable, subscriptionRequestId:{}", logPreffix_,
-                     subscribeUpdate.subscriptionRequestId);
-        return false;
-    }
+    const auto pending = requests_.findByKey(makeTrackRequestKey(name));
+    if (pending && requests_.take(pending->requestId))
+        abortNativeRequest(pending->requestId);
+}
 
-    subscribeUpdate.requestId = requestId_;
+bool MoqSession::sendRequestUpdate(SubscribeUpdate subscribeUpdate)
+{
+    const auto id = subscribeUpdate.subscriptionRequestId;
+    if (!subscribeUpdate.forward && !subscribeUpdate.newGroup && !subscribeUpdate.subscriberPriority)
+        return false;
+    if (auto pending = pendingUpdates_.find(id); pending != pendingUpdates_.end()) {
+        auto& next = pending->second;
+        next.subscriptionRequestId = id;
+        if (subscribeUpdate.forward)
+            next.forward = subscribeUpdate.forward;
+        if (subscribeUpdate.subscriberPriority)
+            next.subscriberPriority = subscribeUpdate.subscriberPriority;
+        if (subscribeUpdate.newGroup > next.newGroup)
+            next.newGroup = subscribeUpdate.newGroup;
+        return true;
+    }
+    moq::Update update{requestId_, {}};
+    if (subscribeUpdate.forward)
+        update.parameters.push_back({moq::ParameterType::FORWARD, static_cast<uint64_t>(*subscribeUpdate.forward)});
+    if (subscribeUpdate.subscriberPriority)
+        update.parameters.push_back({moq::ParameterType::SUBSCRIBER_PRIORITY, uint64_t{*subscribeUpdate.subscriberPriority}});
+    if (subscribeUpdate.newGroup)
+        update.parameters.push_back({moq::ParameterType::NEW_GROUP_REQUEST, *subscribeUpdate.newGroup});
+    if (!replyNative(id, {moq::Type::REQUEST_UPDATE, std::move(update)}))
+        return false;
     requestId_ += 2;
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const size_t bufLen = 64 + subscribeUpdate.params.byteSize();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writeSubscribeUpdate(buf.get(), bufLen, subscribeUpdate, code);
-    if (ret <= 0) {
-        MOQ_LOG_WARN("{}[sendSubscribeUpdate] encode failed, requestId:{} subscriptionRequestId:{} code:{}", logPreffix_, subscribeUpdate.requestId,
-                     subscribeUpdate.subscriptionRequestId, static_cast<int>(code));
-        return false;
-    }
-    const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-    if (sendRet <= 0) {
-        MOQ_LOG_WARN("{}[sendSubscribeUpdate] SendStream failed, requestId:{} subscriptionRequestId:{} ret:{}", logPreffix_,
-                     subscribeUpdate.requestId, subscribeUpdate.subscriptionRequestId, sendRet);
-        closeConnection("subscribe_update_send_failed");
-        return false;
-    }
-    MOQ_LOG_INFO("{}[sendSubscribeUpdate] requestId:{} subscriptionRequestId:{} forward:{} size:{}", logPreffix_, subscribeUpdate.requestId,
-                 subscribeUpdate.subscriptionRequestId, subscribeUpdate.forward.value_or(false), sendRet);
+    pendingUpdates_.try_emplace(id);
     return true;
 }
 
@@ -1132,14 +1677,14 @@ std::optional<uint64_t> MoqSession::sendFetch(Fetch fetch)
 {
     if (!admitResource())
         return std::nullopt;
-    if (!isSetupOk() || !hasConnection() || signalStreamId_ == 0 || fetch.fetchType != FetchType::Standalone || !fetch.standalone.has_value()) {
+    if (!isSetupOk() || !hasConnection()) {
         return std::nullopt;
     }
 
     fetch.requestId = requestId_;
     requestId_ += 2;
     const uint64_t requestId = fetch.requestId;
-    const FullTrackName fullTrackName = fetch.standalone->fullTrackName;
+    const FullTrackName fullTrackName = fetch.range.fullTrackName;
     const RequestKey requestKey = makeFetchRequestKey(requestId);
     if (requests_.addPending(requestId, requestKey, FetchRequestContext{fetch}) != Requests::AddResult::Added) {
         MOQ_LOG_WARN("{}[sendFetch] duplicate request, requestId:{} ftn:{}", logPreffix_, requestId, fullTrackName.describe());
@@ -1151,22 +1696,23 @@ std::optional<uint64_t> MoqSession::sendFetch(Fetch fetch)
         return std::nullopt;
     }
 
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const int bufLen = 512 + fetch.params.byteSize();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writeFetch(buf.get(), bufLen, fetch, code);
-    if (ret <= 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendFetch] encode failed, requestId:{} ftn:{}", logPreffix_, requestId, fullTrackName.describe());
+    moq::TrackRequest wire{requestId, fullTrackName, {}};
+    if (fetch.range.timeout)
+        wire.parameters.push_back({moq::ParameterType::FILL_TIMEOUT, *fetch.range.timeout});
+    if (fetch.subscriberPriority != 128)
+        wire.parameters.push_back({moq::ParameterType::SUBSCRIBER_PRIORITY, uint64_t{fetch.subscriberPriority}});
+    if (fetch.range.filter)
+        wire.parameters.push_back({moq::ParameterType::LOCATION_FILTER, *fetch.range.filter});
+    if (fetch.groupOrder != GroupOrder::Default)
+        wire.parameters.push_back({moq::ParameterType::GROUP_ORDER, static_cast<uint64_t>(fetch.groupOrder)});
+    const bool descending = fetch.groupOrder == GroupOrder::NewestFirst;
+    if (descending)
+        qService_->setFetchDescending(connId_, requestId, true);
+    if (!openNativeRequest(requestId, {moq::Type::FETCH, std::move(wire)})) {
+        if (descending)
+            qService_->setFetchDescending(connId_, requestId, false);
         return std::nullopt;
     }
-    const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-    if (sendRet <= 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendFetch] SendStream failed, requestId:{} ftn:{} ret:{}", logPreffix_, requestId, fullTrackName.describe(), sendRet);
-        return std::nullopt;
-    }
-    MOQ_LOG_INFO("{}[sendFetch] requestId:{} ftn:{} size:{}", logPreffix_, requestId, fullTrackName.describe(), sendRet);
     setFetchContext(requestId, fullTrackName);
     return requestId;
 }
@@ -1182,8 +1728,8 @@ void MoqSession::onFetchOk(const FetchOk& fetchOk)
         MOQ_LOG_WARN("{}[onFetchOk] requestId:{} not found", logPreffix_, fetchOk.requestId);
         return;
     }
-    if (sObs_ && context->fetch.standalone.has_value()) {
-        sObs_->onFetchOk(this, context->fetch.standalone->fullTrackName, fetchOk);
+    if (sObs_) {
+        sObs_->onFetchOk(this, context->fetch.range.fullTrackName, fetchOk);
     }
 }
 
@@ -1204,80 +1750,6 @@ void MoqSession::onFetchCancel(const FetchCancel& fetchCancel)
     clearFetchContext(fetchCancel.requestId);
 }
 
-void MoqSession::sendRemoteRequest(const RequestContext& request)
-{
-    if (const auto* subscribeContext = std::get_if<SubscribeContext>(&request)) {
-        sendSubscribe(subscribeContext->subscribe);
-    }
-    else if (const auto* subscribeNamespaceContext = std::get_if<SubscribeNamespaceContext>(&request)) {
-        sendSubscribeNamespace(subscribeNamespaceContext->subscribeNamespace);
-    }
-}
-
-void MoqSession::deferRemoteRequest(const RequestContext& request)
-{
-    if (requests_.size() >= static_cast<size_t>(config_.maxSessionResources_)) {
-        closeConnection("resource_limit");
-        return;
-    }
-    RequestKey requestKey = makeRemoteRequestKey(request);
-    if (requestKey.empty()) {
-        MOQ_LOG_WARN("{}[deferRemoteRequest] unsupported request context", logPreffix_);
-        return;
-    }
-    if (requests_.addDeferred(requestKey, request) != Requests::AddResult::Added) {
-        MOQ_LOG_INFO("{}[deferRemoteRequest] duplicate deferred request, key:{}", logPreffix_, requestKey);
-    }
-}
-
-void MoqSession::sendSubscribeNamespace(SubscribeNamespace subscribeNamespace)
-{
-    if (!admitResource())
-        return;
-    RequestKey requestKey = makeNamespaceRequestKey(subscribeNamespace.trackNamespacePrefix);
-    if (requests_.contains(requestKey)) {
-        MOQ_LOG_INFO("{}[sendSubscribeNamespace] duplicate pending namespace subscribe, skip, ns:{}", logPreffix_,
-                     subscribeNamespace.trackNamespacePrefix.describe());
-        return;
-    }
-
-    subscribeNamespace.requestId = requestId_;
-    requestId_ += 2;
-    const uint64_t requestId = subscribeNamespace.requestId;
-
-    if (requests_.addPending(requestId, requestKey, SubscribeNamespaceContext{subscribeNamespace}) != Requests::AddResult::Added) {
-        MOQ_LOG_INFO("{}[sendSubscribeNamespace] duplicate request, requestId:{} ns:{}", logPreffix_, requestId,
-                     subscribeNamespace.trackNamespacePrefix.describe());
-        return;
-    }
-    if (!scheduleRequestTimeout(requestId, kSubscribeResponseTimeout)) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendSubscribeNamespace] schedule timeout failed, requestId:{} ns:{}", logPreffix_, requestId,
-                     subscribeNamespace.trackNamespacePrefix.describe());
-        return;
-    }
-
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const int bufLen = 256 + subscribeNamespace.params.byteSize();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writeSubscribeNamespace(buf.get(), bufLen, subscribeNamespace, code);
-    if (ret <= 0 || !hasConnection() || signalStreamId_ == 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendSubscribeNamespace] local write failed, requestId:{} ns:{}", logPreffix_, requestId,
-                     subscribeNamespace.trackNamespacePrefix.describe());
-        return;
-    }
-    const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-    if (sendRet <= 0) {
-        requests_.take(requestId);
-        MOQ_LOG_WARN("{}[sendSubscribeNamespace] SendStream failed, requestId:{} ns:{} ret:{}", logPreffix_, requestId,
-                     subscribeNamespace.trackNamespacePrefix.describe(), sendRet);
-        return;
-    }
-    MOQ_LOG_INFO("{}[sendSubscribeNamespace] requestId:{} ns:{} size:{}", logPreffix_, requestId, subscribeNamespace.trackNamespacePrefix.describe(),
-                 sendRet);
-}
-
 void MoqSession::onSubscribeOk(const SubscribeOk& subscribeOk)
 {
     if (!isSetupOk()) {
@@ -1292,7 +1764,7 @@ void MoqSession::onSubscribeOk(const SubscribeOk& subscribeOk)
     }
 
     const FullTrackName& ftn = context->subscribe.fullTrackName;
-    std::shared_ptr<MediaCallback> obs = sObs_ ? sObs_->onSubscribeOk(this, subscribeOk, context->subscribe) : nullptr;
+    std::shared_ptr<MediaCallback> obs = sObs_ ? sObs_->onSubscribeOk(this, subscribeOk, context->subscribe, context->replaces) : nullptr;
     if (!obs) {
         MOQ_LOG_WARN("{}[onSubscribeOk] subscribe observer is null", logPreffix_);
         return;
@@ -1300,32 +1772,10 @@ void MoqSession::onSubscribeOk(const SubscribeOk& subscribeOk)
     const auto publication = ++nextInboundPublication_;
     trackMap_[subscribeOk.trackAlias.value] = {obs, context->subscribe.tiid, subscribeOk.requestId, publication};
     qService_->bindInboundAlias(connId_, subscribeOk.trackAlias.value, publication);
-    pubNodeMap_.insert({subscribeOk.requestId, {ftn, false}});
+    PubSubInfo binding{ftn, false};
+    binding.groupOrder = context->subscribe.groupOrder;
+    pubNodeMap_.insert_or_assign(subscribeOk.requestId, std::move(binding));
     MOQ_LOG_INFO("{}[onSubscribeOk] requestId:{} ftn:{} tiid:{}", logPreffix_, subscribeOk.requestId, ftn.describe(), context->subscribe.tiid);
-}
-
-void MoqSession::onSubscribeNamespaceOk(const SubscribeNamespaceOk& subscribeNamespaceOk)
-{
-    if (!isSetupOk()) {
-        MOQ_LOG_INFO("{} [onSubscribeNamespaceOk] status invalid", logPreffix_);
-        return;
-    }
-    auto completed = requests_.take(subscribeNamespaceOk.requestId);
-    auto* context = completed ? std::get_if<SubscribeNamespaceContext>(&completed->context) : nullptr;
-    if (!context) {
-        MOQ_LOG_WARN("{}[onSubscribeNamespaceOk] requestId:{} not found", logPreffix_, subscribeNamespaceOk.requestId);
-        return;
-    }
-
-    const SubscribeNamespace& subscribeNamespace = context->subscribeNamespace;
-    if (!sObs_) {
-        MOQ_LOG_WARN("{}[onSubscribeNamespaceOk] observer is null", logPreffix_);
-        return;
-    }
-    sObs_->onSubscribeNamespaceOk(this, subscribeNamespace);
-    pubNamespaceMap_.insert({subscribeNamespaceOk.requestId, {{subscribeNamespace.trackNamespacePrefix, ""}, false}});
-    MOQ_LOG_INFO("{}[onSubscribeNamespaceOk] requestId:{} ns:{}", logPreffix_, subscribeNamespaceOk.requestId,
-                 subscribeNamespace.trackNamespacePrefix.describe());
 }
 
 void MoqSession::onUnSubscribe(const UnSubscribe& unSubscribe)
@@ -1347,36 +1797,9 @@ void MoqSession::onUnSubscribe(const UnSubscribe& unSubscribe)
     }
 }
 
-void MoqSession::onUnSubscribeNamespace(const UnSubscribeNamespace& unSubscribeNamespace)
+void MoqSession::onRequestError(const RequestError& error)
 {
-    if (!isSetupOk()) {
-        MOQ_LOG_INFO("{} [onUnSubscribeNamespace] status invalid", logPreffix_);
-        return;
-    }
-    if (!unSubscribeNamespace.trackNamespacePrefix.has_value()) {
-        MOQ_LOG_WARN("{}[onUnSubscribeNamespace] namespace missing", logPreffix_);
-        return;
-    }
-    MOQ_LOG_INFO("{}[onUnSubscribeNamespace] ns:{}", logPreffix_, unSubscribeNamespace.trackNamespacePrefix->describe());
-    RequestErrorCode code = RequestErrorCode::NO_ERROR;
-    if (sObs_) {
-        code = sObs_->onUnSubscribeNamespace(this, *unSubscribeNamespace.trackNamespacePrefix);
-    }
-    if (code == RequestErrorCode::NO_ERROR) {
-        for (auto it = subNamespaceMap_.begin(); it != subNamespaceMap_.end();) {
-            if (it->second.fullTrackName.trackNamespace == *unSubscribeNamespace.trackNamespacePrefix) {
-                it = subNamespaceMap_.erase(it);
-            }
-            else {
-                ++it;
-            }
-        }
-    }
-}
-
-void MoqSession::onRequestError(const RequestError& error, const MoqMsgType& type)
-{
-    MOQ_LOG_INFO("{}[onRequestError] type:{}, requestId:{}", logPreffix_, static_cast<int>(type), error.requestId);
+    MOQ_LOG_INFO("{}[onRequestError] requestId:{}", logPreffix_, error.requestId);
     auto failed = requests_.take(error.requestId);
     if (!failed) {
         MOQ_LOG_WARN("{}[onRequestError] requestId:{} not found", logPreffix_, error.requestId);
@@ -1391,247 +1814,172 @@ void MoqSession::onRequestError(const RequestError& error, const MoqMsgType& typ
     if (const auto* context = std::get_if<SubscribeContext>(&failed->context)) {
         MOQ_LOG_INFO("{}[onRequestError] subscribe failed, requestId:{} ftn:{}", logPreffix_, error.requestId,
                      context->subscribe.fullTrackName.describe());
-        if (sObs_)
+        if (context->replaces)
+            onPublishDone({*context->replaces, PublishDoneStatusCode::GOING_AWAY});
+        else if (sObs_)
             sObs_->onSubscribeError(this, context->subscribe.fullTrackName, error.errorCode);
         return;
     }
     if (const auto* context = std::get_if<FetchRequestContext>(&failed->context)) {
-        if (sObs_ && context->fetch.standalone.has_value()) {
-            sObs_->onFetchError(this, context->fetch.standalone->fullTrackName, error);
+        if (sObs_) {
+            sObs_->onFetchError(this, context->fetch.range.fullTrackName, error);
         }
         return;
     }
-    const auto* context = std::get_if<SubscribeNamespaceContext>(&failed->context);
-    if (!context) {
+}
+
+void MoqSession::handleRequestGoAway(uint64_t id, const moq::GoAway& goAway)
+{
+    if (!sObs_ || goingAway_ || peerGoingAway_)
         return;
-    }
-    MOQ_LOG_INFO("{}[onRequestError] namespace subscribe failed, requestId:{} ns:{}", logPreffix_, error.requestId,
-                 context->subscribeNamespace.trackNamespacePrefix.describe());
-    if (sObs_) {
-        sObs_->onSubscribeNamespaceError(this, error, context->subscribeNamespace.trackNamespacePrefix);
-    }
-}
-
-void MoqSession::sendGoAway(const GoAway& goAway)
-{
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int bufLen = 256;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writeGoAway(buf.get(), bufLen, goAway, code);
-    if (ret <= 0) {
-        MOQ_LOG_ERROR("{}[sendGoAway] WriteGoAway failed", logPreffix_);
-        return;
-    }
-    if (signalStreamId_ != 0) {
-        ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendGoAway] sent, size:{}", logPreffix_, sendRet);
-    }
-    goingAway_ = true;
-}
-
-void MoqSession::onGoAway(const GoAway& goAway)
-{
-    MOQ_LOG_INFO("{}[onGoAway] newSessionUri:{}", logPreffix_, goAway.newSessionUri);
-    // The protocol requires terminating the session with PROTOCOL_VIOLATION on multiple GOAWAY messages.
-    if (goingAway_) {
-        MOQ_LOG_ERROR("{}[onGoAway] received multiple GOAWAY, PROTOCOL_VIOLATION", logPreffix_);
-        return;
-    }
-    goingAway_ = true;
-
-    sendUnSubOnGoAway();
-    sendPubDoneOnGoAway();
-
-    clearTrack();
-    closeConnection("goaway_received");
-}
-
-void MoqSession::sendUnSubOnGoAway()
-{
-    // Send UNSUBSCRIBE directly to the upstream peer.
-    auto& pubTracks = getPubTrack();
-    MOQ_LOG_INFO("{}[sendUnSubOnGoAway] pubTracks count:{}", logPreffix_, pubTracks.size());
-    for (auto& [requestId, info] : pubTracks) {
-        if (!info.passive) {
-            // Check whether this track was subscribed to locally.
-            UnSubscribe unsub;
-            unsub.requestId = requestId;
-            MOQ_LOG_INFO("{}[sendUnSubOnGoAway] sent UNSUBSCRIBE for track:{}, requestId:{}", logPreffix_, info.fullTrackName.describe(), requestId);
-            sendUnSubscribe(info.fullTrackName, unsub);
-        }
-    }
-
-    auto& pubNamespaces = getPubNamespace();
-    MOQ_LOG_INFO("{}[sendUnSubOnGoAway] pubNamespaces count:{}", logPreffix_, pubNamespaces.size());
-    for (auto& [requestId, info] : pubNamespaces) {
-        if (!info.passive) {
-            UnSubscribeNamespace unsub;
-            unsub.trackNamespacePrefix = info.fullTrackName.trackNamespace;
-            MOQ_LOG_INFO("{}[sendUnSubOnGoAway] sent UNSUBSCRIBE_NAMESPACE for ns:{}, requestId:{}", logPreffix_,
-                         info.fullTrackName.trackNamespace.describe(), requestId);
-            sendUnSubscribeNamespace(info.fullTrackName.trackNamespace, unsub);
-        }
-    }
-}
-
-void MoqSession::sendPubDoneOnGoAway()
-{
-    // Use the Relay's publication/subscription relationships to send PublishDone to downstream sessions.
-    auto& pubTracks = getPubTrack();
-    MOQ_LOG_INFO("{}[sendPubDoneOnGoAway] pubTracks count:{}", logPreffix_, pubTracks.size());
-    for (auto& [requestId, info] : pubTracks) {
-        if (!info.passive) {
-            // This track was actively requested on this Session.
-            PublishDone publishDone;
-            publishDone.requestId = requestId;
-            publishDone.statusCode = PublishDoneStatusCode::GOING_AWAY;  // 0x4
-            publishDone.streamCount = 0;
-            publishDone.reasonPhrase = "relay going away";
-            MOQ_LOG_INFO("{}[sendPubDoneOnGoAway] sent PublishDone for track:{}, requestId:{}", logPreffix_, info.fullTrackName.describe(),
-                         requestId);
-            if (sObs_) {
-                sObs_->onPublishDone(this, info.fullTrackName, publishDone);
+    if (auto pending = requests_.find(id)) {
+        if (auto* sub = std::get_if<SubscribeContext>(&pending->context)) {
+            requests_.take(id);
+            if (!sendSubscribe(sub->subscribe, sub->replaces)) {
+                if (sub->replaces)
+                    onPublishDone({*sub->replaces, PublishDoneStatusCode::GOING_AWAY});
+                else
+                    sObs_->onSubscribeError(this, sub->subscribe.fullTrackName, RequestErrorCode::CANCELLED);
             }
+            return;
+        }
+        if (auto* offer = std::get_if<PublishContext>(&pending->context)) {
+            requests_.take(id);
+            offer->publish.trackAlias = offer->sourceAlias;
+            sendPublish(std::move(offer->publish));
+            return;
         }
     }
-}
-
-void MoqSession::sendUnSubscribe(const FullTrackName& fullTrackName, const UnSubscribe& unSubscribe)
-{
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int bufLen = 256;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writeUnSubscribe(buf.get(), bufLen, unSubscribe, code);
-    if (ret <= 0) {
-        MOQ_LOG_ERROR("{}[sendUnSubscribe] WriteUnSubscribe failed", logPreffix_);
-        return;
+    // Only the initiator can reissue a request. Peer-owned requests remain live until closed.
+    if (auto pub = pubNodeMap_.find(id); pub != pubNodeMap_.end()) {
+        const auto name = pub->second.fullTrackName;
+        sObs_->onRequestGoAway(this, name, id, goAway.timeout);
     }
-
-    if (signalStreamId_ != 0) {
-        qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendUnSubscribe] sent, requestId:{}, ftn:{}", logPreffix_, unSubscribe.requestId, fullTrackName.describe());
+    else if (auto sub = subNodeMap_.find(id); sub != subNodeMap_.end() && !sub->second.passive) {
+        const auto name = sub->second.fullTrackName;
+        sObs_->onRequestGoAway(this, name, id, goAway.timeout);
+    }
+    else if (auto fetch = fetchNodeMap_.find(id); fetch != fetchNodeMap_.end() && trackFetchMap_.count(id)) {
+        const auto name = fetch->second;
+        sObs_->onRequestGoAway(this, name, id, goAway.timeout);
     }
 }
 
-void MoqSession::sendUnSubscribeNamespace(const TrackNamespace& trackNamespace, const UnSubscribeNamespace& unSubscribeNamespace)
+bool MoqSession::sendRequestGoAway(uint64_t id, const GoAway& goAway)
 {
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int bufLen = 256;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writeUnSubscribeNamespace(buf.get(), bufLen, unSubscribeNamespace, code);
-    if (ret <= 0) {
-        MOQ_LOG_ERROR("{}[sendUnSubscribeNamespace] WriteUnSubscribeNamespace failed, ns:{}", logPreffix_, trackNamespace.describe());
-        return;
-    }
-
-    if (signalStreamId_ != 0) {
-        qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendUnSubscribeNamespace] sent, ns:{}", logPreffix_, trackNamespace.describe());
-    }
-}
-
-void MoqSession::sendRequestError(const RequestError& error, const MoqMsgType& type)
-{
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int bufLen = 256;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writeRequestError(buf.get(), bufLen, error, type, code);
-    if (ret <= 0) {
-        return;
-    }
-
-    std::string fullTrackNameStr;
-    auto it = subNodeMap_.find(error.requestId);
-    if (it != subNodeMap_.end()) {
-        fullTrackNameStr = it->second.fullTrackName.describe();
-    }
-
-    if (signalStreamId_ != 0) {
-        qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendRequestError] type:{} ftn:{}", logPreffix_, static_cast<int>(type), fullTrackNameStr);
-    }
-}
-
-bool MoqSession::sendFetchOk(const FetchOk& fetchOk)
-{
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const int bufLen = 256 + fetchOk.params.byteSize();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writeFetchOk(buf.get(), bufLen, fetchOk, code);
-    if (ret <= 0 || !hasConnection() || signalStreamId_ == 0) {
-        MOQ_LOG_WARN("{}[sendFetchOk] local write failed, requestId:{}", logPreffix_, fetchOk.requestId);
+    auto request = requestStreams_.find(id);
+    if (!hasConnection() || request == requestStreams_.end() || request->second.sentGoAway || goAway.newSessionUri.size() > 8192)
         return false;
-    }
-    const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-    if (sendRet <= 0) {
-        MOQ_LOG_WARN("{}[sendFetchOk] SendStream failed, requestId:{} ret:{}", logPreffix_, fetchOk.requestId, sendRet);
+    const auto stream = request->second.id;
+    if (!sendNative(stream, {moq::Type::GOAWAY, moq::GoAway{goAway.newSessionUri, goAway.timeoutMs}}, false))
         return false;
+    request->second.sentGoAway = true;
+    if (goAway.timeoutMs) {
+        auto expire = [id, stream](MoqSession& session) {
+            auto it = session.streamRequests_.find(stream);
+            if (!session.hasConnection() || it == session.streamRequests_.end() || it->second != id)
+                return;
+            session.qService_->closeStream(session.connId_, stream, static_cast<uint64_t>(ResetStreamErrorCode::GOING_AWAY));
+            session.closeNativeRequest(stream);
+        };
+        if (!scheduleOnReactor(std::chrono::milliseconds(std::min<uint64_t>(goAway.timeoutMs, UINT32_MAX)), expire))
+            expire(*this);
     }
     return true;
 }
 
+void MoqSession::sendGoAway(const GoAway& goAway)
+{
+    if (goingAway_ || !hasConnection() || goAway.newSessionUri.size() > 8192)
+        return;
+    if (!sendNative(sendControlId_, {moq::Type::GOAWAY, moq::GoAway{goAway.newSessionUri, goAway.timeoutMs}}, false))
+        return;
+    goingAway_ = true;
+    if (!goAway.timeoutMs)
+        return;
+    auto expire = [](MoqSession& session) {
+        if (session.goingAway_ && session.hasConnection() && !session.requestStreams_.empty())
+            session.closeConnection("goaway_timeout", static_cast<uint16_t>(ErrorCode::GOAWAY_TIMEOUT));
+    };
+    if (!scheduleOnReactor(std::chrono::milliseconds(std::min<uint64_t>(goAway.timeoutMs, UINT32_MAX)), expire))
+        expire(*this);
+}
+
+void MoqSession::sendUnSubscribe(const FullTrackName& fullTrackName, const UnSubscribe& unSubscribe)
+{
+    abortNativeRequest(unSubscribe.requestId);
+}
+
+void MoqSession::sendRequestError(const RequestError& error)
+{
+    moq::RequestError response;
+    response.reason = error.reasonPhrase;
+    switch (error.errorCode) {
+        case RequestErrorCode::UNSUPPORTED_EXTENSION:
+            response.code = moq::RequestErrorCode::UNSUPPORTED_EXTENSION;
+            break;
+        case RequestErrorCode::INVALID_RANGE:
+            response.code = moq::RequestErrorCode::INVALID_RANGE;
+            break;
+        case RequestErrorCode::NOT_SUPPORTED:
+            response.code = moq::RequestErrorCode::NOT_SUPPORTED;
+            break;
+        case RequestErrorCode::TRACK_NOT_EXIST:
+            response.code = moq::RequestErrorCode::DOES_NOT_EXIST;
+            break;
+        case RequestErrorCode::UNINTERESTED:
+            response.code = moq::RequestErrorCode::UNINTERESTED;
+            break;
+        case RequestErrorCode::TIMEOUT:
+            response.code = moq::RequestErrorCode::TIMEOUT;
+            break;
+        default:
+            response.code = moq::RequestErrorCode::INTERNAL_ERROR;
+            break;
+    }
+    replyNative(error.requestId, {moq::Type::REQUEST_ERROR, std::move(response)}, true);
+}
+
+bool MoqSession::sendFetchOk(const FetchOk& fetchOk)
+{
+    return replyNative(fetchOk.requestId,
+                       {moq::Type::FETCH_OK, moq::FetchOk{static_cast<uint8_t>(fetchOk.endOfTrack), fetchOk.endLocation,
+                                                          includeProperties(fetchOk.requestId) ? fetchOk.properties : moq::Properties{}}},
+                       false);
+}
+
 void MoqSession::sendFetchCancel(const FetchCancel& fetchCancel)
 {
-    clearFetchContext(fetchCancel.requestId);
     requests_.take(fetchCancel.requestId);
-    ErrorCode code = ErrorCode::NO_ERROR;
-    const int bufLen = 64;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writeFetchCancel(buf.get(), bufLen, fetchCancel, code);
-    if (ret <= 0 || !isSetupOk() || !hasConnection() || signalStreamId_ == 0) {
-        return;
-    }
-    qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
+    abortNativeRequest(fetchCancel.requestId);
+    clearFetchContext(fetchCancel.requestId);
 }
 
 void MoqSession::sendSubscribeOk(SubscribeOk subscribeOk)
 {
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int bufLen = 256 + subscribeOk.params.byteSize();
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writeSubscribeOk(buf.get(), bufLen, subscribeOk, code);
+    if (auto sub = subNodeMap_.find(subscribeOk.requestId); sub != subNodeMap_.end())
+        sub->second.waitingForPublisher = false;
+    moq::SubscribeOk response{subscribeOk.trackAlias, {}, {}};
+    if (includeProperties(subscribeOk.requestId))
+        response.properties = std::move(subscribeOk.properties);
+    if (subscribeOk.largest)
+        response.parameters.push_back({moq::ParameterType::LARGEST_OBJECT, *subscribeOk.largest});
+    replyNative(subscribeOk.requestId, {moq::Type::SUBSCRIBE_OK, std::move(response)});
+}
 
-    std::string fullTrackNameStr;
-    auto it = subNodeMap_.find(subscribeOk.requestId);
-    if (it != subNodeMap_.end()) {
-        fullTrackNameStr = it->second.fullTrackName.describe();
-    }
-
-    if (ret > 0 && signalStreamId_ != 0) {
-        ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendSubscribeOk] sent, size:{} alias:{} ftn:{}", logPreffix_, sendRet, subscribeOk.trackAlias.value, fullTrackNameStr);
-        if (sendRet > 0) {
-            if (it != subNodeMap_.end()) {
-                it->second.largestLocation = subscribeOk.largest;
-            }
-        }
-    }
+void MoqSession::sendNamespace(uint64_t id, const TrackNamespace& suffix, bool done)
+{
+    replyNative(id, {done ? moq::Type::NAMESPACE_DONE : moq::Type::NAMESPACE, suffix});
 }
 
 void MoqSession::sendSubscribeNamespaceOk(SubscribeNamespaceOk subscribeNamespaceOk)
 {
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int bufLen = 256;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    int ret = msgWriter_->writeSubscribeNamespaceOk(buf.get(), bufLen, subscribeNamespaceOk, code);
-
-    if (ret > 0 && signalStreamId_ != 0) {
-        ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendSubscribeNamespaceOk] sent, size:{} requestId:{}", logPreffix_, sendRet, subscribeNamespaceOk.requestId);
-    }
+    replyNative(subscribeNamespaceOk.requestId, {moq::Type::REQUEST_OK, moq::RequestOk{}});
 }
 
 void MoqSession::sendPublishNamespaceOk(PublishNamespaceOk publishNamespaceOk)
 {
-    ErrorCode code = ErrorCode::NO_ERROR;
-    constexpr int bufLen = 256;
-    std::unique_ptr<uint8_t[]> buf = std::make_unique<uint8_t[]>(bufLen);
-    const int ret = msgWriter_->writePublishNamespaceOk(buf.get(), bufLen, publishNamespaceOk, code);
-
-    if (ret > 0 && connectionAlive_ && signalStreamId_ != 0) {
-        const ssize_t sendRet = qService_->sendStream(connId_, signalStreamId_, buf.get(), ret, false);
-        MOQ_LOG_INFO("{}[sendPublishNamespaceOk] sent, size:{} requestId:{}", logPreffix_, sendRet, publishNamespaceOk.requestId);
-    }
+    replyNative(publishNamespaceOk.requestId, {moq::Type::REQUEST_OK, moq::RequestOk{}});
 }
 
 /* ==================== media ==================== */
@@ -1745,7 +2093,7 @@ void MoqSession::onFetchStreamBegin(uint64_t requestId, uint64_t streamId)
         trackFetchMap_.erase(it);
         return;
     }
-    track->onFetchStreamBegin(requestId, streamId);
+    track->receiveFetchStreamBegin(this, requestId, streamId);
 }
 
 void MoqSession::onFetchObjectHeader(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header)
@@ -1759,7 +2107,7 @@ void MoqSession::onFetchObjectHeader(uint64_t requestId, uint64_t streamId, cons
         trackFetchMap_.erase(it);
         return;
     }
-    track->onFetchObjectHeader(requestId, streamId, header);
+    track->receiveFetchObjectHeader(this, requestId, streamId, header);
 }
 
 void MoqSession::onFetchObjectStatus(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header)
@@ -1773,7 +2121,7 @@ void MoqSession::onFetchObjectStatus(uint64_t requestId, uint64_t streamId, cons
         trackFetchMap_.erase(it);
         return;
     }
-    track->onFetchObjectStatus(requestId, streamId, header);
+    track->receiveFetchObjectStatus(this, requestId, streamId, header);
 }
 
 void MoqSession::onFetchObjectPayload(uint64_t requestId,
@@ -1793,7 +2141,7 @@ void MoqSession::onFetchObjectPayload(uint64_t requestId,
         trackFetchMap_.erase(it);
         return;
     }
-    track->onFetchObjectPayload(requestId, streamId, objectHeader, payload, size, objectComplete, streamEof);
+    track->receiveFetchObjectPayload(this, requestId, streamId, objectHeader, payload, size, objectComplete, streamEof);
 }
 
 void MoqSession::onFetchStreamEnd(uint64_t requestId, uint64_t streamId)
@@ -1809,7 +2157,7 @@ void MoqSession::onFetchStreamEnd(uint64_t requestId, uint64_t streamId)
         trackFetchMap_.erase(it);
         return;
     }
-    track->onFetchStreamEnd(requestId, streamId);
+    track->receiveFetchStreamEnd(this, requestId, streamId);
 }
 
 bool MoqSession::relayFetchStreamBegin(uint64_t requestId)
@@ -1837,10 +2185,10 @@ bool MoqSession::relayFetchStreamEnd(uint64_t requestId)
     return hasConnection() && qService_->relayFetchStreamEnd(connId_, requestId) > 0;
 }
 
-void MoqSession::abortFetchStream(uint64_t requestId)
+void MoqSession::abortFetchStream(uint64_t requestId, ResetStreamErrorCode reason)
 {
     if (connectionAlive_)
-        qService_->relayFetchAbort(connId_, requestId);
+        qService_->relayFetchAbort(connId_, requestId, static_cast<uint64_t>(reason));
 }
 
 std::optional<SubgroupHeader> MoqSession::downstreamSubgroup(const std::string& name, SubgroupHeader subgroup)
@@ -1885,7 +2233,19 @@ int MoqSession::relayObjectPayload(const std::string& name,
 int MoqSession::relayEndOfStream(const std::string& name, const SubgroupHeader& subgroup)
 {
     const auto sink = downstreamSubgroup(name, subgroup);
-    return sink ? std::max<ssize_t>(0, qService_->relayEndOfStream(connId_, *sink)) : 0;
+    if (!sink)
+        return 0;
+    const auto sent = qService_->relayEndOfStream(connId_, *sink);
+    if (sink->deadline != moq::Clock::time_point::max()) {
+        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(sink->deadline - moq::Clock::now());
+        const auto expire = [group = *sink](MoqSession& session) {
+            if (session.hasConnection())
+                session.qService_->expireSubgroup(session.connId_, group);
+        };
+        if (delay.count() <= 0 || !scheduleOnReactor(delay, expire))
+            expire(*this);
+    }
+    return std::max<ssize_t>(0, sent);
 }
 
 int MoqSession::relayDatagram(const std::string& fullTrackName, const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
@@ -1921,6 +2281,13 @@ void MoqSession::clearMediaObs(TrackAlias alias, uint64_t requestId)
         return;
     if (connectionAlive_)
         qService_->unbindInboundAlias(connId_, alias.value, it->second.publication);
+    if (connectionAlive_) {
+        auto stream = requestStreams_.find(requestId);
+        if (stream != requestStreams_.end()) {
+            qService_->closeStream(connId_, stream->second.id);
+            forgetNative(requestId);
+        }
+    }
     trackMap_.erase(it);
 }
 
@@ -1928,6 +2295,7 @@ void MoqSession::clearSubContext(const std::string& fullTrackName, uint64_t requ
 {
     MOQ_LOG_INFO("{}[clearSubContext] fullTrackName:{} requestId:{}", logPreffix_, fullTrackName, requestId);
 
+    forgetNative(requestId);
     // Clear subNodeMap.
     auto subIt = subNodeMap_.find(requestId);
     if (subIt != subNodeMap_.end()) {
@@ -1954,7 +2322,7 @@ void MoqSession::setFetchContext(uint64_t requestId, const FullTrackName& fullTr
     MOQ_LOG_INFO("{}[setFetchContext] requestId:{} ftn:{}", logPreffix_, requestId, fullTrackName.describe());
 }
 
-bool MoqSession::bindFetchTrack(uint64_t requestId, std::weak_ptr<MediaCallback> track)
+bool MoqSession::bindFetchTrack(uint64_t requestId, std::weak_ptr<Track> track)
 {
     if (fetchNodeMap_.find(requestId) == fetchNodeMap_.end() || track.expired()) {
         return false;
@@ -1966,10 +2334,18 @@ bool MoqSession::bindFetchTrack(uint64_t requestId, std::weak_ptr<MediaCallback>
 
 void MoqSession::clearFetchContext(uint64_t requestId)
 {
+    if (hasConnection() && trackFetchMap_.count(requestId))
+        qService_->setFetchDescending(connId_, requestId, false);
     trackFetchMap_.erase(requestId);
     auto it = fetchNodeMap_.find(requestId);
     if (it == fetchNodeMap_.end()) {
         return;
+    }
+    if (auto request = requestStreams_.find(requestId); request != requestStreams_.end() && !subNodeMap_.count(requestId)) {
+        const auto stream = request->second.id;
+        forgetNative(requestId);
+        if (hasConnection() && qService_->sendStream(connId_, stream, nullptr, 0, true) < 0)
+            qService_->closeStream(connId_, stream);
     }
     MOQ_LOG_INFO("{}[clearFetchContext] requestId:{} ftn:{}", logPreffix_, requestId, it->second.describe());
     fetchNodeMap_.erase(it);

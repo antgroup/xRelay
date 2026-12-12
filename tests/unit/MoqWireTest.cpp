@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "MoqWire.h"
 #include <gtest/gtest.h>
+#include <random>
 
 namespace moq {
 namespace {
@@ -87,6 +88,25 @@ namespace {
         }
     }
 
+    TEST(MoqWire, TokenCacheValidatesAliasesAndChargesOnlyRegisteredValues)
+    {
+        AuthTokenCache cache;
+        const std::string use{2, 7}, retire{0, 7}, literal{3, 1, 'a'}, reg{1, 7, 1, 'a'};
+        EXPECT_EQ(ErrorCode::PROTOCOL_VIOLATION, cache.process({use}, true));
+        EXPECT_EQ(ErrorCode::PROTOCOL_VIOLATION, cache.process({retire}, true));
+        EXPECT_EQ(ErrorCode::KEY_VALUE_FORMATTING_ERROR, cache.process({std::string{1, 7}}, false));
+        EXPECT_EQ(ErrorCode::KEY_VALUE_FORMATTING_ERROR, cache.process({std::string{2, 7, 0}}, false));
+        EXPECT_EQ(ErrorCode::NO_ERROR, cache.process({reg}, true));
+        EXPECT_EQ(ErrorCode::DUPLICATE_AUTH_TOKEN_ALIAS, cache.process({reg}, false));
+        EXPECT_EQ(ErrorCode::MALFORMED_AUTH_TOKEN, cache.process({literal, use}, false));
+        const auto full = std::string{1, 8, 1} + std::string(AuthTokenCache::capacity - 16, 'x');
+        EXPECT_EQ(ErrorCode::NO_ERROR, cache.process({full}, true));
+        EXPECT_EQ(ErrorCode::UNKNOWN_AUTH_TOKEN_ALIAS, cache.process({std::string{2, 8}}, false));
+        EXPECT_EQ(ErrorCode::AUTH_TOKEN_CACHE_OVERFLOW, cache.process({full}, false));
+        EXPECT_EQ(ErrorCode::NO_ERROR, cache.process({retire, full}, false));
+        EXPECT_EQ(ErrorCode::UNKNOWN_AUTH_TOKEN_ALIAS, cache.process({use}, false));
+    }
+
     TEST(MoqWire, SetupHasNoCountAndUsesAbsoluteTypeParity)
     {
         expectFrame({Type::SETUP, moq::Setup{}}, {0xaf, 0, 0, 0});
@@ -124,6 +144,152 @@ namespace {
         expectFrame({Type::REQUEST_UPDATE, Update{7, {{P::FORWARD, uint64_t{0}}}}}, {2, 0, 4, 7, 1, 0x10, 0});
     }
 
+    TEST(MoqWire, PublishLargestIsPresentOnlyWhenAdvertised)
+    {
+        Publish publish;
+        publish.requestId = 2;
+        publish.alias = 3;
+        expectFrame({Type::PUBLISH, publish}, {0x1d, 0, 5, 2, 0, 0, 3, 0});
+        publish.parameters.push_back({P::LARGEST_OBJECT, AbsoluteLocation{64, 257}});
+        expectFrame({Type::PUBLISH, publish}, {0x1d, 0, 9, 2, 0, 0, 3, 1, 9, 64, 0x81, 1});
+    }
+
+    TEST(MoqWire, DatagramFlagsAndProperties)
+    {
+        DatagramObjectHeader header{};
+        const Bytes wire{0x0f, 0x80, 0x80, 99, 5, 2, 7, 1, 1, 'a', 42};
+        ASSERT_EQ(decodeDatagram(wire.data(), wire.size(), header), wire.size() - 1);
+        EXPECT_EQ(header.trackAlias.value, 128u);
+        EXPECT_EQ(header.groupId, 99u);
+        EXPECT_EQ(header.objectId, 0u);
+        EXPECT_FALSE(header.priority.has_value());
+        EXPECT_TRUE(header.endOfGroup);
+        ASSERT_EQ(header.properties.size(), 2u);
+        EXPECT_EQ(header.properties.back().type, 3u);
+        Bytes out(wire.size());
+        for (size_t n = 0; n < wire.size(); ++n)
+            EXPECT_EQ(encodeDatagram(out.data(), n, header, &wire.back(), 1), 0u);
+        ASSERT_EQ(encodeDatagram(out.data(), out.size(), header, &wire.back(), 1), wire.size());
+        EXPECT_EQ(out, wire);
+        for (const auto& bad : std::vector<Bytes>{
+                 {0x10}, {0x40}, {0x22, 1, 2, 3, 4, 3}, {0x0d, 1, 2, 0}, {0x2c, 1, 2, 3, 1}, {0x2d, 1, 2, 2, 2, 1, 3}, {0x0d, 1, 2, 2, 1}}) {
+            EXPECT_EQ(decodeDatagram(bad.data(), bad.size(), header), 0u);
+        }
+    }
+
+    TEST(MoqWire, SubgroupHeaderAndObjectUseVi64)
+    {
+        SubgroupHeader subgroup{0x35, 128, 99, 256, std::nullopt};
+        Bytes out(256);
+        ASSERT_EQ(encodeSubgroup(out.data(), out.size(), subgroup), 6u);
+        EXPECT_EQ(Bytes(out.begin(), out.begin() + 6), (Bytes{0x35, 0x80, 0x80, 99, 0x81, 0}));
+        SubgroupObjectHeader object{};
+        object.objectIdDelta = 128;
+        object.properties = {{1, std::string(128, 'a')}};
+        object.payloadLength = 256;
+        const size_t size = encodeObjectHeader(out.data(), out.size(), subgroup, object);
+        ASSERT_EQ(size, 137u);
+        EXPECT_EQ(Bytes(out.begin(), out.begin() + 7), (Bytes{0x80, 0x80, 0x80, 131, 1, 0x80, 0x80}));
+        EXPECT_EQ(out[size - 2], 0x81);
+        EXPECT_EQ(out[size - 1], 0);
+        for (size_t n = 0; n < size; ++n)
+            EXPECT_EQ(encodeObjectHeader(out.data(), n, subgroup, object), 0u);
+    }
+
+    TEST(MoqWire, RangeFiltersCombineSetsAndReplaceOnlyTheSelectedRule)
+    {
+        Filters filters;
+        const Properties track{{14, uint64_t{9}}}, object{{4, uint64_t{8}}}, none;
+        ASSERT_TRUE(applyRangeFilters({{P::SUBGROUP_FILTER, std::string{0, 3, 2, 5, 5}},
+                                       {P::OBJECTID_FILTER, std::string{0, 7}},
+                                       {P::PRIORITY_FILTER, std::string{0, 9, 0}},
+                                       {P::OBJECT_PROPERTY_FILTER, std::string{1, 4, 8, 0}},
+                                       {P::TRACK_PROPERTY_FILTER, std::string{1, 14, 9, 0}}},
+                                      filters));
+        ASSERT_TRUE(filters);
+        EXPECT_TRUE(filters->matches(track, &none, 5, 7, 9));
+        EXPECT_TRUE(filters->matches(track, &none, 10, 20, 9));
+        EXPECT_FALSE(filters->matches(track, &none, 6, 9, 9));
+        EXPECT_FALSE(filters->matches(track, &none, 4, 6, 9));
+        EXPECT_FALSE(filters->matches(track, &none, 4, 7, 8));
+        EXPECT_TRUE(filters->matches(track, &object, std::nullopt, 0, 1));
+        EXPECT_FALSE(filters->matches(none, &object, std::nullopt, 0, 1));
+        const auto original = filters;
+        ASSERT_TRUE(applyRangeFilters({{P::OBJECTID_FILTER, std::string{0, 2, 0}}, {P::PRIORITY_FILTER, std::string{}}}, filters, true));
+        EXPECT_TRUE(filters->matches(track, &none, 4, 2, 99));
+        EXPECT_FALSE(filters->matches(track, &none, 4, 7, 9));
+        EXPECT_TRUE(original->matches(track, &none, 4, 7, 9));
+    }
+
+    TEST(MoqWire, InvalidFilterUpdatesLeavePriorSelectionIntact)
+    {
+        Filters filters;
+        ASSERT_TRUE(applyRangeFilters({{P::OBJECTID_FILTER, std::string(129, 0)}}, filters));
+        auto old = filters;
+        EXPECT_FALSE(applyRangeFilters({{P::SUBGROUP_FILTER, std::string{1, 0}}}, filters, true));
+        EXPECT_FALSE(applyRangeFilters({{P::OBJECTID_FILTER, std::string{0, 3}}, {P::OBJECTID_FILTER, std::string{0, 4}}}, filters, true));
+        EXPECT_FALSE(applyRangeFilters({{P::OBJECT_PROPERTY_FILTER, std::string{1, 3, 9}}}, filters, true));
+        EXPECT_FALSE(applyRangeFilters({{P::PRIORITY_FILTER, std::string{1, char(0x81), 0}}}, filters, true));
+        std::string overflow(10, char(0xff));
+        overflow[0] = 0;
+        overflow.push_back(1);
+        EXPECT_FALSE(applyRangeFilters({{P::OBJECTID_FILTER, overflow}}, filters, true));
+        EXPECT_EQ(old, filters);
+        ASSERT_TRUE(applyRangeFilters({{P::OBJECTID_FILTER, std::string{}}}, filters, true));
+        EXPECT_FALSE(filters);
+    }
+
+    TEST(MoqWire, DescendingFetchRejectsUnderflowWithoutAdvancing)
+    {
+        FetchDecoder decoder;
+        decoder.descending = true;
+        FetchObjectHeader header;
+        ErrorCode error{};
+        const Bytes first{0x1c, 3, 4, 10, 0};
+        ASSERT_EQ(decoder.decode(first.data(), first.size(), header, error), first.size());
+        const Bytes bad{0x0c, 3, 2, 0};
+        EXPECT_EQ(decoder.decode(bad.data(), bad.size(), header, error), 0u);
+        EXPECT_EQ(error, ErrorCode::PROTOCOL_VIOLATION);
+        EXPECT_EQ(header.groupId, 3u);
+        const Bytes last{0x0c, 2, 1, 0};
+        ASSERT_EQ(decoder.decode(last.data(), last.size(), header, error), last.size());
+        EXPECT_EQ(header.groupId, 0u);
+        EXPECT_EQ(header.objectId, 1u);
+    }
+
+    TEST(MoqWire, FetchDeltasCommitOnlyOnCompleteHeader)
+    {
+        FetchDecoder decoder;
+        FetchObjectHeader header;
+        ErrorCode error{};
+        const Bytes first{0x3f, 7, 2, 4, 100, 2, 0xe, 1, 0};
+        for (size_t i = 0; i < first.size(); ++i) {
+            EXPECT_EQ(decoder.decode(first.data(), i, header, error), 0u);
+            EXPECT_EQ(error, ErrorCode::PARSE_UNDERFLOW);
+            EXPECT_FALSE(decoder.haveLocation);
+        }
+        ASSERT_EQ(decoder.decode(first.data(), first.size(), header, error), first.size());
+        EXPECT_EQ(header.wireHeader, first);
+        const Bytes next{2, 5};
+        ASSERT_EQ(decoder.decode(next.data(), next.size(), header, error), 2u);
+        EXPECT_EQ(header.groupId, 7u);
+        EXPECT_EQ(header.objectId, 5u);
+        EXPECT_EQ(header.subGroupId, 3u);
+        EXPECT_EQ(header.priority, 100);
+        EXPECT_EQ(header.payloadLength, 5u);
+        const Bytes range{0x80, 0x8c, 0, 2};
+        ASSERT_EQ(decoder.decode(range.data(), range.size(), header, error), range.size());
+        EXPECT_EQ(header.groupId, 8u);
+        EXPECT_EQ(header.objectId, 2u);
+        EXPECT_EQ(header.payloadLength, 0u);
+        EXPECT_EQ(header.wireHeader, range);
+        for (const Bytes invalid : {Bytes{0, 0}, Bytes{0x0c, 0, 0, 0}, Bytes{0x1d, 0, 0, 0, 0}, Bytes{0x80, 0x80}}) {
+            FetchDecoder fresh;
+            EXPECT_EQ(fresh.decode(invalid.data(), invalid.size(), header, error), 0u);
+            EXPECT_EQ(error, ErrorCode::PROTOCOL_VIOLATION);
+        }
+    }
+
     TEST(MoqWire, NamespacePrefixesAndSuffixes)
     {
         const TrackNamespace ns({"a"});
@@ -132,6 +298,8 @@ namespace {
         }
         expectFrame({Type::NAMESPACE, ns}, {8, 0, 3, 1, 1, 'a'});
         expectFrame({Type::NAMESPACE_DONE, TrackNamespace{}}, {0xe, 0, 1, 0});
+        expectFrame({Type::NAMESPACE_DONE, ns}, {0xe, 0, 3, 1, 1, 'a'});
+        expectInvalid({0xe, 0, 4, 1, 1, 'a', 0});
         expectFrame({Type::PUBLISH_SKIPPED, FullTrackName{ns, "t"}}, {0xf, 0, 5, 1, 1, 'a', 1, 't'});
         expectFrame({Type::REQUEST_UPDATE, Update{4, {{P::TRACK_NAMESPACE_PREFIX, ns}}}}, {2, 0, 6, 4, 1, 0x34, 1, 1, 'a'});
     }
@@ -179,6 +347,14 @@ namespace {
         expectInvalid({8, 0, 2, 1, 0});
         expectInvalid({8, 0, 1, 33});
         expectInvalid({0x18, 0, 4, 0, 0, 0, 1});
+    }
+
+    TEST(MoqWire, RequestUpdateRejectsInvalidForwardAndTruncatedPriority)
+    {
+        expectInvalid({2, 0, 4, 7, 1, 0x10, 2});
+        expectInvalid({2, 0, 3, 7, 1, 0x20});
+        Bytes out(32);
+        EXPECT_EQ(encodeMessage(out.data(), out.size(), {Type::REQUEST_UPDATE, Update{7, {{P::FORWARD, uint64_t{2}}}}}), 0u);
     }
 
     TEST(MoqWire, EnforcesParameterScopeAndRepeatability)
@@ -244,6 +420,28 @@ namespace {
         };
         EXPECT_EQ(stream.process(frames.data(), frames.size(), false, stop), MessageDecoder::Result::Stopped);
         EXPECT_EQ(count, 1u);
+    }
+
+    TEST(MoqWire, RandomizedFramingCorpusTerminatesWithinInputBound)
+    {
+        std::mt19937 random(0x52454c41);
+        for (size_t sample = 0; sample < 4096; ++sample) {
+            MessageDecoder parser;
+            Bytes bytes(3 + random() % 253);
+            for (auto& byte : bytes)
+                byte = static_cast<uint8_t>(random());
+            // Mix arbitrary framing with complete bounded payloads to exercise
+            // actual message decoders as well as early framing rejection.
+            if (sample % 2 == 0) {
+                bytes[0] = static_cast<uint8_t>(random() % 32);
+                bytes[1] = 0;
+                bytes[2] = static_cast<uint8_t>(bytes.size() - 3);
+            }
+            size_t completed = 0;
+            const auto result = parser.process(bytes.data(), bytes.size(), true, [&](const Message&, size_t) { return ++completed <= bytes.size(); });
+            EXPECT_NE(result, MessageDecoder::Result::Stopped);
+            EXPECT_LE(completed, bytes.size());
+        }
     }
 
     TEST(MoqWire, EnforcesNameAndMessageLimits)

@@ -331,7 +331,18 @@ public:
     {
         xqc_h3_callbacks_t h3{};
         xqc_webtransport_session_callbacks_t session{};
-        session.webtransport_will_create_session_notify = [](xqc_wt_session_t*, xqc_http_headers_t*, xqc_http_headers_t*, void*) { return 1; };
+        session.webtransport_will_create_session_notify = [](xqc_wt_session_t*, xqc_http_headers_t* offer, xqc_http_headers_t* response, void*) {
+            const char* protocols[] = {kMoqAlpn};
+            const char* selected = nullptr;
+            if (xqc_wt_select_application_protocol(offer, protocols, 1, &selected) != 1)
+                return 0;
+            static char status[] = ":status", ok[] = "200", key[] = "wt-protocol", value[] = "\"moqt-22\"";
+            static xqc_http_header_t fields[] = {{{status, sizeof(status) - 1}, {ok, sizeof(ok) - 1}},
+                                                 {{key, sizeof(key) - 1}, {value, sizeof(value) - 1}}};
+            response->headers = fields;
+            response->count = 2;
+            return 1;
+        };
         session.webtransport_session_create_notify = wtSessionCreated;
         session.webtransport_session_close_notify = wtSessionClosed;
 

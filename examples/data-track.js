@@ -59,7 +59,7 @@ async function main() {
   process.on("SIGTERM", stop);
   try {
     await client.connect(url.href, options);
-    await client.subscribeNamespace(peerNamespace);
+    await client.subscribeTracks(peerNamespace);
     await client.publish(track, alias);
     console.log(`Publishing demo/${role}/data and following ${peerNamespace.join("/")}/data`);
     for (let group = 1n; !stopping && client.state === "READY"; group++) {

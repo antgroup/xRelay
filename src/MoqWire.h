@@ -2,6 +2,8 @@
 #pragma once
 
 #include "MoqMessageDef.h"
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -77,29 +79,51 @@ enum class RequestErrorCode : uint64_t {
     INVALID_FILTER = 0x36,
 };
 
-// On the wire, each list starts its own delta sequence. Keep absolute types
-// and own all bytes so that decoded messages can cross the QService queue.
-struct KeyValue
-{
-    uint64_t type;
-    std::variant<uint64_t, std::string> value;
-};
-using Properties = std::vector<KeyValue>;
-
-struct LocationFilter
-{
-    enum class Kind : uint64_t { None, RelativeStart, AbsoluteStart, GroupEnd, AbsoluteRange, NextObject };
-    Kind kind = Kind::None;
-    AbsoluteLocation start;
-    AbsoluteLocation end;
-};
-
 struct Parameter
 {
     ParameterType type;
     std::variant<uint64_t, std::string, AbsoluteLocation, LocationFilter, TrackNamespace> value;
 };
 using Parameters = std::vector<Parameter>;
+
+class AuthTokenCache {
+public:
+    static constexpr uint64_t capacity = 16384;
+    ErrorCode process(const std::vector<std::string_view>& tokens, bool setup);
+
+private:
+    using Token = std::pair<uint64_t, std::string>;
+    std::unordered_map<uint64_t, Token> aliases_;
+    size_t used_ = 0;
+};
+
+constexpr uint64_t kMaxFilterRanges = 64;
+constexpr bool isRangeFilter(ParameterType type)
+{
+    return type >= ParameterType::SUBGROUP_FILTER && type <= ParameterType::TRACK_PROPERTY_FILTER;
+}
+
+struct RangeFilters
+{
+    struct Rule
+    {
+        ParameterType type;
+        uint8_t set;
+        uint64_t property = 0;
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    };
+    std::vector<Rule> rules;
+
+    bool matches(const Properties& track,
+                 const Properties* object = nullptr,
+                 std::optional<uint64_t> subgroup = {},
+                 uint64_t objectId = 0,
+                 uint64_t priority = 128) const;
+};
+bool applyRangeFilters(const Parameters& parameters, Filters& filters, bool update = false);
+
+enum class FillResult { Ok, InvalidFilter, Malformed };
+FillResult decodeFill(const std::string& bytes, Filters inherited, Fill& fill);
 
 struct Setup
 {
@@ -188,6 +212,23 @@ struct Message
         body;
 };
 
+size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header);
+size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
+struct FetchDecoder
+{
+    // Commit delta state only after receiving the entire header.
+    bool descending = false;
+    bool haveLocation = false;
+    bool havePriority = false;
+    bool haveSubgroup = false;
+    size_t decode(const uint8_t* data, size_t size, FetchObjectHeader& previous, ErrorCode& error);
+};
+
+bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLocation>& previous, bool descending);
+size_t decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error);
+size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
+size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header);
+
 // Return the number of bytes written, or zero for invalid input or insufficient space.
 size_t encodeMessage(uint8_t* data, size_t capacity, const Message& message);
 
@@ -201,6 +242,10 @@ class MessageDecoder {
 public:
     enum class Result { NeedInput, Stopped, ProtocolViolation };
 
+    bool pending() const
+    {
+        return !partial_.empty();
+    }
     template <class OnMessage>
     Result process(const uint8_t* data, size_t size, bool fin, OnMessage&& onMessage)
     {

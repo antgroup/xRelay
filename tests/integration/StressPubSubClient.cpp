@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Public-xquic MoQ draft-14 end-to-end test. Payloads are synthetic, not encoded media.
+// Public-xquic MoQ draft-22 end-to-end test. Payloads are synthetic, not encoded media.
 #include "MoqMessage.h"
 #include "MoqUtil.h"
-#include "QuicUtil.h"
+#include "MoqWire.h"
+#include "QServerDef.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
@@ -18,7 +19,6 @@
 #include <xquic/xquic.h>
 
 namespace {
-constexpr uint64_t kVersion = 0xff00000e;
 constexpr std::array<size_t, 3> kSizes{80, 1000, 256};
 constexpr std::array<const char*, 3> kNames{"audio", "video", "data"};
 constexpr std::array<uint8_t, 8> kDatagramPayload{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
@@ -40,6 +40,7 @@ struct Stream
     xqc_wt_bidistream_t* wtBidi = nullptr;
     xqc_wt_unistream_t* wtUni = nullptr;
     bool control = false;
+    std::optional<uint64_t> requestId;
     bool finish = false;
     size_t written = 0;
     std::vector<uint8_t> outgoing, incoming;
@@ -62,8 +63,7 @@ struct Client
     std::unordered_map<xqc_wt_unistream_t*, Stream*> wtIncoming;
     Stream* control = nullptr;
     std::vector<std::unique_ptr<Stream>> streams;
-    MoqMsgWriter writer;
-    MoqMsgParser parser;
+    std::map<uint64_t, Stream*> requests;
     bool setup = false;
     bool stopping = false;
     bool lifecycle = false;
@@ -77,11 +77,7 @@ struct Client
     bool datagramReceived = false;
     std::array<bool, 3> ready{};
     std::array<uint64_t, 3> aliases{}, received{};
-    explicit Client(bool pub, bool wt) : publisher(pub), webTransport(wt)
-    {
-        writer.setVersion(kVersion);
-        parser.setVersion(kVersion);
-    }
+    explicit Client(bool pub, bool wt) : publisher(pub), webTransport(wt) {}
     ~Client()
     {
         stopping = true;
@@ -145,84 +141,95 @@ struct Client
         return 0;
     }
 
-    void sendControl(const uint8_t* bytes, int length, ErrorCode code)
+    void sendFrame(Stream* stream, const moq::Message& message, bool fin = false)
     {
-        if (length <= 0 || code != ErrorCode::NO_ERROR) {
+        uint8_t bytes[8192];
+        auto n = moq::encodeMessage(bytes, sizeof(bytes), message);
+        if (!n || !stream) {
             fail("control encode");
             return;
         }
-        control->outgoing.insert(control->outgoing.end(), bytes, bytes + length);
-        flush(control);
+        stream->outgoing.insert(stream->outgoing.end(), bytes, bytes + n);
+        stream->finish = fin;
+        if (flush(stream) < 0)
+            fail("control write");
     }
+
+    void startRequest(uint64_t id, const moq::Message& message)
+    {
+        auto* stream = openStream(true);
+        stream->requestId = id;
+        requests[id] = stream;
+        sendFrame(stream, message);
+    }
+
     void receiveControl(Stream* stream)
     {
         auto& bytes = stream->incoming;
+        using Type = moq::Type;
         while (!bytes.empty()) {
-            uint64_t type = 0, length = 0;
-            int prefix = QuicUtil::readVint(bytes.data(), bytes.data() + bytes.size(), &type);
-            if (!prefix || bytes.size() < static_cast<size_t>(prefix + 2))
+            moq::Message frame;
+            size_t n = 0;
+            const auto code = moq::decodeMessage(bytes.data(), bytes.size(), frame, n);
+            if (code == ErrorCode::PARSE_UNDERFLOW)
                 return;
-            prefix += QuicUtil::readVarintLength(bytes.data() + prefix, &length);
-            if (bytes.size() < prefix + length)
-                return;
-            const uint8_t* payload = bytes.data() + prefix;
-            ErrorCode code = ErrorCode::NO_ERROR;
-            int parsed = 0;
-            if (type == static_cast<uint64_t>(MoqMsgType::SERVER_SETUP)) {
-                if (setup)
-                    fail("duplicate SERVER_SETUP");
-                ServerSetup reply;
-                parsed = parser.parseServerSetup(payload, length, reply, code);
-                setup = reply.selectedVersion == kVersion;
-                if (!setup)
-                    fail("negotiated version");
-            }
-            else if (fetching && publisher && type == static_cast<uint64_t>(MoqMsgType::FETCH)) {
-                Fetch message{};
-                parsed = parser.parseFetch(payload, length, message, code);
-                fetchRequests.push_back(message.requestId);
-            }
-            else if (fetching && publisher && type == static_cast<uint64_t>(MoqMsgType::FETCH_CANCEL)) {
-                FetchCancel message{};
-                parsed = parser.parseFetchCancel(payload, length, message, code);
-                fetchCancels.push_back(message.requestId);
-            }
-            else if (fetching && !publisher && type == static_cast<uint64_t>(MoqMsgType::FETCH_OK)) {
-                FetchOk message{};
-                parsed = parser.parseFetchOk(payload, length, message, code);
-                fetchOks.push_back(message.requestId);
-            }
-            else if (lifecycle && type == static_cast<uint64_t>(MoqMsgType::PUBLISH_DONE)) {
-                PublishDone message{};
-                parsed = parser.parsePublishDone(payload, length, message, code);
-                done.push_back(message);
-            }
-            else if (type == static_cast<uint64_t>(MoqMsgType::PUBLISH_OK) && publisher) {
-                PublishOk reply{};
-                parsed = parser.parsePublishOk(payload, length, reply, code);
-                if (reply.requestId % 2 || reply.requestId / 2 >= 3)
-                    fail("publish request ID");
-                else
-                    ready[reply.requestId / 2] = true;
-            }
-            else if (type == static_cast<uint64_t>(MoqMsgType::SUBSCRIBE_OK) && !publisher) {
-                SubscribeOk reply{};
-                parsed = parser.parseSubscribeOk(payload, length, reply, code);
-                if (reply.requestId % 2 || reply.requestId / 2 >= 3)
-                    fail("subscribe request ID");
-                else {
-                    ready[reply.requestId / 2] = true;
-                    aliases[reply.requestId / 2] = reply.trackAlias.value;
-                }
-            }
-            else {
-                fail("unexpected control response");
-                return;
-            }
-            if (parsed != static_cast<int>(length) || code != ErrorCode::NO_ERROR)
+            if (code != ErrorCode::NO_ERROR || !n) {
                 fail("control parse");
-            bytes.erase(bytes.begin(), bytes.begin() + prefix + length);
+                return;
+            }
+            if (frame.type == Type::SETUP && !setup && !stream->requestId) {
+                setup = true;
+            }
+            else if (fetching && publisher && frame.type == Type::FETCH) {
+                const auto id = std::get<moq::TrackRequest>(frame.body).requestId;
+                stream->requestId = id;
+                requests[id] = stream;
+                fetchRequests.push_back(id);
+            }
+            else if (!stream->requestId) {
+                fail("missing request stream");
+            }
+            else if (fetching && !publisher && frame.type == Type::FETCH_OK) {
+                fetchOks.push_back(*stream->requestId);
+            }
+            else if (lifecycle && frame.type == Type::PUBLISH_DONE) {
+                const auto& wire = std::get<moq::PublishDone>(frame.body);
+                PublishDone reply{};
+                reply.requestId = *stream->requestId;
+                reply.streamCount = wire.streamCount;
+                reply.statusCode = static_cast<PublishDoneStatusCode>(wire.status);
+                done.push_back(reply);
+            }
+            else if ((publisher && frame.type == Type::REQUEST_OK) || (!publisher && frame.type == Type::SUBSCRIBE_OK)) {
+                const auto track = *stream->requestId / 2;
+                if (track >= ready.size() || ready[track]) {
+                    fail("unexpected request ID");
+                    return;
+                }
+                ready[track] = true;
+                if (!publisher)
+                    aliases[track] = std::get<moq::SubscribeOk>(frame.body).alias.value;
+            }
+            else
+                fail("unexpected control response");
+            bytes.erase(bytes.begin(), bytes.begin() + n);
         }
+    }
+    void receive(Stream* stream, bool fin)
+    {
+        if (!stream->control && !stream->incoming.empty()) {
+            uint64_t type;
+            if (!moq::readVi64(stream->incoming.data(), stream->incoming.size(), type)) {
+                if (fin)
+                    fail("truncated stream type");
+                return;
+            }
+            stream->control = type == static_cast<uint64_t>(moq::Type::SETUP);
+        }
+        if (stream->control)
+            receiveControl(stream);
+        else if (fin)
+            receiveMedia(stream);
     }
     void receiveMedia(Stream* stream)
     {
@@ -233,19 +240,18 @@ struct Client
         }
         uint64_t type = 0;
         int offset = 0;
-        int typeSize = QuicUtil::readVint(bytes.data() + offset, bytes.data() + bytes.size(), &type);
+        int typeSize = moq::readVi64(bytes.data() + offset, bytes.size() - offset, type);
         if (!typeSize) {
             fail("empty media stream");
             return;
         }
         offset += typeSize;
-        if (!MoqUtil::isValidSubgroupType(kVersion, type)) {
+        if (!MoqUtil::isValidSubgroupType(type)) {
             fail("unexpected media stream type");
             return;
         }
         MoqMsgParser mediaParser;
-        mediaParser.setVersion(kVersion);
-        auto options = MoqUtil::getSubgroupOptions(kVersion, static_cast<StreamType>(type));
+        auto options = MoqUtil::getSubgroupOptions(static_cast<StreamType>(type));
         ErrorCode code = ErrorCode::NO_ERROR;
         SubgroupHeader header{};
         int count = mediaParser.parseSubgroupHeader(bytes.data() + offset, bytes.size() - offset, header, options, code);
@@ -296,15 +302,19 @@ struct Client
         if (user)
             return 0;
         auto* client = static_cast<Client*>(xqc_get_conn_user_data_by_stream(handle));
-        Stream* stream = client->makeStream(false);
+        Stream* stream = client->makeStream(xqc_stream_get_direction(handle) == XQC_STREAM_BIDI);
         stream->handle = handle;
         xqc_stream_set_user_data(handle, stream);
         return 0;
     }
     static int streamClosed(xqc_stream_t*, void* user)
     {
-        if (user)
-            static_cast<Stream*>(user)->handle = nullptr;
+        if (user) {
+            auto* s = static_cast<Stream*>(user);
+            if (s->requestId && s->client->fetching && s->client->publisher && (*s->requestId & 1))
+                s->client->fetchCancels.push_back(*s->requestId);
+            s->handle = nullptr;
+        }
         return 0;
     }
     static int streamWrite(xqc_stream_t*, void* user)
@@ -328,6 +338,8 @@ struct Client
                 stream->client->fetchReset = true;
                 break;
             }
+            if (count == -XQC_ESTREAM_RESET && stream->client->fetching && stream->requestId)
+                break;
             if (count < 0) {
                 fail("stream receive");
                 return -1;
@@ -337,10 +349,7 @@ struct Client
                 fail("receive bound");
                 return -1;
             }
-            if (stream->control)
-                stream->client->receiveControl(stream);
-            else if (fin)
-                stream->client->receiveMedia(stream);
+            stream->client->receive(stream, fin);
         } while (!fin);
         return 0;
     }
@@ -365,18 +374,14 @@ struct Client
         auto* client = static_cast<Client*>(user);
         if (client->control)
             return;
-        client->control = client->openStream(true);
-        ClientSetup setup;
-        setup.supportedVersions = {kVersion};
-        uint8_t buffer[256];
-        ErrorCode code = ErrorCode::NO_ERROR;
-        int length = client->writer.writeClientSetup(buffer, sizeof(buffer), setup, code);
-        client->sendControl(buffer, length, code);
+        client->control = client->openStream(false);
+        client->sendFrame(client->control, {moq::Type::SETUP, moq::Setup{}});
     }
     static void wtHandshake(xqc_h3_conn_t* h3, void* user)
     {
         auto* client = static_cast<Client*>(user);
-        client->wtSession = xqc_wt_client_open_session(h3, "localhost", "/moq", "https://localhost", nullptr);
+        const char* protocols[] = {kMoqAlpn};
+        client->wtSession = xqc_wt_client_open_session_with_headers(h3, "localhost", "/moq", "https://localhost", protocols, 1, nullptr);
         if (!client->wtSession)
             fail("WT CONNECT creation");
     }
@@ -384,7 +389,8 @@ struct Client
     static int wtSessionCreated(xqc_wt_session_t* session, xqc_http_headers_t*, const xqc_cid_t*, void* user)
     {
         auto* client = static_cast<Client*>(user);
-        if (xqc_wt_session_get_response_status(session) != 200) {
+        const auto* protocol = xqc_wt_session_get_application_protocol(session);
+        if (xqc_wt_session_get_response_status(session) != 200 || !protocol || std::string(protocol) != kMoqAlpn) {
             fail("WT CONNECT rejected");
             return -1;
         }
@@ -439,9 +445,7 @@ struct Client
             fail("WT receive bound");
             return -1;
         }
-        if (xqc_wt_unistream_get_recv_fin(handle)) {
-            client->receiveMedia(stream);
-        }
+        client->receive(stream, xqc_wt_unistream_get_recv_fin(handle));
         return XQC_OK;
     }
 
@@ -460,18 +464,10 @@ struct Client
     {
         auto* client = static_cast<Client*>(user);
         auto* bytes = static_cast<const uint8_t*>(data);
-        uint64_t type = 0;
-        const int prefix = length ? QuicUtil::readVint(bytes, bytes + length, &type) : 0;
-        if (prefix <= 0) {
-            fail("WT datagram type");
-            return;
-        }
         DatagramObjectHeader header{};
-        ErrorCode error = ErrorCode::NO_ERROR;
-        const int size = client->parser.parseDatagramObjectHeader(bytes + prefix, length - prefix, static_cast<DatagramType>(type), header, error);
-        if (client->publisher || size <= 0 || static_cast<size_t>(size) > length - prefix || error != ErrorCode::NO_ERROR ||
-            header.trackAlias.value != client->aliases[2] || header.groupId != 1 || header.objectId != 0 ||
-            !std::equal(bytes + prefix + size, bytes + length, kDatagramPayload.begin(), kDatagramPayload.end())) {
+        const auto size = moq::decodeDatagram(bytes, length, header);
+        if (client->publisher || !size || size > length || header.trackAlias.value != client->aliases[2] || header.groupId != 1 ||
+            header.objectId != 0 || !std::equal(bytes + size, bytes + length, kDatagramPayload.begin(), kDatagramPayload.end())) {
             fail("WT datagram identity or payload");
             return;
         }
@@ -485,7 +481,7 @@ struct Client
         header.groupId = 1;
         header.length = kDatagramPayload.size();
         uint8_t bytes[64];
-        const int length = writer.writeDatagramObject(bytes, sizeof(bytes), header, kDatagramPayload.data(), kDatagramPayload.size());
+        const int length = moq::encodeDatagram(bytes, sizeof(bytes), header, kDatagramPayload.data(), kDatagramPayload.size());
         if (length <= 0 || xqc_wt_session_datagram_send(wtSession, bytes, length, nullptr) < 0) {
             fail("WT datagram send");
         }
@@ -571,7 +567,7 @@ struct Client
         app.stream_cbs.stream_close_notify = streamClosed;
         app.stream_cbs.stream_read_notify = streamRead;
         app.stream_cbs.stream_write_notify = streamWrite;
-        if (xqc_engine_register_alpn(engine, "moq-00", 6, &app, nullptr))
+        if (xqc_engine_register_alpn(engine, kMoqAlpn, sizeof(kMoqAlpn) - 1, &app, nullptr))
             return false;
         if (webTransport && !initWebTransport())
             return false;
@@ -592,7 +588,7 @@ struct Client
             ssl.transport_parameter_data = resume->parameters.data();
             ssl.transport_parameter_data_len = resume->parameters.size();
         }
-        const auto* cid = xqc_connect(engine, &settings, nullptr, 0, "localhost", 0, &ssl, addressPtr, sizeof(peer), "moq-00", this);
+        const auto* cid = xqc_connect(engine, &settings, nullptr, 0, "localhost", 0, &ssl, addressPtr, sizeof(peer), kMoqAlpn, this);
         if (!cid)
             return false;
         clientCid = *cid;
@@ -634,25 +630,16 @@ struct Client
     {
         for (size_t track = first; track < end; ++track) {
             FullTrackName name{TrackNamespace({nameSpace}), base + "_" + kNames[track]};
-            uint8_t buffer[2048];
-            ErrorCode code = ErrorCode::NO_ERROR;
-            int length;
+            const auto id = track * 2;
             if (publisher) {
-                Publish message;
-                message.requestId = track * 2;
-                message.fullTrackName = name;
-                message.trackAlias = TrackAlias(track + 1);
-                length = writer.writePublish(buffer, sizeof(buffer), message, code);
+                moq::Publish message;
+                message.requestId = id;
+                message.name = name;
+                message.alias = TrackAlias(track + 1);
+                startRequest(id, {moq::Type::PUBLISH, message});
             }
-            else {
-                Subscribe message{};
-                message.requestId = track * 2;
-                message.fullTrackName = name;
-                message.groupOrder = GroupOrder::OldestFirst;
-                message.locType = LocationType::LargestObject;
-                length = writer.writeSubscribe(buffer, sizeof(buffer), message, code);
-            }
-            sendControl(buffer, length, code);
+            else
+                startRequest(id, {moq::Type::SUBSCRIBE, moq::TrackRequest{id, name, {}}});
         }
     }
 };
@@ -680,30 +667,17 @@ bool checkFetchCancel(const char* address, int port, const std::string& ns)
     pub.request(ns, "fetch", 0, 1);
     if (!wait("FETCH publisher ready", [&] { return pub.ready[0]; }))
         return false;
-    uint8_t buf[256];
-    ErrorCode code = ErrorCode::NO_ERROR;
     auto request = [&](uint64_t id) {
-        Fetch fetch{};
-        fetch.requestId = id;
-        fetch.standalone = FetchStandalone{{TrackNamespace({ns}), "fetch_audio"}, {1, 0}, {1, 9}};
-        int size = sub.writer.writeFetch(buf, sizeof(buf), fetch, code);
-        sub.sendControl(buf, size, code);
+        moq::LocationFilter filter{moq::LocationFilter::Kind::AbsoluteRange, {1, 0}, {1, 9}};
+        moq::TrackRequest message{id, {TrackNamespace({ns}), "fetch_audio"}, {{moq::ParameterType::LOCATION_FILTER, filter}}};
+        sub.startRequest(id, {moq::Type::FETCH, message});
     };
-    auto accept = [&](uint64_t id) {
-        FetchOk ok{};
-        ok.requestId = id;
-        ok.endLocation = {1, 1};
-        int size = pub.writer.writeFetchOk(buf, sizeof(buf), ok, code);
-        pub.sendControl(buf, size, code);
-    };
-    auto frame = [&](uint64_t id, uint8_t byte) {
-        int prefix = pub.writer.writeFetchHeader(buf, sizeof(buf), id);
-        FetchObjectHeader header{};
-        header.groupId = 1;
-        header.payloadLength = 2;
-        int size = pub.writer.writeFetchObjectHeader(buf + prefix, sizeof(buf) - prefix, header);
-        std::vector<uint8_t> bytes(buf, buf + prefix + size);
-        bytes.insert(bytes.end(), {byte, byte});
+    auto accept = [&](uint64_t id) { pub.sendFrame(pub.requests.at(id), {moq::Type::FETCH_OK, moq::FetchOk{0, {1, 1}, {}}}, true); };
+    auto frame = [](uint64_t id, uint8_t byte) {
+        std::vector<uint8_t> bytes(10);
+        bytes[0] = 5;
+        bytes.resize(1 + moq::writeVi64(bytes.data() + 1, 9, id));
+        bytes.insert(bytes.end(), {0x1c, 1, 0, 128, 2, byte, byte});
         return bytes;
     };
     request(0);
@@ -725,8 +699,8 @@ bool checkFetchCancel(const char* address, int port, const std::string& ns)
     for (const auto& stream : sub.streams)
         if (!stream->control && stream->incoming == partial)
             sub.cancelledFetch = stream.get();
-    int size = sub.writer.writeFetchCancel(buf, sizeof(buf), FetchCancel{0}, code);
-    sub.sendControl(buf, size, code);
+    if (xqc_stream_close(sub.requests.at(0)->handle) < 0)
+        return false;
     request(2);
     if (!wait("upstream cancellation and next FETCH",
               [&] { return pub.fetchCancels == std::vector<uint64_t>{oldId} && pub.fetchRequests.size() == 2; }))
@@ -762,12 +736,12 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     if (!wait("early subscriber ready", [&] { return early.ready[0]; }))
         return false;
 
-    SubgroupHeader header{static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(kVersion, SubgroupIDFormat::FirstObject, false, false)), TrackAlias(1),
-                          0, 0, 128};
+    SubgroupHeader header{static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(SubgroupIDFormat::FirstObject, false, false)), TrackAlias(1), 0, 0,
+                          128};
     uint8_t buf[128];
     auto open = [&] {
         auto* stream = publisher.openStream(false);
-        int n = publisher.writer.writeSubgroupHeader(buf, sizeof(buf), header);
+        int n = moq::encodeSubgroup(buf, sizeof(buf), header);
         if (n <= 0)
             fail("subgroup encode");
         else
@@ -778,7 +752,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
         SubgroupObjectHeader object{};
         object.objectIdDelta = delta;
         object.payloadLength = 1;
-        int n = publisher.writer.writeSubgroupObjectHeader(buf, sizeof(buf), header, object);
+        int n = moq::encodeObjectHeader(buf, sizeof(buf), header, object);
         if (n <= 0) {
             fail("object encode");
             return;
@@ -795,24 +769,19 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     };
     // Wait for the complete first forwarded object before admitting the late subscriber.
     SubgroupHeader explicitHeader = header;
-    explicitHeader.type = static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(kVersion, SubgroupIDFormat::Present, false, false));
+    explicitHeader.type = static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(SubgroupIDFormat::Present, false, false));
     explicitHeader.trackAlias = TrackAlias(early.aliases[0]);
     explicitHeader.subGroupId = 11;
-    size_t prefix = publisher.writer.writeSubgroupHeader(buf, sizeof(buf), explicitHeader);
+    size_t prefix = moq::encodeSubgroup(buf, sizeof(buf), explicitHeader);
     if (!wait("first forwarded object", [&] { return hasBytes(early, prefix + 3); }))
         return false;
     late.request(ns, "lifecycle", 0, 1);
     if (!wait("late subscriber ready", [&] { return late.ready[0]; }))
         return false;
     send(first, 21, 33, false);
-    PublishDone done{};
-    done.requestId = 0;
-    done.streamCount = 2;
-    done.statusCode = PublishDoneStatusCode::TRACK_ENDED;
-    ErrorCode code = ErrorCode::NO_ERROR;
-    int n = publisher.writer.writePublishDone(buf, sizeof(buf), done, code);
-    publisher.sendControl(buf, n, code);
-    // A reply on the same control stream proves the Relay processed DONE.
+    publisher.sendFrame(publisher.requests.at(0),
+                        {moq::Type::PUBLISH_DONE, moq::PublishDone{static_cast<uint64_t>(PublishDoneStatusCode::TRACK_ENDED), 2, ""}}, true);
+    // The first subgroup remains open while a separate request completes.
     publisher.request(ns, "barrier", 1, 2);
     if (!wait("DONE processing barrier", [&] { return publisher.ready[1]; }) || !early.done.empty() || !late.done.empty())
         return false;
@@ -825,7 +794,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
         return false;
     for (const Client* client : {&early, &late}) {
         if (client->done.size() != 1 || client->done.front().requestId != 0 || client->done.front().streamCount != 2 ||
-            client->done.front().statusCode != done.statusCode)
+            client->done.front().statusCode != PublishDoneStatusCode::TRACK_ENDED)
             return false;
     }
     const decltype(early.objects) earlyExpected{{11, {11, 33, 37}}, {48, {48}}};
@@ -977,10 +946,10 @@ int main(int argc, char** argv)
             sendStart = nextSend = nowUs();
             for (size_t track = 0; track < 3; ++track) {
                 media[track] = publisher.openStream(false);
-                headers[track] = {static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(kVersion, SubgroupIDFormat::Present, false, false)),
+                headers[track] = {static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(SubgroupIDFormat::Present, false, false)),
                                   TrackAlias(track + 1), 0, 0, 128};
                 uint8_t buffer[128];
-                int length = publisher.writer.writeSubgroupHeader(buffer, sizeof(buffer), headers[track]);
+                int length = moq::encodeSubgroup(buffer, sizeof(buffer), headers[track]);
                 media[track]->outgoing.insert(media[track]->outgoing.end(), buffer, buffer + length);
             }
         }
@@ -991,7 +960,7 @@ int main(int argc, char** argv)
                 object.objectIdDelta = 0;
                 object.payloadLength = kSizes[track];
                 uint8_t buffer[128];
-                int length = publisher.writer.writeSubgroupObjectHeader(buffer, sizeof(buffer), headers[track], object);
+                int length = moq::encodeObjectHeader(buffer, sizeof(buffer), headers[track], object);
                 auto& output = media[track]->outgoing;
                 output.insert(output.end(), buffer, buffer + length);
                 for (size_t i = 0; i < kSizes[track]; ++i)

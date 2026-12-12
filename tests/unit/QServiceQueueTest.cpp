@@ -339,7 +339,7 @@ TEST(QServiceQueueTest, NativeSetupAndIndependentRequestsOverQuic)
                 else {
                     EXPECT_EQ(frame.type, moq::Type::REQUEST_ERROR);
                     if (auto* error = std::get_if<moq::RequestError>(&frame.body)) {
-                        EXPECT_EQ(error->code, moq::RequestErrorCode::NOT_SUPPORTED);
+                        EXPECT_EQ(error->code, moq::RequestErrorCode::DOES_NOT_EXIST);
                     }
                     EXPECT_TRUE(replies.insert(id).second);
                 }
@@ -406,6 +406,269 @@ TEST(QServiceQueueTest, NativeSetupAndIndependentRequestsOverQuic)
     client->stop();
     relay->stop();
     relay->setQservice(nullptr);
+}
+
+class NativeQuicTest : public ::testing::Test {
+protected:
+    using Bytes = std::vector<uint8_t>;
+    struct Server final : MoqRelay
+    {
+        using MoqRelay::MoqRelay;
+        std::promise<void> ready;
+        std::promise<void> pausedObjectProcessed;
+        void onEndOfStream(uint64_t conn, StreamId id, const SubgroupHeader& subgroup, bool before) override
+        {
+            MoqRelay::onEndOfStream(conn, id, subgroup, before);
+            if (subgroup.groupId == 98)
+                pausedObjectProcessed.set_value();
+        }
+        int setups = 0;
+        void onClientSetup(MoqSession*) override
+        {
+            if (++setups == 2)
+                ready.set_value();
+        }
+    };
+    struct Client final : LoopbackObserver
+    {
+        std::unique_ptr<QService> endpoint;
+        uint64_t conn = 0;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::map<StreamId, Bytes> received;
+        std::set<StreamId> finished;
+        std::set<StreamId> closed;
+        void onStreamClose(uint64_t, StreamId id, const StreamCloseStats&) override
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            closed.insert(id);
+            changed.notify_all();
+        }
+        Bytes datagram;
+
+        ~Client() override
+        {
+            if (endpoint)
+                endpoint->stop();
+        }
+        void start(const QServiceConnConfig& destination)
+        {
+            QServiceConfig config;
+            config.obs = this;
+            endpoint.reset(QService::create(config));
+            ASSERT_TRUE(endpoint->start());
+            conn = endpoint->connect(destination);
+            ASSERT_NE(conn, 0u);
+            ASSERT_EQ(connected.get_future().wait_for(4s), std::future_status::ready);
+            send(endpoint->openStream(conn, MCUniStream), {0xaf, 0, 0, 0});
+        }
+        void send(StreamId id, const Bytes& bytes, bool fin = false)
+        {
+            ASSERT_NE(id, 0u);
+            ASSERT_EQ(endpoint->sendStream(conn, id, bytes.data(), bytes.size(), fin), static_cast<ssize_t>(bytes.size()));
+        }
+        void onStreamData(uint64_t, StreamId id, const uint8_t* data, size_t size, bool fin, bool) override
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (size)
+                received[id].insert(received[id].end(), data, data + size);
+            if (fin)
+                finished.insert(id);
+            changed.notify_all();
+        }
+        void onDatagramRead(uint64_t, const uint8_t* data, size_t size, uint64_t, bool) override
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            datagram.assign(data, data + size);
+            changed.notify_all();
+        }
+        bool wait(const std::function<bool()>& predicate)
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            return changed.wait_for(lock, 4s, predicate);
+        }
+        StreamId request(const Bytes& bytes)
+        {
+            const auto id = endpoint->openStream(conn, MCBidiStream);
+            send(id, bytes);
+            return id;
+        }
+        StreamId receiveRequest(const Bytes& bytes)
+        {
+            StreamId stream = 0;
+            wait([&] {
+                for (const auto& [id, data] : received) {
+                    if (data == bytes) {
+                        stream = id;
+                        return true;
+                    }
+                }
+                return false;
+            });
+            if (!stream) {
+                std::lock_guard<std::mutex> lock(mutex);
+                ADD_FAILURE() << "Expected " << ::testing::PrintToString(bytes) << " in " << ::testing::PrintToString(received);
+            }
+            return stream;
+        }
+        bool expect(StreamId id, const Bytes& bytes)
+        {
+            return wait([&] { return received[id] == bytes; });
+        }
+    };
+
+    Certificate certificate;
+    std::shared_ptr<Server> relay;
+    std::unique_ptr<QService> server;
+    Client pub, sub;
+
+    void SetUp() override
+    {
+        MoqLogger::instance().init(spdlog::level::off, "_native_forward_test", "/tmp");
+        ASSERT_TRUE(certificate.generate(1));
+        relay = std::make_shared<Server>(RelayConfig(""));
+        QServiceConfig config;
+        config.listenPort = availableLoopbackUdpPort();
+        ASSERT_NE(config.listenPort, 0);
+        config.quicThreads = 2;
+        config.certFile = certificate.certPath;
+        config.certKeyFile = certificate.keyPath;
+        config.obs = relay.get();
+        server.reset(QService::create(config));
+        relay->setQservice(server.get());
+        ASSERT_TRUE(server->start());
+        QServiceConnConfig destination;
+        destination.serverAddr = "127.0.0.1";
+        destination.serverPort = config.listenPort;
+        ASSERT_NO_FATAL_FAILURE(pub.start(destination));
+        ASSERT_NO_FATAL_FAILURE(sub.start(destination));
+        ASSERT_EQ(relay->ready.get_future().wait_for(4s), std::future_status::ready);
+    }
+
+    void TearDown() override
+    {
+        if (relay) {
+            relay->stop();
+            relay->setQservice(nullptr);
+        }
+    }
+};
+
+TEST_F(NativeQuicTest, NativePublishSubscribeAndForwardOverQuic)
+{
+    // Independent wire vectors. Publish a/v with alias 128 and a track property.
+    const auto p = pub.endpoint->openStream(pub.conn, MCBidiStream);
+    pub.send(p, {0x1d, 0, 11, 0, 1, 1, 'a', 1, 'v', 0x80, 0x80, 0, 0x0e, 1});
+    ASSERT_TRUE(pub.expect(p, {7, 0, 1, 0}));
+    const auto s = sub.endpoint->openStream(sub.conn, MCBidiStream);
+    sub.send(s, {3, 0, 9, 0, 1, 1, 'a', 1, 'v', 1, 0x10, 0});
+    ASSERT_TRUE(sub.expect(s, {4, 0, 4, 0, 0, 0x0e, 1}));
+    // Wait for the application to process the paused group before resuming
+    // on another connection. The final stream count must exclude this group.
+    pub.send(pub.endpoint->openStream(pub.conn, MCUniStream), {0x14, 0x80, 0x80, 98, 0, 128, 0, 1, 'x'}, true);
+    ASSERT_EQ(relay->pausedObjectProcessed.get_future().wait_for(4s), std::future_status::ready);
+    sub.send(s, {2, 0, 4, 2, 1, 0x10, 1}, true);
+    ASSERT_TRUE(sub.expect(s, {4, 0, 4, 0, 0, 0x0e, 1, 7, 0, 1, 0}));
+
+    // Both delivery modes must use the subscriber's alias.
+    const auto media = pub.endpoint->openStream(pub.conn, MCUniStream);
+    pub.send(media, {0x35, 0x80, 0x80, 99, 0, 0x81, 0, 2, 2, 7, 2, 'o', 'k'}, true);
+    const Bytes expected{0x35, 0, 99, 0, 0x81, 0, 2, 2, 7, 2, 'o', 'k'};
+    ASSERT_TRUE(
+        sub.wait([&] { return std::any_of(sub.finished.begin(), sub.finished.end(), [&](StreamId id) { return sub.received[id] == expected; }); }));
+    const Bytes datagram{0x0c, 0x80, 0x80, 100, 'd'};
+    ASSERT_NE(pub.endpoint->sendDataGram(pub.conn, datagram.data(), datagram.size()), static_cast<DatagramId>(-1));
+    ASSERT_TRUE(sub.wait([&] { return sub.datagram == Bytes{0x0c, 0, 100, 'd'}; }));
+
+    pub.send(p, {0xb, 0, 3, 2, 2, 0}, true);
+    ASSERT_TRUE(sub.wait([&] { return sub.finished.count(s); }));
+    {
+        std::lock_guard<std::mutex> lock(sub.mutex);
+        const auto& replies = sub.received[s];
+        ASSERT_GT(replies.size(), 11u);
+        moq::Message done;
+        size_t consumed = 0;
+        ASSERT_EQ(moq::decodeMessage(replies.data() + 11, replies.size() - 11, done, consumed), ErrorCode::NO_ERROR);
+        ASSERT_EQ(done.type, moq::Type::PUBLISH_DONE);
+        EXPECT_EQ(std::get<moq::PublishDone>(done.body).streamCount, 1u);
+        EXPECT_EQ(consumed, replies.size() - 11);
+    }
+}
+
+TEST_F(NativeQuicTest, NativeNamespaceRoutingAndFetchOverQuic)
+{
+    const auto ns = pub.request({6, 0, 7, 0, 2, 1, 'a', 1, 'b', 0});
+    ASSERT_TRUE(pub.expect(ns, {7, 0, 1, 0}));
+    const auto discovery = sub.request({0x50, 0, 5, 0, 1, 1, 'a', 0});
+    ASSERT_TRUE(sub.expect(discovery, {7, 0, 1, 0, 8, 0, 3, 1, 1, 'b'}));
+    const auto overlap = sub.request({0x50, 0, 7, 2, 2, 1, 'a', 1, 'b', 0});
+    ASSERT_TRUE(sub.expect(overlap, {5, 0, 3, 0x30, 0, 0}));
+
+    // No local publisher yet. SUBSCRIBE must go to the namespace owner.
+    const auto subscription = sub.request({3, 0, 9, 4, 2, 1, 'a', 1, 'b', 1, 'v', 0});
+    const auto upstream = pub.receiveRequest({3, 0, 9, 1, 2, 1, 'a', 1, 'b', 1, 'v', 0});
+    ASSERT_NE(upstream, 0u);
+    pub.send(upstream, {4, 0, 4, 8, 0, 0xe, 1});
+    ASSERT_TRUE(sub.expect(subscription, {4, 0, 4, 0, 0, 0xe, 1}));
+    const auto status = sub.request({0xd, 0, 9, 6, 2, 1, 'a', 1, 'b', 1, 'v', 0});
+    ASSERT_TRUE(sub.expect(status, {7, 0, 3, 0, 0xe, 1}));
+
+    // Fetch groups 7..8. Data may arrive before FETCH_OK on a different stream.
+    const auto fetch = sub.request({0x16, 0, 15, 8, 2, 1, 'a', 1, 'b', 1, 'v', 1, 0x21, 4, 7, 0, 1, 2});
+    const auto source = pub.receiveRequest({0x16, 0, 15, 3, 2, 1, 'a', 1, 'b', 1, 'v', 1, 0x21, 4, 7, 0, 1, 2});
+    ASSERT_NE(source, 0u);
+    const auto data = pub.endpoint->openStream(pub.conn, MCUniStream);
+    pub.send(data, {5, 3, 0x1c, 7});
+    pub.send(data, {0, 128, 1, 'x', 0, 1, 'y'}, true);
+    const Bytes expected{5, 8, 0x1c, 7, 0, 128, 1, 'x', 0, 1, 'y'};
+    ASSERT_TRUE(
+        sub.wait([&] { return std::any_of(sub.finished.begin(), sub.finished.end(), [&](StreamId id) { return sub.received[id] == expected; }); }));
+    pub.send(source, {0x18, 0, 4, 0, 8, 2, 0}, true);
+    ASSERT_TRUE(sub.expect(fetch, {0x18, 0, 4, 0, 8, 2, 0}));
+    pub.endpoint->closeStream(pub.conn, ns);
+    ASSERT_TRUE(sub.expect(discovery, {7, 0, 1, 0, 8, 0, 3, 1, 1, 'b', 0xe, 0, 3, 1, 1, 'b'}));
+}
+
+TEST_F(NativeQuicTest, NativeFetchCancelAndErrorOverQuic)
+{
+    const auto p = pub.request({0x1d, 0, 8, 0, 1, 1, 'a', 1, 'v', 12, 0});
+    ASSERT_TRUE(pub.expect(p, {7, 0, 1, 0}));
+    const auto fetch = sub.request({0x16, 0, 7, 0, 1, 1, 'a', 1, 'v', 0});
+    const auto source = pub.receiveRequest({0x16, 0, 7, 1, 1, 1, 'a', 1, 'v', 0});
+    ASSERT_NE(source, 0u);
+    pub.send(source, {0x18, 0, 4, 0, 7, 1, 0}, true);
+    ASSERT_TRUE(sub.expect(fetch, {0x18, 0, 4, 0, 7, 1, 0}));
+    sub.endpoint->closeStream(sub.conn, fetch);
+    ASSERT_TRUE(pub.wait([&] { return pub.closed.count(source); }));
+
+    const auto retry = sub.request({0x16, 0, 7, 2, 1, 1, 'a', 1, 'v', 0});
+    const auto next = pub.receiveRequest({0x16, 0, 7, 3, 1, 1, 'a', 1, 'v', 0});
+    ASSERT_NE(next, 0u);
+    pub.send(next, {5, 0, 3, 0x11, 0, 0}, true);
+    ASSERT_TRUE(sub.expect(retry, {5, 0, 3, 0x11, 0, 0}));
+    ASSERT_TRUE(sub.wait([&] { return sub.finished.count(retry); }));
+}
+
+TEST_F(NativeQuicTest, NativeTrackOffersAndNamespaceChangesOverQuic)
+{
+    const auto discovery = sub.request({0x50, 0, 3, 0, 0, 0});
+    ASSERT_TRUE(sub.expect(discovery, {7, 0, 1, 0}));
+    const auto tracks = sub.request({0x51, 0, 3, 2, 0, 0});
+    ASSERT_TRUE(sub.expect(tracks, {7, 0, 1, 0}));
+    const auto ns = pub.request({6, 0, 5, 0, 1, 1, 'a', 0});
+    ASSERT_TRUE(pub.expect(ns, {7, 0, 1, 0}));
+    ASSERT_TRUE(sub.expect(discovery, {7, 0, 1, 0, 8, 0, 3, 1, 1, 'a'}));
+    const auto stream = pub.request({0x1d, 0, 8, 2, 1, 1, 'a', 1, 'v', 12, 0});
+    ASSERT_TRUE(pub.expect(stream, {7, 0, 1, 0}));
+    const auto offer = sub.receiveRequest({0x1d, 0, 8, 1, 1, 1, 'a', 1, 'v', 0, 0});
+    ASSERT_NE(offer, 0u);
+    sub.send(offer, {7, 0, 1, 0, 2, 0, 4, 4, 1, 0x10, 1});
+    ASSERT_TRUE(sub.expect(offer, {0x1d, 0, 8, 1, 1, 1, 'a', 1, 'v', 0, 0, 7, 0, 1, 0}));
+    pub.send(pub.endpoint->openStream(pub.conn, MCUniStream), {0x14, 12, 5, 0, 128, 0, 1, 'x'}, true);
+    ASSERT_TRUE(sub.wait([&] {
+        return std::any_of(sub.finished.begin(), sub.finished.end(),
+                           [&](StreamId id) { return sub.received[id] == Bytes{0x14, 0, 5, 0, 128, 0, 1, 'x'}; });
+    }));
 }
 
 TEST(QServiceQueueTest, EchoesMultipleWritesAndFinOnOneBidirectionalQuicStream)

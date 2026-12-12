@@ -6,7 +6,7 @@
 - Read [README.md](README.md) for xRelay's supported workflows and
   [CONTRIBUTING.md](CONTRIBUTING.md) for contribution expectations.
 - Follow the current code and tests. For protocol changes, read the relevant
-  [MoQT draft-14 section](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-14)
+  [MoQT draft-22 section](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22)
   and check the transport behavior documented in the
   [client access guide](docs/GettingStarted.md#client-access-and-protocol-versions).
 

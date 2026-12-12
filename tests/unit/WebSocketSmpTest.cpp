@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "MoqMessage.h"
+#include "MoqWire.h"
 #include "TestCertificate.h"
 #include "quic_server/QService.h"
 #include "quic_server/util/Util.h"
@@ -66,7 +67,7 @@ struct Client
             return false;
         const std::string request = "GET /moq HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                                     "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " +
-                                    Util::base64Encode(nonce, sizeof(nonce), false) + "\r\nSec-WebSocket-Protocol: xlink-moq14-wss-v1\r\n\r\n";
+                                    Util::base64Encode(nonce, sizeof(nonce), false) + "\r\nSec-WebSocket-Protocol: xlink-moq22-wss-v1\r\n\r\n";
         if (write(request.data(), request.size()) != static_cast<ssize_t>(request.size()))
             return false;
         std::string response;
@@ -154,22 +155,18 @@ TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackR
         }
         void onConnectionCreate(uint64_t, ConnectionType) override {}
         void onConnectionDestroy(uint64_t) override {}
-        void onClientSetup(uint64_t, StreamId, const ClientSetup&, bool) override
+        void onMoqMessage(uint64_t, StreamId, const moq::Message& message, size_t) override
         {
+            EXPECT_EQ(message.type, moq::Type::SETUP);
             entered.set_value();
             release.get_future().wait_for(6s);
         }
     } observer;
-    ClientSetup setup;
-    setup.supportedVersions = {kRelayMoqVersion};
-    MoqMsgWriter writer;
-    writer.setVersion(kRelayMoqVersion);
     uint8_t bytes[128];
-    ErrorCode error = ErrorCode::NO_ERROR;
-    const int size = writer.writeClientSetup(bytes, sizeof(bytes), setup, error);
+    const auto size = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::SETUP, moq::Setup{{{7, std::string("test-client")}}}});
     ASSERT_GT(size, 0);
     std::vector<uint8_t> setupMessage;
-    ASSERT_EQ(WebSocketCodec::encode({WebSocketCodec::Type::Stream, 0, 0, bytes, static_cast<size_t>(size)}, setupMessage),
+    ASSERT_EQ(WebSocketCodec::encode({WebSocketCodec::Type::Stream, 2, 0, bytes, static_cast<size_t>(size)}, setupMessage),
               WebSocketCodec::Error::None);
     ASSERT_LT(setupMessage.size(), 126u);
     config.maxMessageBytes = std::max<size_t>(10, setupMessage.size());
