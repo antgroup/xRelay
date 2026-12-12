@@ -88,6 +88,7 @@ set(MOQ_SOURCES
     ${PROJECT_SOURCE_DIR}/src/MoqRelay.cpp
     ${PROJECT_SOURCE_DIR}/src/MoqNamespace.cpp
     ${PROJECT_SOURCE_DIR}/src/MoqSession.cpp
+    ${PROJECT_SOURCE_DIR}/src/MoqSessionRequest.cpp
     ${PROJECT_SOURCE_DIR}/src/biz/MoqBizParser.cpp
     ${PROJECT_SOURCE_DIR}/src/biz/MoqBizChannel.cpp
     ${PROJECT_SOURCE_DIR}/src/biz/MoqBizSession.cpp

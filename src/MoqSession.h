@@ -4,6 +4,7 @@
 #include "MConnection.h"
 #include "MoqLogger.h"
 #include "MoqMessage.h"
+#include "MoqRequestTable.h"
 #include "QService.h"
 #include "RelayConfig.h"
 #include "RequestRegistry.h"
@@ -369,32 +370,41 @@ public:
     std::map<StreamId, ReceivedMedia> recvStreams_;
 
 private:
-    // Native QUIC associates replies with the bidirectional request stream.
-    struct RequestStream
-    {
-        StreamId id;
-        bool includeProperties = true;
-        bool sentGoAway = false;
-        bool reissueOnClose = false;
-    };
-    std::unordered_map<uint64_t, RequestStream> requestStreams_;
-    bool includeProperties(uint64_t requestId) const;
+    MoqRequestTable requestStreams_;
+    using RejectRequest = std::function<void(moq::RequestErrorCode)>;
+    struct TrackOptions;
+
+    void handleSetup(StreamId stream, const moq::Setup& setup);
+    void handleGoAway(StreamId stream, const moq::GoAway& goAway);
+    bool bindRequest(uint64_t id, StreamId stream, bool withProperties = true);
     bool overlapsNamespace(const TrackNamespace& prefix, bool discovery, uint64_t id) const;
-    std::unordered_map<StreamId, uint64_t> streamRequests_;
-    std::map<uint64_t, uint64_t> peerRequestRanges_;
-    // One in-flight update per stream. Merge subsequent changes until the response.
-    std::unordered_map<uint64_t, SubscribeUpdate> pendingUpdates_;
+    bool readTrackOptions(moq::Type type, const moq::Parameters& parameters, TrackOptions& options, const RejectRequest& reject);
+    void handleNamespaceRequest(StreamId stream,
+                                moq::Type type,
+                                const moq::NamespaceRequest& request,
+                                const TrackOptions& options,
+                                const RejectRequest& reject);
+    void handleTrackRequest(StreamId stream,
+                            moq::Type type,
+                            const moq::TrackRequest& request,
+                            const moq::Publish* publish,
+                            TrackOptions& options,
+                            const RejectRequest& reject);
+    void handleRequestUpdate(uint64_t id, StreamId stream, const moq::Update& update);
+    void updateSubscription(uint64_t id, const moq::Update& wire, PubSubInfo& state, const RejectRequest& reject);
+    void updateNamespace(uint64_t id, const moq::Parameters& parameters, PubSubInfo& state, const RejectRequest& reject);
+    void updateFetch(uint64_t id, const moq::Parameters& parameters, const FullTrackName& name, const RejectRequest& reject);
+    void handlePublisherState(uint64_t id, const moq::Parameters& parameters, bool updateAccepted);
     void handleRequestGoAway(uint64_t id, const moq::GoAway& goAway);
     void handleNativeRequest(StreamId stream, const moq::Message& message);
     void handleNativeFollowup(StreamId stream, const moq::Message& message);
-    bool checkTokens(const moq::Parameters& parameters, const std::function<void(moq::RequestErrorCode)>& reject);
+    bool checkTokens(const moq::Parameters& parameters, const RejectRequest& reject);
     bool acceptPeerRequest(uint64_t requestId);
     bool sendNative(StreamId stream, const moq::Message& message, bool fin);
     bool openNativeRequest(uint64_t id, const moq::Message& message);
     void abortNativeRequest(uint64_t id);
     void handleNativeResponse(uint64_t id, const moq::Message& message);
     bool replyNative(uint64_t requestId, const moq::Message& message, bool fin = false);
-    void forgetNative(uint64_t requestId);
     void closeNativeRequest(StreamId stream);
     ReceivedMedia* processingMedia_ = nullptr;
     std::optional<SubgroupHeader> downstreamSubgroup(const std::string& name, SubgroupHeader subgroup);
