@@ -8,7 +8,35 @@
 #include "reactor/Reactor.h"
 #include "util/Logger.h"
 #include "xquic/xquic.h"
+#include <algorithm>
+#include <array>
 #include <cerrno>
+
+struct MConnection::NativeIngress
+{
+    struct Prefix
+    {
+        std::array<uint8_t, 9> bytes{};
+        size_t size = 0;
+        std::optional<uint64_t> type;
+
+        bool consume(const uint8_t*& data, size_t& length)
+        {
+            while (!type && length && size < bytes.size()) {
+                bytes[size++] = *data++;
+                --length;
+                uint64_t value;
+                if (moq::readVi64(bytes.data(), size, value))
+                    type = value;
+            }
+            return type.has_value();
+        }
+    };
+    std::unordered_map<StreamId, Prefix> unidirectional;
+    std::unordered_map<StreamId, MoqRequestStream> requests;
+    std::optional<StreamId> controlId;
+    moq::ControlStream control;
+};
 
 MConnection::MConnection(uint64_t connId) : id_(connId) {}
 
@@ -480,6 +508,19 @@ bool MConnection::ingressStreamCreate(StreamId id, MCStreamType type, CreateDir 
 {
     if (ingressDead_)
         return true;
+    if (transType() == QuicConnTypeQuicRaw) {
+        if (direction == CreateDir::Positive)
+            return true;
+        if (!native_)
+            native_ = std::make_unique<NativeIngress>();
+        if (native_->unidirectional.size() + native_->requests.size() + incomingMedia_.size() >= streamLimit)
+            return false;
+        if (type == MCBidiStream)
+            native_->requests.try_emplace(id);
+        else
+            native_->unidirectional.try_emplace(id);
+        return true;
+    }
     if (type == MCBidiStream && !signalStreamId_ && (direction == CreateDir::Passive || transType() != QuicConnTypeWebSocket))
         setSignalStream(id);
     if (type == MCUniStream && direction == CreateDir::Passive) {
@@ -523,6 +564,12 @@ void MConnection::setSignalStream(StreamId id)
 
 bool MConnection::ingressStreamClose(StreamId id, std::function<bool()> notifyClose)
 {
+    if (native_) {
+        native_->unidirectional.erase(id);
+        native_->requests.erase(id);
+        if (native_->controlId == id && !ingressDead_ && !isClosed())
+            ingressViolation(id, !native_->control.setupReceived, "control_stream_closed", 1000);
+    }
     std::optional<uint64_t> interruptedFetch;
     if (auto it = incomingMedia_.find(id); it != incomingMedia_.end()) {
         auto& media = it->second;
@@ -709,12 +756,98 @@ bool MConnection::dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool bef
     return admitted_;
 }
 
+bool MConnection::ingressNative(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)
+{
+    if (incomingMedia_.count(id))
+        return ingressMedia(id, bytes, size, fin, false);
+    if (!native_)
+        return ingressViolation(id, before, "unexpected_stream", 1000);
+    auto& state = *native_;
+    auto& control = state.control;
+    using Result = moq::MessageDecoder::Result;
+    auto deliver = [&](moq::Message&& message, size_t wireSize) {
+        ingressObserver_->onMoqMessage(id_, id, message, wireSize);
+        return admitted_ && !ingressDead_;
+    };
+    if (auto it = state.requests.find(id); it != state.requests.end()) {
+        // QUIC can deliver a request ahead of SETUP. Reset only that stream.
+        if (!control.setupReceived) {
+            closeStream(id);
+            return admitted_;
+        }
+        auto& request = it->second;
+        auto result = request.decoder.process(bytes, size, fin, [&](moq::Message&& message, size_t wireSize) {
+            if (!request.accept(message)) {
+                ingressViolation(id, false, "invalid_request_message", 1000);
+                return false;
+            }
+            return deliver(std::move(message), wireSize);
+        });
+        if (result == Result::ProtocolViolation)
+            return ingressViolation(id, false, "invalid_request_frame", 1000);
+        // FIN ends only the peer's direction. Keep the send side available for the response.
+        if (fin && !request.request && result != Result::Stopped)
+            closeStream(id);
+        return admitted_;
+    }
+
+    auto onControl = [&](moq::Message&& message, size_t wireSize) {
+        if (!control.accept(message)) {
+            ingressViolation(id, before, "invalid_control_message", 1000);
+            return false;
+        }
+        return deliver(std::move(message), wireSize);
+    };
+    if (state.controlId != id) {
+        auto it = state.unidirectional.find(id);
+        if (it == state.unidirectional.end())
+            return ingressViolation(id, before, "unexpected_stream", 1000);
+        auto& prefix = it->second;
+        if (!prefix.consume(bytes, size))
+            return !fin || ingressViolation(id, before, "missing_stream_type", 1000);
+        const auto type = *prefix.type;
+        constexpr uint64_t paddingType = 0x132b3e28;
+        if (type == paddingType)
+            return !size || std::all_of(bytes, bytes + size, [](uint8_t byte) { return byte == 0; }) ||
+                   ingressViolation(id, before, "invalid_padding", 1000);
+        if (type != static_cast<uint64_t>(moq::Type::SETUP)) {
+            state.unidirectional.erase(it);
+            const bool fetch = type == static_cast<uint64_t>(StreamType::FETCH_HEADER);
+            if (!fetch && !MoqUtil::isValidSubgroupType(kNativeMoqVersion, type))
+                return ingressViolation(id, before, "unknown_stream_type", 1000);
+            // FETCH, properties and FIRST_OBJECT require the corresponding request handlers.
+            constexpr uint64_t firstObject = 0x40;
+            if (!control.setupReceived || fetch || (type & (firstObject | SG_HAS_EXTENSIONS))) {
+                closeStream(id);
+                return admitted_;
+            }
+            auto parser = std::make_unique<MoqMediaStream>(id, static_cast<MediaCallback*>(this),
+                                                           "[conn " + std::to_string(id_) + " stream " + std::to_string(id) + "]");
+            parser->startSubgroup(type);
+            incomingMedia_.emplace(id, InboundStream{std::move(parser), std::nullopt});
+            return ingressMedia(id, bytes, size, fin, false);
+        }
+        if (state.controlId)
+            return ingressViolation(id, before, "duplicate_control_stream", 1000);
+        state.controlId = id;
+        // SETUP has no separate stream header. Replay the exact vi64 prefix once.
+        control.decoder.process(prefix.bytes.data(), prefix.size, false, onControl);
+        state.unidirectional.erase(it);
+    }
+    if (fin)
+        return ingressViolation(id, before, "control_stream_closed", 1000);
+    auto result = control.decoder.process(bytes, size, false, onControl);
+    return result == Result::ProtocolViolation ? ingressViolation(id, before, "invalid_control_frame", 1000) : admitted_;
+}
+
 bool MConnection::ingressData(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)
 {
     if (!admitted_ || !ingressObserver_)
         return false;
     if (ingressDead_ || isClosed())
         return true;
+    if (transType() == QuicConnTypeQuicRaw)
+        return ingressNative(id, bytes, size, fin, before);
     const bool webSocket = transType() == QuicConnTypeWebSocket;
     if (!signalStreamId_ && !webSocket && getStreamType(id) == MCBidiStream && getStreamCreateDir(id) == CreateDir::Positive)
         setSignalStream(id);
@@ -743,12 +876,16 @@ bool MConnection::ingressData(StreamId id, const uint8_t* bytes, size_t size, bo
             return ingressViolation(id, before, "signal_stream_closed", 1000);
         return true;
     }
-    auto it = incomingMedia_.find(id);
-    if (it == incomingMedia_.end()) {
+    if (!incomingMedia_.count(id)) {
         ingressObserver_->onStreamData(id_, id, bytes, size, fin, before);
         return admitted_;
     }
-    auto& media = it->second;
+    return ingressMedia(id, bytes, size, fin, before);
+}
+
+bool MConnection::ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)
+{
+    auto& media = incomingMedia_.at(id);
     if (!media.parser)
         return admitted_;
     const auto now = std::chrono::steady_clock::now();
@@ -783,6 +920,8 @@ bool MConnection::ingressDatagram(const uint8_t* bytes, size_t size, bool before
         return false;
     if (ingressDead_ || isClosed())
         return true;
+    if (transType() == QuicConnTypeQuicRaw)
+        return true;  // No draft-22 datagram subscriptions yet.
     if (before && transType() == QuicConnTypeWebSocket)
         return ingressViolation(0, before, "websocket_before_setup", 4001);
     if (!size)

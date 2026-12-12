@@ -50,6 +50,7 @@ public:
     {
         return config_.maxSessionResources_;
     }
+    void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) override;
     void onClientSetup(uint64_t conn, StreamId stream, const ClientSetup&, bool beforeSetup) override;
     void onServerSetup(uint64_t conn, StreamId stream, const ServerSetup&, bool beforeSetup) override;
     void onPublishNamespace(uint64_t conn, StreamId stream, const PublishNamespace&, bool beforeSetup) override;

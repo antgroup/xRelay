@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "MoqLogger.h"
 #include "MoqMessage.h"
+#include "MoqRelay.h"
 #include "TestCertificate.h"
 #include "quic_server/ConnIdPool.h"
 #include "quic_server/QService.h"
@@ -62,12 +63,19 @@ public:
         return decodeMoq ? 256 : 0;
     }
 
-    void onClientSetup(uint64_t id, StreamId stream, const ClientSetup&, bool) override
+    void onMoqMessage(uint64_t id, StreamId stream, const moq::Message& message, size_t) override
     {
         EXPECT_TRUE(service->isOnApplicationThread());
-        service->bindInboundAlias(id, 1, 1);
-        const uint8_t byte = 42;
-        service->sendStream(id, stream, &byte, 1, false);
+        if (message.type == moq::Type::SETUP) {
+            service->bindInboundAlias(id, 1, 1);
+            const uint8_t setup[] = {0xaf, 0, 0, 0};
+            service->sendStream(id, service->openStream(id, MCUniStream), setup, sizeof(setup), false);
+        }
+        else {
+            ASSERT_EQ(message.type, moq::Type::TRACK_STATUS);
+            const uint8_t byte = 42;
+            service->sendStream(id, stream, &byte, 1, true);
+        }
     }
     void onObjectHeader(uint64_t id, StreamId, const SubgroupHeader&, const SubgroupObjectHeader&, bool) override
     {
@@ -108,7 +116,7 @@ public:
     }
     void onStreamData(uint64_t id, StreamId stream, const uint8_t* data, size_t size, bool end, bool) override
     {
-        if (size == 1 && *data == 42)
+        if ((size == 1 && *data == 42) || (size == 4 && *data == 0xaf))
             record(received, id);
     }
     void record(std::set<uint64_t>& ids, uint64_t id)
@@ -124,39 +132,24 @@ public:
     }
     bool send(uint64_t id)
     {
-        auto& stream = controlStreams[id];
-        if (!stream)
-            stream = service->openStream(id, MCBidiStream);
-        ClientSetup setup;
-        setup.supportedVersions = {kRelayMoqVersion};
-        MoqMsgWriter writer;
-        writer.setVersion(kRelayMoqVersion);
-        uint8_t bytes[128];
-        ErrorCode code = ErrorCode::NO_ERROR;
-        const int size = writer.writeClientSetup(bytes, sizeof(bytes), setup, code);
-        return stream && size > 0 && service->sendStream(id, stream, bytes, size, false) == size;
+        auto& control = controlStreams[id];
+        if (!control) {
+            control = service->openStream(id, MCUniStream);
+            const uint8_t setup[] = {0xaf, 0, 0, 0};
+            return control && service->sendStream(id, control, setup, sizeof(setup), false) == sizeof(setup);
+        }
+        const auto stream = service->openStream(id, MCBidiStream);
+        const uint8_t status[] = {0x0d, 0, 4, 0, 0, 0, 0};
+        return stream && service->sendStream(id, stream, status, sizeof(status), true) == sizeof(status);
     }
     std::map<uint64_t, StreamId> controlStreams;
 
     bool sendSubgroup(uint64_t id)
     {
-        MoqMsgWriter writer;
-        writer.setVersion(kRelayMoqVersion);
-        SubgroupHeader subgroup{static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG), TrackAlias(1), 0, 0, 128};
-        SubgroupObjectHeader object{};
-        object.payloadLength = 1;
-        uint8_t header[64];
-        const int prefix = writer.writeSubgroupHeader(header, sizeof(header), subgroup);
-        if (prefix <= 0)
-            return false;
-        std::vector<uint8_t> data(header, header + prefix);
-        const int size = writer.writeSubgroupObjectHeader(header, sizeof(header), subgroup, object);
-        if (size <= 0)
-            return false;
-        for (size_t i = 0; i < 65536; ++i) {
-            data.insert(data.end(), header, header + size);
-            data.push_back(42);
-        }
+        // Explicit subgroup ID, alias 1, group 0, subgroup 0, priority 128.
+        std::vector<uint8_t> data{0x14, 1, 0, 0, 128};
+        for (size_t i = 0; i < 65536; ++i)
+            data.insert(data.end(), {0, 1, 42});
         auto stream = service->openStream(id, MCUniStream);
         return stream && service->sendStream(id, stream, data.data(), data.size(), true) == static_cast<ssize_t>(data.size());
     }
@@ -305,6 +298,115 @@ struct QuicLoopback
         ASSERT_NE(serverConnected.get(), 0u);
     }
 };
+
+TEST(QServiceQueueTest, NativeSetupAndIndependentRequestsOverQuic)
+{
+    class Server final : public MoqRelay {
+    public:
+        using MoqRelay::MoqRelay;
+        std::promise<void> ready;
+        void onClientSetup(MoqSession*) override
+        {
+            ready.set_value();
+        }
+    };
+    class Client final : public LoopbackObserver {
+    public:
+        std::promise<void> closed, setup;
+        std::promise<StreamId> first, second;
+        std::map<StreamId, moq::MessageDecoder> decoders;
+        std::set<StreamId> replies;
+        StreamId control = 0;
+        void onConnectionDestroy(uint64_t) override
+        {
+            closed.set_value();
+        }
+        void onStreamCreate(uint64_t, StreamId id, MCStreamType type, CreateDir dir, bool) override
+        {
+            if (dir == CreateDir::Passive) {
+                EXPECT_EQ(type, MCUniStream);
+                EXPECT_EQ(control, 0u);
+                control = id;
+            }
+        }
+        void onStreamData(uint64_t, StreamId id, const uint8_t* bytes, size_t size, bool fin, bool) override
+        {
+            auto result = decoders[id].process(bytes, size, fin, [&](moq::Message&& frame, size_t) {
+                if (id == control) {
+                    EXPECT_EQ(frame.type, moq::Type::SETUP);
+                    setup.set_value();
+                }
+                else {
+                    EXPECT_EQ(frame.type, moq::Type::REQUEST_ERROR);
+                    if (auto* error = std::get_if<moq::RequestError>(&frame.body)) {
+                        EXPECT_EQ(error->code, moq::RequestErrorCode::NOT_SUPPORTED);
+                    }
+                    EXPECT_TRUE(replies.insert(id).second);
+                }
+                return true;
+            });
+            EXPECT_EQ(result, moq::MessageDecoder::Result::NeedInput);
+            if (fin) {
+                EXPECT_NE(id, control);
+                ASSERT_TRUE(replies.count(id));
+                (replies.size() == 1 ? first : second).set_value(id);
+            }
+        }
+    } observer;
+
+    MoqLogger::instance().init(spdlog::level::off, "_native_test", "/tmp");
+    Certificate certificate;
+    ASSERT_TRUE(certificate.generate(1));
+    auto relay = std::make_shared<Server>(RelayConfig(""));
+    QServiceConfig config;
+    config.listenPort = availableLoopbackUdpPort();
+    ASSERT_NE(config.listenPort, 0);
+    config.quicThreads = 1;
+    config.certFile = certificate.certPath;
+    config.certKeyFile = certificate.keyPath;
+    config.obs = relay.get();
+    std::unique_ptr<QService> server(QService::create(config));
+    relay->setQservice(server.get());
+    ASSERT_TRUE(server->start());
+    QServiceConfig clientConfig;
+    clientConfig.obs = &observer;
+    std::unique_ptr<QService> client(QService::create(clientConfig));
+    ASSERT_TRUE(client->start());
+    QServiceConnConfig destination;
+    destination.serverAddr = "127.0.0.1";
+    destination.serverPort = config.listenPort;
+    destination.alpn = "moqt-22";
+    const auto conn = client->connect(destination);
+    ASSERT_NE(conn, 0u);
+    ASSERT_EQ(observer.connected.get_future().wait_for(4s), std::future_status::ready);
+    ASSERT_EQ(observer.setup.get_future().wait_for(4s), std::future_status::ready);
+    const auto control = client->openStream(conn, MCUniStream);
+    const uint8_t setup[] = {0xaf, 0, 0, 0};
+    ASSERT_EQ(client->sendStream(conn, control, setup, sizeof(setup), false), 4);
+    ASSERT_EQ(relay->ready.get_future().wait_for(4s), std::future_status::ready);
+    const auto a = client->openStream(conn, MCBidiStream);
+    const auto b = client->openStream(conn, MCBidiStream);
+    ASSERT_NE(a, b);
+    const uint8_t status[] = {0x0d, 0, 4, 0, 0, 0, 0};
+    const uint8_t other[] = {0x0d, 0, 4, 2, 0, 0, 0};
+    ASSERT_EQ(client->sendStream(conn, a, status, 2, false), 2);
+    // A GOAWAY on b only concerns b. It must not drain the whole session.
+    const uint8_t goAway[] = {0x10, 0, 2, 0, 0};
+    ASSERT_EQ(client->sendStream(conn, b, other, sizeof(other), false), 7);
+    ASSERT_EQ(client->sendStream(conn, b, goAway, sizeof(goAway), true), 5);
+    auto first = observer.first.get_future();
+    ASSERT_EQ(first.wait_for(4s), std::future_status::ready);
+    EXPECT_EQ(first.get(), b);
+    ASSERT_EQ(client->sendStream(conn, a, status + 2, 5, true), 5);
+    auto second = observer.second.get_future();
+    ASSERT_EQ(second.wait_for(4s), std::future_status::ready);
+    EXPECT_EQ(second.get(), a);
+    client->sendStream(conn, control, nullptr, 0, true);
+    EXPECT_EQ(observer.closed.get_future().wait_for(4s), std::future_status::ready);
+    client->stop();
+    relay->stop();
+    relay->setQservice(nullptr);
+}
 
 TEST(QServiceQueueTest, EchoesMultipleWritesAndFinOnOneBidirectionalQuicStream)
 {

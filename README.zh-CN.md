@@ -1,5 +1,7 @@
 # xRelay
 
+> **开发分支（P2）** 原生 QUIC 已切换到 `moqt-22`，支持 SETUP 和独立请求流。当前请求返回 `NOT_SUPPORTED`，原生 QUIC 对象转发与 QUIC ↔ WebSocket 演示暂不可用。WebTransport 和 WS/WSS 仍使用 draft-14。下方 draft-14 示例适用于 `main`。
+
 [English](README.md) | 简体中文
 
 [![平台：Linux](https://img.shields.io/badge/platform-Linux-blue)](docs/Build.md)

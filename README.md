@@ -1,5 +1,7 @@
 # xRelay
 
+> **Development branch (P2).** Native QUIC uses `moqt-22` for SETUP and independent request streams. Requests currently return `NOT_SUPPORTED`. Native object forwarding and the QUIC ↔ WebSocket demo are unavailable on this branch. WebTransport and WS/WSS still use draft-14. The draft-14 examples below apply to `main`.
+
 English | [简体中文](README.zh-CN.md)
 
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-blue)](docs/Build.md)

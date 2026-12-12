@@ -729,6 +729,10 @@ public:
         postIngress([=](QServiceObserver& observer) { (observer.*handler)(conn, stream, message, before, args...); },
                     sizeof(MoqSignalInfo) + ReceiveScope::current->connection.signalWireBytes());
     }
+    void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) override
+    {
+        postIngress([=](QServiceObserver& observer) { observer.onMoqMessage(conn, stream, message, wireSize); }, sizeof(moq::Message) + wireSize);
+    }
     void onClientSetup(uint64_t conn, StreamId stream, const ClientSetup& message, bool before) override
     {
         postSignal(&QServiceObserver::onClientSetup, conn, stream, message, before);

@@ -109,6 +109,8 @@ void MoqSession::detachConnection()
 {
     connectionAlive_ = false;
     status_ = SessionStatusClosed;
+    sendControlId_ = receiveControlId_ = 0;
+    peerGoingAway_ = false;
     signalStreamId_ = 0;
     signalStreamEstablished_ = false;
     bizSession_.onDetached();
@@ -120,9 +122,48 @@ void MoqSession::setSignalObserver(MoqSessionSignalObserver* obs)
     sObs_ = obs;
 }
 
+void MoqSession::sendSetup()
+{
+    sendControlId_ = qService_->openStream(connId_, MCUniStream);
+    uint8_t bytes[64];
+    const auto size = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::SETUP, moq::Setup{{{7, std::string("xRelay")}}}});
+    if (!sendControlId_ || !size || qService_->sendStream(connId_, sendControlId_, bytes, size, false) != static_cast<ssize_t>(size))
+        closeConnection("setup_send_failed");
+}
+
+void MoqSession::handleMoqMessage(StreamId stream, const moq::Message& message)
+{
+    if (!connectionAlive_)
+        return;
+    if (message.type == moq::Type::SETUP) {
+        receiveControlId_ = stream;
+        selectedVersion_ = kNativeMoqVersion;
+        status_ = SessionStatusSetupOk;
+        qService_->setSessionReady(connId_);
+        if (sObs_)
+            sObs_->onClientSetup(this);
+        return;
+    }
+    if (message.type == moq::Type::GOAWAY) {
+        if (stream == receiveControlId_)
+            peerGoingAway_ = true;
+        return;
+    }
+    // The initial request gets one terminal response on its own stream.
+    if (message.type == moq::Type::REQUEST_UPDATE || message.type == moq::Type::PUBLISH_DONE)
+        return;
+    moq::RequestError error;
+    error.code = peerGoingAway_ ? moq::RequestErrorCode::GOING_AWAY : moq::RequestErrorCode::NOT_SUPPORTED;
+    uint8_t bytes[32];
+    const auto size = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::REQUEST_ERROR, error});
+    if (!size || qService_->sendStream(connId_, stream, bytes, size, true) != static_cast<ssize_t>(size))
+        qService_->closeStream(connId_, stream);
+}
+
 void MoqSession::handleStreamCreate(StreamId streamId, MCStreamType streamType, CreateDir createDir, bool beforeSetup)
 {
-    if (!connectionAlive_) return;
+    if (!connectionAlive_ || connectionType_ == ConnectionType::Quic)
+        return;
     if (connectionType_ == ConnectionType::WebSocket && (beforeSetup || !isSetupOk()) &&
         (streamType != MCBidiStream || signalStreamEstablished_ || createDir != CreateDir::Passive)) {
         closeConnection("websocket_before_setup", 4001);
@@ -169,6 +210,11 @@ void MoqSession::handleStreamCreate(StreamId streamId, MCStreamType streamType, 
 void MoqSession::handleStreamOpenFailed(StreamId streamId, MCStreamType streamType)
 {
     MOQ_LOG_WARN("{}[handleStreamOpenFailed] streamId:{} type:{}", logPreffix_, streamId, static_cast<int>(streamType));
+    if (connectionType_ == ConnectionType::Quic) {
+        if (connectionAlive_ && streamId == sendControlId_)
+            closeConnection("control_stream_open_failed");
+        return;
+    }
     if (!connectionAlive_ || !qService_ || streamType != MCBidiStream)
         return;
     if (streamId == signalStreamId_) {
@@ -182,6 +228,11 @@ void MoqSession::handleStreamOpenFailed(StreamId streamId, MCStreamType streamTy
 
 void MoqSession::handleStreamClose(StreamId streamId, const StreamCloseStats& stats)
 {
+    if (connectionType_ == ConnectionType::Quic) {
+        if (connectionAlive_ && (streamId == sendControlId_ || streamId == receiveControlId_))
+            closeConnection("control_stream_closed");
+        return;
+    }
     // Do not rely on GetStreamType: the stream may already be absent from streams_, yielding MCInvlidValue.
     // Determine the stream type from the containers and signalStreamId_ instead.
     auto it = recvStreams_.find(streamId);

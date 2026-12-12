@@ -271,7 +271,7 @@ public:
         if ((streamType & 0x06) == 0x06) {  // invalid subgroup type
             return false;
         }
-        uint64_t max = 0x1D;
+        const uint64_t max = version == kNativeMoqVersion ? 0x7D : 0x1D;
         return (streamType <= max);
     }
 

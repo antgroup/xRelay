@@ -84,9 +84,9 @@ struct QClientConnConfig
     /**
      * @brief ALPN protocol name.
      *
-     * Examples: "moq-00", "h3".
+     * Examples: "moqt-22", "h3".
      */
-    std::string alpn = "moq-00";
+    std::string alpn = kMoqAlpn;
 
     /**
      * @brief Application data passed through to the connection.

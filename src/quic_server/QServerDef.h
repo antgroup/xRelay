@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <functional>
 
+inline constexpr char kMoqAlpn[] = "moqt-22";
+
 typedef enum QuicEngineType { MStreamEngineTypeXquic, MStreamEngineTypeMOxygen, MStreamEngineTypeWebSocket } QuicEngineType;
 
 typedef enum QuicConnType { QuicConnTypeQuicRaw, QuicConnTypeWt, QuicConnTypeWebSocket } QuicConnType;

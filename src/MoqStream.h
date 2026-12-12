@@ -5,9 +5,30 @@
 #include "MoqCallback.h"
 #include "MoqCode.h"
 #include "MoqMessage.h"
+#include "MoqWire.h"
 #include <memory>
 #include <utility>
 #include <variant>
+
+// Each peer owns a unidirectional control stream. The SETUP type is also
+// the stream discriminator, so it is included in the first decoded frame.
+namespace moq {
+class ControlStream {
+public:
+    MessageDecoder decoder;
+    bool setupReceived = false;
+    bool goAwayReceived = false;
+    bool accept(const Message& message);
+};
+}  // namespace moq
+
+class MoqRequestStream {
+public:
+    moq::MessageDecoder decoder;
+    std::optional<moq::Type> request;
+    bool goAwayReceived = false;
+    bool accept(const moq::Message& message);
+};
 
 struct MoqSignalInfo
 {
@@ -86,6 +107,7 @@ class MoqMediaStream {
 public:
     MoqMediaStream(StreamId streamId, MediaCallback* cbk, const std::string& logPrefffix);
     virtual ~MoqMediaStream();
+    void startSubgroup(uint64_t type);
     void setSelectVersion(const uint64_t version);
     ErrorCode process(const uint8_t* buf, size_t bufLen, uint8_t fin);
     void resetObjectHeader();

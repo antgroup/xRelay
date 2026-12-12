@@ -2,6 +2,7 @@
 #include "MoqMessage.h"
 #include "MoqLogger.h"
 #include "MoqUtil.h"
+#include "MoqWire.h"
 #include "QuicUtil.h"
 #include <cstring>
 
@@ -1402,6 +1403,11 @@ int MoqMsgParser::parseRequestError(const uint8_t* buf, uint64_t bufLen, Request
     return processed;
 }
 
+int MoqMsgParser::readObjectInteger(const uint8_t* data, size_t size, uint64_t& value) const
+{
+    return version_ == kNativeMoqVersion ? moq::readVi64(data, size, value) : QuicUtil::readVint(data, data + size, &value);
+}
+
 int MoqMsgParser::parseSubgroupHeader(const uint8_t* buf,
                                       uint64_t bufLen,
                                       SubgroupHeader& subgroupHeader,
@@ -1420,7 +1426,7 @@ int MoqMsgParser::parseSubgroupHeader(const uint8_t* buf,
     // objectHeader.group = std::numeric_limits<uint64_t>::max();  // unset
     // objectHeader.id = std::numeric_limits<uint64_t>::max();     // unset
 
-    ret = QuicUtil::readVint(buf + processed, buf + bufLen, &subgroupHeader.trackAlias.value);
+    ret = readObjectInteger(buf + processed, bufLen - processed, subgroupHeader.trackAlias.value);
     if (ret <= 0) {
         MOQ_LOG_INFO("[MoqMsgParser][ParseSubgroupHeader] UNDERFLOW on trackAlias");
         code = ErrorCode::PARSE_UNDERFLOW;
@@ -1428,7 +1434,7 @@ int MoqMsgParser::parseSubgroupHeader(const uint8_t* buf,
     }
     processed += ret;
 
-    ret = QuicUtil::readVint(buf + processed, buf + bufLen, &subgroupHeader.groupId);
+    ret = readObjectInteger(buf + processed, bufLen - processed, subgroupHeader.groupId);
     if (ret <= 0) {
         MOQ_LOG_INFO("[MoqMsgParser][ParseSubgroupHeader] UNDERFLOW on group");
         code = ErrorCode::PARSE_UNDERFLOW;
@@ -1437,7 +1443,7 @@ int MoqMsgParser::parseSubgroupHeader(const uint8_t* buf,
     processed += ret;
 
     if (options.subgroupIdFormat == SubgroupIDFormat::Present) {
-        ret = QuicUtil::readVint(buf + processed, buf + bufLen, &subgroupHeader.subGroupId);
+        ret = readObjectInteger(buf + processed, bufLen - processed, subgroupHeader.subGroupId);
         if (ret <= 0) {
             MOQ_LOG_INFO("[MoqMsgParser][ParseSubgroupHeader] UNDERFLOW on subgroup");
             code = ErrorCode::PARSE_UNDERFLOW;
@@ -1489,7 +1495,7 @@ int MoqMsgParser::parseSubgroupObjectHeader(const uint8_t* buf,
     uint64_t processed = 0;
     int ret = 0;
 
-    ret = QuicUtil::readVint(buf + processed, buf + bufLen, &objectHeader.objectIdDelta);
+    ret = readObjectInteger(buf + processed, bufLen - processed, objectHeader.objectIdDelta);
     if (ret <= 0) {
         MOQ_LOG_INFO("[MoqMsgParser][ParseSubgroupObjectHeader] UNDERFLOW on id");
         code = ErrorCode::PARSE_UNDERFLOW;
@@ -1497,7 +1503,7 @@ int MoqMsgParser::parseSubgroupObjectHeader(const uint8_t* buf,
     }
     processed += ret;
     if (previousObjectID_.has_value()) {
-        constexpr uint64_t maxId = (uint64_t{1} << 62) - 1;
+        const uint64_t maxId = version_ == kNativeMoqVersion ? UINT64_MAX : (uint64_t{1} << 62) - 1;
         if (objectHeader.objectIdDelta >= maxId - *previousObjectID_) {
             code = ErrorCode::PROTOCOL_VIOLATION;
             return 0;
@@ -1530,7 +1536,7 @@ int MoqMsgParser::parseObjectStatusAndLength(const uint8_t* buf, uint64_t bufLen
     uint64_t processed = 0;
     int ret = 0;
 
-    ret = QuicUtil::readVint(buf + processed, buf + bufLen, &objectHeader.payloadLength);
+    ret = readObjectInteger(buf + processed, bufLen - processed, objectHeader.payloadLength);
     if (ret <= 0) {
         MOQ_LOG_INFO("[MoqMsgParser][ParseObjectStatusAndLength] UNDERFLOW on payloadLength");
         code = ErrorCode::PARSE_UNDERFLOW;
@@ -1540,7 +1546,7 @@ int MoqMsgParser::parseObjectStatusAndLength(const uint8_t* buf, uint64_t bufLen
 
     if (objectHeader.payloadLength == 0) {
         uint64_t objectStatus = 0;
-        ret = QuicUtil::readVint(buf + processed, buf + bufLen, &objectStatus);
+        ret = readObjectInteger(buf + processed, bufLen - processed, objectStatus);
         if (ret <= 0) {
             MOQ_LOG_INFO("[MoqMsgParser][ParseObjectStatusAndLength] UNDERFLOW on objectStatus");
             code = ErrorCode::PARSE_UNDERFLOW;

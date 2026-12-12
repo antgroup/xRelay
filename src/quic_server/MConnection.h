@@ -292,6 +292,10 @@ private:
                               bool fin) override;
     void onFetchStreamEnd(uint64_t request, uint64_t streamId) override;
 
+    struct NativeIngress;
+    std::unique_ptr<NativeIngress> native_;
+    bool ingressNative(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
+    bool ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
     void setSignalStream(StreamId id);
     bool dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool before);
     bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);

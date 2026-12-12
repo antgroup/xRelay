@@ -21,7 +21,8 @@ public:
 
 class StandaloneTestConnection : public MConnection {
 public:
-    explicit StandaloneTestConnection(uint64_t id, QuicConnType type = QuicConnTypeQuicRaw)
+    // The draft-14 fixtures use the WebTransport adapter. Native tests select raw QUIC explicitly.
+    explicit StandaloneTestConnection(uint64_t id, QuicConnType type = QuicConnTypeWt)
         : MConnection(id), type_(type), stream_(this, MCBidiStream), responseStream_(this, MCUniStream)
     {
         stream_.setStreamId(1);
@@ -277,13 +278,13 @@ protected:
         relay_->disconnectAllSessions();
         relay_.reset();
     }
-    std::shared_ptr<MoqSession> connect(bool setup = true, QuicConnType type = QuicConnTypeQuicRaw)
+    std::shared_ptr<MoqSession> connect(bool setup = true, QuicConnType type = QuicConnTypeWt)
     {
         const uint64_t id = connections_.size() + 101;
         connections_.push_back(std::make_unique<StandaloneTestConnection>(id, type));
         service_.connections[id] = connections_.back().get();
         connections_.back()->setIngressObserver(relay_.get());
-        relay_->onConnectionCreate(id, type == QuicConnTypeWebSocket ? ConnectionType::WebSocket : ConnectionType::Quic);
+        relay_->onConnectionCreate(id, type == QuicConnTypeWebSocket ? ConnectionType::WebSocket : ConnectionType::WebTransport);
         auto session = relay_->connMap_.at(id);
         connections_.back()->ingressStreamCreate(1, MCBidiStream, CreateDir::Passive, relay_->moqStreamLimit());
         session->handleStreamCreate(1, MCBidiStream, CreateDir::Passive);
@@ -1369,7 +1370,104 @@ TEST_F(StandaloneRelayTest, OwnerReportsFetchInterruptionOnlyAfterHeaderAndBefor
     EXPECT_EQ(receiver.interruptions, (std::vector<std::pair<StreamId, uint64_t>>{{6, 0}}));
 }
 
-TEST_F(StandaloneRelayTest, OwnerAdoptsActiveQuicControlWithoutCreateCallback)
+TEST_F(StandaloneRelayTest, NativeSubgroupUsesVi64AfterStreamClassification)
+{
+    struct Receiver : QServiceObserver
+    {
+        void onConnectionCreate(uint64_t, ConnectionType) override {}
+        void onConnectionDestroy(uint64_t) override {}
+        void onObjectHeader(uint64_t, StreamId, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool before) override
+        {
+            EXPECT_FALSE(before);
+            EXPECT_EQ(subgroup.trackAlias.value, 128u);
+            EXPECT_EQ(subgroup.groupId, 100u);
+            EXPECT_EQ(object.objectId, 256u);
+            ++objects;
+        }
+        size_t objects = 0;
+    } receiver;
+    StandaloneTestConnection conn(100, QuicConnTypeQuicRaw);
+    conn.setIngressObserver(&receiver);
+    ASSERT_TRUE(conn.ingressStreamCreate(2, MCUniStream, CreateDir::Passive, 3));
+    const uint8_t setup[] = {0xaf, 0, 0, 0};
+    ASSERT_TRUE(conn.ingressData(2, setup, sizeof(setup), false, true));
+    conn.bindInboundAlias(128, 1);
+    ASSERT_TRUE(conn.ingressStreamCreate(6, MCUniStream, CreateDir::Passive, 3));
+    // No priority, explicit subgroup ID. Split inside the alias.
+    const uint8_t subgroup[] = {0x34, 0x80, 0x80, 100, 0, 0x81, 0, 1, 42};
+    ASSERT_TRUE(conn.ingressData(6, subgroup, 2, false, true));
+    ASSERT_TRUE(conn.ingressData(6, subgroup + 2, sizeof(subgroup) - 2, true, true));
+    EXPECT_EQ(receiver.objects, 1u);
+}
+
+TEST_F(StandaloneRelayTest, NativeControlAndRequestStreamLifetimes)
+{
+    struct Receiver : QServiceObserver
+    {
+        std::vector<std::pair<StreamId, moq::Type>> messages;
+        size_t failures = 0;
+        void onConnectionCreate(uint64_t, ConnectionType) override {}
+        void onConnectionDestroy(uint64_t) override {}
+        void onMoqMessage(uint64_t, StreamId id, const moq::Message& message, size_t) override
+        {
+            messages.emplace_back(id, message.type);
+        }
+        void onProtocolViolation(uint64_t, StreamId, bool, const char*, uint16_t) override
+        {
+            ++failures;
+        }
+    } receiver;
+    StandaloneTestConnection conn(100, QuicConnTypeQuicRaw);
+    conn.setIngressObserver(&receiver);
+    ASSERT_TRUE(conn.ingressStreamCreate(2, MCUniStream, CreateDir::Passive, 3));
+    ASSERT_TRUE(conn.ingressStreamCreate(3, MCBidiStream, CreateDir::Passive, 3));
+    const uint8_t setup[] = {0xaf, 0, 0, 0};
+    const uint8_t request[] = {0x0d, 0, 4, 0, 0, 0, 0};
+    ASSERT_TRUE(conn.ingressData(2, setup, 1, false, true));
+    ASSERT_TRUE(conn.ingressData(3, request, sizeof(request), true, true));
+    EXPECT_TRUE(receiver.messages.empty());
+    ASSERT_TRUE(conn.ingressStreamClose(3));
+    ASSERT_TRUE(conn.ingressData(2, setup + 1, 3, false, true));
+    ASSERT_TRUE(conn.ingressStreamCreate(4, MCBidiStream, CreateDir::Passive, 3));
+    ASSERT_TRUE(conn.ingressData(4, request, 2, false, true));
+    ASSERT_TRUE(conn.ingressStreamClose(4));
+    ASSERT_TRUE(conn.ingressStreamCreate(6, MCBidiStream, CreateDir::Passive, 3));
+    ASSERT_TRUE(conn.ingressData(6, request, sizeof(request), true, true));
+    ASSERT_TRUE(conn.ingressStreamClose(6));
+    EXPECT_EQ(receiver.failures, 0u);
+    EXPECT_EQ(receiver.messages, (std::vector<std::pair<StreamId, moq::Type>>{{2, moq::Type::SETUP}, {6, moq::Type::TRACK_STATUS}}));
+    ASSERT_TRUE(conn.ingressStreamClose(2));
+    EXPECT_EQ(receiver.failures, 1u);
+}
+
+TEST_F(StandaloneRelayTest, NativeRejectsMisplacedSetupAndRepeatedControl)
+{
+    struct Receiver : QServiceObserver
+    {
+        size_t failures = 0;
+        void onConnectionCreate(uint64_t, ConnectionType) override {}
+        void onConnectionDestroy(uint64_t) override {}
+        void onProtocolViolation(uint64_t, StreamId, bool, const char*, uint16_t) override
+        {
+            ++failures;
+        }
+    };
+    for (StreamId id : {2, 3, 4}) {
+        Receiver receiver;
+        StandaloneTestConnection conn(100, QuicConnTypeQuicRaw);
+        conn.setIngressObserver(&receiver);
+        const uint8_t setup[] = {0xaf, 0, 0, 0};
+        ASSERT_TRUE(conn.ingressStreamCreate(2, MCUniStream, CreateDir::Passive, 3));
+        ASSERT_TRUE(conn.ingressData(2, setup, sizeof(setup), false, true));
+        if (id != 2) {
+            ASSERT_TRUE(conn.ingressStreamCreate(id, id == 3 ? MCBidiStream : MCUniStream, CreateDir::Passive, 3));
+        }
+        ASSERT_TRUE(conn.ingressData(id, setup, sizeof(setup), false, false));
+        EXPECT_EQ(receiver.failures, 1u);
+    }
+}
+
+TEST_F(StandaloneRelayTest, OwnerAdoptsActiveWebTransportControlWithoutCreateCallback)
 {
     struct Receiver : QServiceObserver
     {
@@ -1396,7 +1494,7 @@ TEST_F(StandaloneRelayTest, OwnerAdoptsActiveQuicControlWithoutCreateCallback)
     ErrorCode error = ErrorCode::NO_ERROR;
     const auto size = writer.writeServerSetup(wire, sizeof(wire), setup, error);
     ASSERT_GT(size, 0);
-    // The fixture registers stream 1 as an active QUIC bidi shell, with no ingress create event.
+    // The fixture registers stream 1 as an active WebTransport bidi shell, with no ingress create event.
     ASSERT_TRUE(conn.ingressData(1, wire, size, false, true));
     EXPECT_EQ(receiver.setupStream, 1u);
     EXPECT_EQ(receiver.rawCallbacks, 0u);

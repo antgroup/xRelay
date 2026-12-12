@@ -10,6 +10,48 @@ namespace {
 constexpr size_t kControlBufferLimit = 10 * 1024;
 }
 
+bool moq::ControlStream::accept(const Message& message)
+{
+    if (!setupReceived) {
+        setupReceived = message.type == Type::SETUP;
+        return setupReceived;
+    }
+    if (message.type != Type::GOAWAY || goAwayReceived || !std::get<GoAway>(message.body).uri.empty())
+        return false;
+    goAwayReceived = true;
+    return true;
+}
+
+bool MoqRequestStream::accept(const moq::Message& message)
+{
+    using moq::Type;
+    const auto type = message.type;
+    if (request) {
+        if (type == Type::GOAWAY) {
+            if (goAwayReceived || !std::get<moq::GoAway>(message.body).uri.empty())
+                return false;
+            goAwayReceived = true;
+            return true;
+        }
+        if (type == Type::REQUEST_UPDATE)
+            return *request != Type::TRACK_STATUS;
+        return *request == Type::PUBLISH && type == Type::PUBLISH_DONE;
+    }
+    switch (type) {
+        case Type::SUBSCRIBE:
+        case Type::PUBLISH:
+        case Type::FETCH:
+        case Type::TRACK_STATUS:
+        case Type::PUBLISH_NAMESPACE:
+        case Type::SUBSCRIBE_NAMESPACE:
+        case Type::SUBSCRIBE_TRACKS:
+            request = type;
+            return true;
+        default:
+            return false;
+    }
+}
+
 MoqControlStream::MoqControlStream(uint64_t version) : buffer_(std::make_unique<uint8_t[]>(kControlBufferLimit))
 {
     parser_.setVersion(version);
@@ -333,6 +375,15 @@ MoqMediaStream::MoqMediaStream(StreamId streamId, MediaCallback* cbk, const std:
 MoqMediaStream::~MoqMediaStream()
 {
     MOQ_LOG_DEBUG("{}[~MoqMediaStream] destroy", logPreffix_);
+}
+
+void MoqMediaStream::startSubgroup(uint64_t type)
+{
+    setSelectVersion(kNativeMoqVersion);
+    subgroupHeader_.type = type;
+    subgroupOptions_ = MoqUtil::getSubgroupOptions(selectedVersion_, static_cast<StreamType>(type));
+    streamType_ = StreamType::SUBGROUP_HEADER_SG;
+    parseState_ = ParseState::OBJECT_STREAM;
 }
 
 void MoqMediaStream::setSelectVersion(const uint64_t version)

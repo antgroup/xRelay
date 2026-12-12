@@ -81,6 +81,9 @@ public:
 
     std::optional<uint64_t> previousObjectID_;
     std::optional<uint64_t> version_;
+
+private:
+    int readObjectInteger(const uint8_t* data, size_t size, uint64_t& value) const;
 };
 
 class MoqMsgWriter {

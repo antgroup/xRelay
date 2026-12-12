@@ -86,6 +86,7 @@ enum class BidiErrorCode : uint64_t {
     INTERNAL = 6,
 };
 
+inline constexpr uint64_t kNativeMoqVersion = 22;
 inline constexpr uint64_t kRelayMoqVersion = 0xff00000e;
 
 enum class StreamType : uint64_t {

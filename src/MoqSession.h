@@ -139,6 +139,8 @@ public:
     bool hasConnection() const { return connectionAlive_ && qService_ && !qService_->isConnectionClosed(connId_); }
     void attachConnection(QService* service, uint64_t connId, ConnectionType type);
     void detachConnection();
+    void sendSetup();
+    void handleMoqMessage(StreamId stream, const moq::Message& message);
     void handleStreamCreate(StreamId streamId, MCStreamType streamType, CreateDir createDir, bool beforeSetup = false);
     void handleStreamOpenFailed(StreamId streamId, MCStreamType streamType);
     void handleStreamClose(StreamId streamId, const StreamCloseStats& stats);
@@ -360,6 +362,9 @@ public:
     uint64_t connId_ = 0;
     bool connectionAlive_ = false;
     ConnectionType connectionType_ = ConnectionType::Quic;
+    StreamId sendControlId_ = 0;
+    StreamId receiveControlId_ = 0;
+    bool peerGoingAway_ = false;
     StreamId signalStreamId_ = 0;
     bool signalStreamEstablished_ = false;
     SessionStatus status_ = SessionStatusCreated;

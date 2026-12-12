@@ -109,6 +109,8 @@ void MoqRelay::onConnectionCreate(uint64_t connId, ConnectionType type)
     }
 
     session->status_ = MoqSession::SessionStatusConnected;
+    if (type == ConnectionType::Quic)
+        session->sendSetup();
     MOQ_LOG_INFO("[Relay][onConnectionCreate] connected session:{}", session->logPreffix_);
 }
 
@@ -487,6 +489,12 @@ void MoqRelay::handleSignal(uint64_t conn, StreamId stream, const Message& messa
 {
     if (auto session = sessionFor(conn); session && session->acceptSignal(stream, beforeSetup))
         (session.get()->*handler)(message);
+}
+
+void MoqRelay::onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t)
+{
+    if (auto session = sessionFor(conn))
+        session->handleMoqMessage(stream, message);
 }
 
 void MoqRelay::onClientSetup(uint64_t conn, StreamId stream, const ClientSetup& message, bool beforeSetup)

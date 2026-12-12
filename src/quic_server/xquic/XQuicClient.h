@@ -120,8 +120,8 @@ public:
         appCbs_.dgram_cbs.datagram_acked_notify = datagramAckedNotify;
         appCbs_.dgram_cbs.datagram_mss_updated_notify = datagramMssUpdatedNotify;
 
-        // Register the moq-00 protocol by default.
-        xqc_engine_register_alpn(engine_, "moq-00", 6, &appCbs_, nullptr);
+        // Register the moqt-22 protocol by default.
+        xqc_engine_register_alpn(engine_, kMoqAlpn, sizeof(kMoqAlpn) - 1, &appCbs_, nullptr);
 
         // Register socket readability with the Reactor.
         if (!reactor_->addReadable(fd_, this, this)) {

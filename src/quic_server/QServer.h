@@ -109,13 +109,13 @@ public:
         /**
          * @brief ALPN/protocol name for dispatching a custom raw QUIC application protocol.
          *
-         * Example: "moq-00".
+         * Example: "moqt-22".
          *
          * Notes:
          * - ALPN identifies the application protocol negotiated during the TLS handshake.
          * - If the server supports both H3/WT and raw QUIC, use a distinct non-"h3*" name for the custom protocol.
          */
-        std::string quicProName = "moq-00";
+        std::string quicProName = kMoqAlpn;
 
         /**
          * @brief Server event observer; the application manages its lifetime.

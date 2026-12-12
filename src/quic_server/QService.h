@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "QServerDef.h"
 #include "MConnection.h"
+#include "MoqWire.h"
+#include "QServerDef.h"
 #include "websocket/WebSocketConfig.h"
 #include <cstdint>
 #include <map>
@@ -23,6 +24,7 @@ public:
     {
         return 0;
     }
+    virtual void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) {}
     virtual void onClientSetup(uint64_t conn, StreamId stream, const ClientSetup&, bool beforeSetup) {}
     virtual void onServerSetup(uint64_t conn, StreamId stream, const ServerSetup&, bool beforeSetup) {}
     virtual void onPublishNamespace(uint64_t conn, StreamId stream, const PublishNamespace&, bool beforeSetup) {}
@@ -154,9 +156,9 @@ struct QServiceConnConfig
     /**
      * @brief ALPN protocol name.
      *
-     * Examples: "moq-00", "h3".
+     * Examples: "moqt-22", "h3".
      */
-    std::string alpn = "moq-00";
+    std::string alpn = kMoqAlpn;
 
     /**
      * @brief Application data passed through to the connection.
@@ -211,7 +213,7 @@ struct QServiceConfig
     /**
      * @brief ALPN name of the custom application protocol.
      */
-    std::string quicProName = "moq-00";
+    std::string quicProName = kMoqAlpn;
 
     /**
      * @brief xquic log level.

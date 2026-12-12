@@ -88,7 +88,7 @@ int main(int argc, char* argv[])
     cfg.listenPort = 11000;
     cfg.certFile = "cert/certificate.pem";
     cfg.certKeyFile = "cert/certificate.key";
-    cfg.quicProName = "moq-00";
+    cfg.quicProName = kMoqAlpn;
     cfg.logLevel = 5;
     cfg.obs = &obs;
 
