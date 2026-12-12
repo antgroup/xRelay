@@ -2408,9 +2408,9 @@ TEST_F(StandaloneRelayTest, DirectFetchPayloadRangeAndFinBeforeOkPreserveLifecyc
     publisher->onFetchStreamEnd(requestId, 9);
     ASSERT_EQ(1u, track->fetchers_.size());
     EXPECT_TRUE(track->fetchers_[0].publisherStreamEnded);
-    EXPECT_FALSE(track->fetchers_[0].fetcherStreamEnded);
+    EXPECT_FALSE(track->fetchers_[0].downstreamSendComplete);
     relay_->onFetchSendResult(subscriber->getConnId(), 6, true);
-    EXPECT_TRUE(track->fetchers_[0].fetcherStreamEnded);
+    EXPECT_TRUE(track->fetchers_[0].downstreamSendComplete);
     EXPECT_TRUE(connections_.back()->fetchSendStreams_.empty());
 
     // The owner opens one stream, uses the downstream request ID, and accepts one FIN.
@@ -3158,6 +3158,46 @@ TEST_F(StandaloneRelayTest, FetchEndDistinguishesAcceptedPayloadFinFromReset)
     reset.unregisterStream(&reset.responseStream_);
     EXPECT_LT(reset.relayFetchStreamEnd(6), 0);
     EXPECT_TRUE(reset.fetchSendStreams_.empty());
+}
+
+TEST_F(StandaloneRelayTest, FetchCancellationKeepsSameRequestOnOtherSessionUntilSendCompletes)
+{
+    auto publisher = connect();
+    publish(publisher);
+    auto first = connect();
+    auto second = connect();
+    auto track = startFetch(first);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(track, startFetch(second));
+    ASSERT_EQ(2u, track->fetchers_.size());
+    ASSERT_TRUE(track->fetchers_.front().publisherRequestId);
+    ASSERT_TRUE(track->fetchers_.back().publisherRequestId);
+    const auto firstId = *track->fetchers_.front().publisherRequestId;
+    const auto secondId = *track->fetchers_.back().publisherRequestId;
+    ASSERT_NE(firstId, secondId);
+    publisher->onFetchStreamBegin(firstId, 10);
+    publisher->onFetchStreamBegin(secondId, 14);
+
+    // Both downstream sessions used request 6. A late result must not touch its other owner.
+    first->onFetchCancel({6});
+    relay_->onFetchSendResult(first->getConnId(), 6, false);
+    publisher->onFetchStreamEnd(firstId, 10);
+    publisher->onFetchStreamEnd(secondId, 10);
+    ASSERT_EQ(1u, track->fetchers_.size());
+    EXPECT_EQ(second.get(), track->fetchers_.front().fetcherSession);
+    EXPECT_FALSE(track->fetchers_.front().publisherStreamEnded);
+    EXPECT_FALSE(publisher->getFetchTrack().count(firstId));
+
+    ASSERT_NE(nullptr, publisher->requestStreams_.find(secondId));
+    publisher->handleMoqMessage(publisher->requestStreams_.find(secondId)->streamId, {moq::Type::FETCH_OK, moq::FetchOk{0, {1, 9}, {}}});
+    publisher->onFetchStreamEnd(secondId, 14);
+    ASSERT_EQ(1u, track->fetchers_.size());
+    EXPECT_TRUE(second->getFetchTrack().count(6));
+    relay_->onFetchSendResult(second->getConnId(), 6, true);
+    EXPECT_TRUE(track->fetchers_.empty());
+    EXPECT_TRUE(second->getFetchTrack().empty());
+    EXPECT_TRUE(publisher->getFetchTrack().empty());
+    EXPECT_EQ(track, relay_->namespaceManager_.findTrack(name_));
 }
 
 TEST_F(StandaloneRelayTest, FetchOwnerFailureCancelsPendingCompletion)

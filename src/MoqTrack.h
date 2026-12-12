@@ -148,7 +148,8 @@ struct TrackFetcher
     bool skipObject = false;
     std::optional<AbsoluteLocation> lastSent;
     bool publisherStreamEnded = false;
-    bool fetcherStreamEnded = false;
+    // Transport owner confirmed the last downstream write, independently of FETCH_OK and upstream FIN.
+    bool downstreamSendComplete = false;
 };
 
 struct FetcherFilter
@@ -287,7 +288,6 @@ public:
     TrackAlias alias_;
     TrackPublisher publisher_;                  // Publisher session information associated with this track.
     std::vector<TrackSubscriber> subscribers_;  // non-owning
-    std::vector<TrackFetcher> fetchers_;        // non-owning sessions, finite Fetch lifetime
     TrackStat stat_;
 
     void setPublishParamsCache(const RelayParameters& params)
@@ -363,10 +363,20 @@ private:
                                    const moq::Properties& properties,
                                    std::optional<uint64_t> subgroup,
                                    std::optional<uint64_t> priority) const;
+
+    // Direct FETCH and Fill share a lifetime. Only Fill refers to a live subscription.
+    std::vector<TrackFetcher> fetchers_;
+    using FetcherIt = std::vector<TrackFetcher>::iterator;
+    FetcherIt findFetcher(const FetcherFilter& filter);
+    FetcherIt findFetchStream(MoqSession* source, uint64_t requestId, uint64_t streamId);
+    void failFetchRelay(FetcherIt fetcher, const char* reason);
+    void finishFetchIfReady(FetcherIt fetcher);
+    void cancelFills(MoqSession* session, uint64_t subscriptionId);
     void startFill(const TrackSubscriber& subscriber, uint64_t requestId, const moq::Fill& fill);
     void expireFetch(MoqSession* session, uint64_t requestId);
     bool beginFetcherStream(TrackFetcher& fetcher);
-    bool removeFetcherInternal(size_t index, const FetcherRemoveEvent& event);
+    void reportFetchFailure(TrackFetcher& fetcher, RequestErrorCode code, const std::string& reason);
+    void removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& event);
     bool removeSubscriberInternal(size_t index, const SubscriberRemoveEvent& event);
 };
 

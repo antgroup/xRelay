@@ -1323,47 +1323,35 @@ void MoqSession::onDatagram(const DatagramObjectHeader& header, const uint8_t* p
     it->second.mediaCallback->onDatagram(header, payload, size);
 }
 
-void MoqSession::onFetchStreamBegin(uint64_t requestId, uint64_t streamId)
+std::shared_ptr<Track> MoqSession::findFetchTrack(uint64_t requestId)
 {
     auto it = trackFetchMap_.find(requestId);
-    if (it == trackFetchMap_.end()) {
-        MOQ_LOG_WARN("{}[onFetchStreamBegin] requestId:{} has no Track route", logPreffix_, requestId);
-        return;
-    }
+    if (it == trackFetchMap_.end())
+        return nullptr;
     auto track = it->second.lock();
-    if (!track) {
+    if (!track)
         trackFetchMap_.erase(it);
-        return;
-    }
-    track->receiveFetchStreamBegin(this, requestId, streamId);
+    return track;
+}
+
+void MoqSession::onFetchStreamBegin(uint64_t requestId, uint64_t streamId)
+{
+    if (auto track = findFetchTrack(requestId))
+        track->receiveFetchStreamBegin(this, requestId, streamId);
+    else
+        MOQ_LOG_WARN("{}[onFetchStreamBegin] requestId:{} has no Track route", logPreffix_, requestId);
 }
 
 void MoqSession::onFetchObjectHeader(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header)
 {
-    auto it = trackFetchMap_.find(requestId);
-    if (it == trackFetchMap_.end()) {
-        return;
-    }
-    auto track = it->second.lock();
-    if (!track) {
-        trackFetchMap_.erase(it);
-        return;
-    }
-    track->receiveFetchObjectHeader(this, requestId, streamId, header);
+    if (auto track = findFetchTrack(requestId))
+        track->receiveFetchObjectHeader(this, requestId, streamId, header);
 }
 
 void MoqSession::onFetchObjectStatus(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header)
 {
-    auto it = trackFetchMap_.find(requestId);
-    if (it == trackFetchMap_.end()) {
-        return;
-    }
-    auto track = it->second.lock();
-    if (!track) {
-        trackFetchMap_.erase(it);
-        return;
-    }
-    track->receiveFetchObjectStatus(this, requestId, streamId, header);
+    if (auto track = findFetchTrack(requestId))
+        track->receiveFetchObjectStatus(this, requestId, streamId, header);
 }
 
 void MoqSession::onFetchObjectPayload(uint64_t requestId,
@@ -1374,32 +1362,16 @@ void MoqSession::onFetchObjectPayload(uint64_t requestId,
                                       bool objectComplete,
                                       bool streamEof)
 {
-    auto it = trackFetchMap_.find(requestId);
-    if (it == trackFetchMap_.end()) {
-        return;
-    }
-    auto track = it->second.lock();
-    if (!track) {
-        trackFetchMap_.erase(it);
-        return;
-    }
-    track->receiveFetchObjectPayload(this, requestId, streamId, objectHeader, payload, size, objectComplete, streamEof);
+    if (auto track = findFetchTrack(requestId))
+        track->receiveFetchObjectPayload(this, requestId, streamId, objectHeader, payload, size, objectComplete, streamEof);
 }
 
 void MoqSession::onFetchStreamEnd(uint64_t requestId, uint64_t streamId)
 {
     if (processingMedia_)
         processingMedia_->finished = true;
-    auto it = trackFetchMap_.find(requestId);
-    if (it == trackFetchMap_.end()) {
-        return;
-    }
-    auto track = it->second.lock();
-    if (!track) {
-        trackFetchMap_.erase(it);
-        return;
-    }
-    track->receiveFetchStreamEnd(this, requestId, streamId);
+    if (auto track = findFetchTrack(requestId))
+        track->receiveFetchStreamEnd(this, requestId, streamId);
 }
 
 bool MoqSession::relayFetchStreamBegin(uint64_t requestId)

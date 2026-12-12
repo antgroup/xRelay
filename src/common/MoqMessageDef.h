@@ -307,6 +307,22 @@ struct LocationFilter
     Kind kind = Kind::None;
     AbsoluteLocation start;
     AbsoluteLocation end;
+
+    void resolveRelativeStart(const std::optional<AbsoluteLocation>& largest)
+    {
+        if (kind != Kind::RelativeStart)
+            return;
+        const auto count = start.group;
+        uint64_t group = 0;
+        if (largest) {
+            if (!count)
+                group = largest->group == UINT64_MAX ? UINT64_MAX : largest->group + 1;
+            else if (largest->group >= count - 1)
+                group = largest->group - (count - 1);
+        }
+        start = {group, 0};
+        kind = Kind::AbsoluteStart;
+    }
 };
 
 struct RangeFilters;

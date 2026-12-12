@@ -42,24 +42,8 @@ public:
 
     bool empty() const
     {
-        bool nodeNoPublish = true;
-        bool nodeNoSubscribe = true;
-
-        if (!nsSubscribers_.empty()) {
-            nodeNoSubscribe = false;
-        }
-        for (auto& track : tracks_) {
-            if (track.second->publisher_.session) {
-                nodeNoPublish = false;
-            }
-            if (!track.second->subscribers_.empty()) {
-                nodeNoSubscribe = false;
-            }
-            if (!track.second->fetchers_.empty()) {
-                nodeNoSubscribe = false;
-            }
-        }
-        return children_.empty() && nodeNoPublish && nodeNoSubscribe && bizTracks_.empty() && namespacePublishers_.empty();
+        return children_.empty() && nsSubscribers_.empty() && bizTracks_.empty() && namespacePublishers_.empty() &&
+               std::all_of(tracks_.begin(), tracks_.end(), [](const auto& entry) { return entry.second->empty(); });
     }
 
     std::shared_ptr<Track> getTrack(std::string_view trackId)

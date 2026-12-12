@@ -406,6 +406,7 @@ private:
     void handleNativeResponse(uint64_t id, const moq::Message& message);
     bool replyNative(uint64_t requestId, const moq::Message& message, bool fin = false);
     void closeNativeRequest(StreamId stream);
+    std::shared_ptr<Track> findFetchTrack(uint64_t requestId);
     ReceivedMedia* processingMedia_ = nullptr;
     std::optional<SubgroupHeader> downstreamSubgroup(const std::string& name, SubgroupHeader subgroup);
     void advancePublication(uint64_t alias, bool expire = false);

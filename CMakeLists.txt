@@ -94,6 +94,7 @@ set(MOQ_SOURCES
     ${PROJECT_SOURCE_DIR}/src/biz/MoqBizSession.cpp
     ${PROJECT_SOURCE_DIR}/src/biz/MoqBizTrack.cpp
     ${PROJECT_SOURCE_DIR}/src/MoqTrack.cpp
+    ${PROJECT_SOURCE_DIR}/src/MoqTrackFetch.cpp
     ${PROJECT_SOURCE_DIR}/src/biz/MoqTrackNameUtil.cpp
     ${PROJECT_SOURCE_DIR}/src/util/config/RelayConfig.cpp
     ${PROJECT_SOURCE_DIR}/src/Version.c
