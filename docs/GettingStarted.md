@@ -88,6 +88,9 @@ are rejected with exit code `2`.
 
 Standalone, Relative Joining and Absolute Joining Fetch use a publisher connected to the same relay. xRelay does not cache objects.
 
+When responding to a relay-initiated Fetch, use the relay's original request
+ID. Only the endpoint that initiated a Fetch can cancel it.
+
 For a specific track, wait for publication to succeed before subscribing. A
 namespace subscription can be established first and receive later local
 publications. For a track with no known publisher, the relay tries publishers

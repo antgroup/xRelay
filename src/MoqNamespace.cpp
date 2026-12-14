@@ -483,7 +483,7 @@ void MoqNamespaceManager::rejectPendingSubscribers(const FullTrackName& fullTrac
     if (!node)
         return;
     if (auto track = node->getTrack(fullTrackName.trackName)) {
-        track->rejectPendingSubscribers(fullTrackName, error);
+        track->rejectPendingSubscribers(error);
         if (track->empty()) {
             node->eraseTrack(fullTrackName.trackName);
             pruneEmptyUpwardsUnlock(path);

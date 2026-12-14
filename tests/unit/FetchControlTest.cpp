@@ -10,13 +10,13 @@
 
 namespace {
 
-using SendFetchSignature = std::optional<uint64_t> (MoqSession::*)(Fetch);
+using SendFetchSignature = std::optional<uint64_t> (MoqSession::*)(Fetch, std::weak_ptr<Track>);
 using SendFetchOkSignature = bool (MoqSession::*)(const FetchOk&);
 using AddFetcherSignature = bool (Track::*)(MoqSession*, const Fetch&);
 using SetFetchPublisherSignature = void (Track::*)(MoqSession*);
 using NotifyFetchOkSignature = bool (Track::*)(MoqSession*, const FetchOk&);
 using RemoveFetchersSignature = size_t (Track::*)(const FetcherFilter&, const FetcherRemoveEvent&);
-using GetFetchTrackSignature = std::map<uint64_t, FullTrackName>& (MoqSession::*)();
+using FetchContextsSignature = const std::map<uint64_t, MoqSession::FetchContext>& (MoqSession::*)() const;
 
 static_assert(std::is_same_v<decltype(&MoqSession::sendFetch), SendFetchSignature>);
 static_assert(std::is_same_v<decltype(&MoqSession::sendFetchOk), SendFetchOkSignature>);
@@ -24,7 +24,7 @@ static_assert(std::is_same_v<decltype(&Track::addFetcher), AddFetcherSignature>)
 static_assert(std::is_same_v<decltype(&Track::setFetchPublisher), SetFetchPublisherSignature>);
 static_assert(std::is_same_v<decltype(&Track::notifyFetchOk), NotifyFetchOkSignature>);
 static_assert(std::is_same_v<decltype(&Track::removeFetchers), RemoveFetchersSignature>);
-static_assert(std::is_same_v<decltype(&MoqSession::getFetchTrack), GetFetchTrackSignature>);
+static_assert(std::is_same_v<decltype(&MoqSession::fetchContexts), FetchContextsSignature>);
 
 template <typename T, typename = void>
 struct HasSendFetch : std::false_type
