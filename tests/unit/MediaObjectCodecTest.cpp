@@ -63,8 +63,6 @@ TEST(MediaObjectCodecTest, SubgroupHeaderWritesExplicitSubgroupId)
 
 class CapturingMediaCallback : public MediaCallback {
 public:
-    void onConnectionError() override {}
-
     void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions&) override
     {
         subgroupBegins.push_back(header);

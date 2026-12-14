@@ -39,18 +39,19 @@ public:
     virtual RequestErrorCode onPublishNamespace(MoqSession* session, const PublishNamespace& publishNamespace) = 0;
     virtual void onPublishNamespaceDone(MoqSession* session, const TrackNamespace& trackNamespace, uint64_t requestId) = 0;
     virtual void onPublishOk(MoqSession* session, const Publish& publish, const PublishOk& publishOk) = 0;
-    virtual void onPublish(MoqSession* session, const Publish& publish) = 0;
+    virtual std::shared_ptr<Track> onPublish(MoqSession* session, const Publish& publish) = 0;
     virtual void onPublishDraining(MoqSession* session, const FullTrackName& name, const PublishDone& done) = 0;
     virtual RequestErrorCode onPublishDone(MoqSession* session, const FullTrackName& fullTrackName, const PublishDone& publishDone) = 0;
-    virtual void onSubscribe(MoqSession* session, const Subscribe& subscribe) = 0;
+    virtual RequestErrorCode onSubscribe(MoqSession* session, const Subscribe& subscribe) = 0;
     virtual void onPublisherLocation(MoqSession*, const FullTrackName&, uint64_t, AbsoluteLocation) = 0;
     virtual void onSubscribeUpdate(MoqSession* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) = 0;
     virtual RequestErrorCode onUnSubscribe(MoqSession* session, const FullTrackName& fullTrackName, uint64_t requestId) = 0;
     virtual void onRequestGoAway(MoqSession* session, const FullTrackName& name, uint64_t id, uint64_t timeoutMs) = 0;
-    virtual std::shared_ptr<MediaCallback>
+    virtual std::shared_ptr<Track>
     onSubscribeOk(MoqSession* session, const SubscribeOk& ok, const Subscribe& subscribe, std::optional<uint64_t> replaces) = 0;
     virtual void onSubscribeError(MoqSession* session, const FullTrackName& fullTrackName, RequestErrorCode error) = 0;
-    virtual void onSubscribeNamespace(MoqSession* session, const SubscribeNamespace& subscribeNamespace) = 0;
+    virtual void sendExistingTracks(MoqSession* session, const SubscribeNamespace& subscribeNamespace) = 0;
+    virtual RequestErrorCode onSubscribeNamespace(MoqSession* session, const SubscribeNamespace& subscribeNamespace) = 0;
     virtual std::optional<moq::RequestOk> trackStatus(const FullTrackName& name) = 0;
     virtual RequestErrorCode
     onUnSubscribeNamespace(MoqSession* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) = 0;
@@ -75,7 +76,7 @@ struct PubSubInfo
     bool waitingForPublisher = false;
     GroupOrder groupOrder = GroupOrder::Default;
 };
-class MoqSession : public MediaCallback, public std::enable_shared_from_this<MoqSession> {
+class MoqSession : public QConnectionObserver, public std::enable_shared_from_this<MoqSession> {
 public:
     typedef enum SessionStatus {
         SessionStatusCreated,
@@ -104,7 +105,7 @@ public:
     };
     struct PublishAliasInstance
     {
-        std::shared_ptr<MediaCallback> mediaCallback;
+        std::shared_ptr<Track> track;
         std::string tiid;
         uint64_t requestId = 0;
         uint64_t publication = 0;
@@ -142,21 +143,19 @@ public:
         return weak_from_this();
     }
 
-    bool hasConnection() const { return connectionAlive_ && qService_ && !qService_->isConnectionClosed(connId_); }
+    bool hasConnection() const
+    {
+        return connectionAlive_ && qService_ && !qService_->isConnectionClosed(connId_);
+    }
     void attachConnection(QService* service, uint64_t connId, ConnectionType type);
     void detachConnection();
     void sendSetup();
-    void handleMoqMessage(StreamId stream, const moq::Message& message);
-    void handleStreamOpenFailed(StreamId streamId, MCStreamType streamType);
-    void handleStreamClose(StreamId streamId, const StreamCloseStats& stats);
+    void onMoqMessage(StreamId stream, const moq::Message& message) override;
+    void onStreamOpenFailed(uint64_t, StreamId streamId, MCStreamType streamType) override;
+    void onStreamClose(uint64_t, StreamId streamId, const StreamCloseStats& stats) override;
+    void onStreamData(uint64_t, StreamId id, const uint8_t* data, size_t size, bool fin, bool before) override;
+    void onProtocolViolation(uint64_t, StreamId, bool, const char* reason, uint16_t code) override;
     bool acceptInput(StreamId id, bool beforeSetup);
-    void handleBizData(StreamId id, const uint8_t* data, size_t size, bool end);
-    void handleMediaEvent(StreamId id, const std::function<void(MoqSession&)>& event);
-    void handleMaxStreamsUpdate(MCStreamType type, uint64_t maxStreams);
-    virtual void onConnectionError() override
-    {
-        MOQ_LOG_WARN("{}[OnConnectionError] connection error occurred", logPreffix_);
-    }
     virtual void setSignalObserver(MoqSessionSignalObserver* o);
 
     MoqBizSession& bizSession()
@@ -168,15 +167,14 @@ public:
         return bidiChannelVersion_ == BIDI_CHANNEL_VERSION;
     }
     void onPublish(const Publish& publish);
-    void onPublishRestore(const Publish& publish, RequestErrorCode result, std::shared_ptr<MediaCallback> obs);
     void sendPublishSkipped(const FullTrackName& name);
     uint64_t sendPublish(Publish publish);
     void onPublishOk(const PublishOk& publishOk);
     void onPublishDone(PublishDone publishDone);
     virtual void sendPublishDone(const FullTrackName& fullTrackName, const TrackAlias& alias, PublishDone publishDone);
     void onSubscribe(const Subscribe& subscribe);
+    void rejectSubscribe(uint64_t requestId, RequestErrorCode errorCode);
     void onSubscribeUpdate(const SubscribeUpdate& subscribeUpdate);
-    void onSubscribeRestore(const Subscribe& subscribe, RequestErrorCode result);
     bool sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replaces = std::nullopt);
     void cancelPendingSubscribe(const FullTrackName& name);
     bool sendRequestUpdate(SubscribeUpdate subscribeUpdate);
@@ -187,17 +185,15 @@ public:
     virtual void sendRequestError(const RequestError& error);
     void sendSubscribeOk(SubscribeOk subscribeOk);
     void onFetch(const Fetch& fetch);
-    std::optional<uint64_t> sendFetch(Fetch fetch);
+    std::optional<uint64_t> sendFetch(Fetch fetch, std::weak_ptr<Track> track);
     void onFetchOk(const FetchOk& fetchOk);
     void onFetchCancel(const FetchCancel& fetchCancel);
     bool sendFetchOk(const FetchOk& fetchOk);
     void sendFetchCancel(const FetchCancel& fetchCancel);
 
     void onPublishNamespace(const PublishNamespace& publishNamespace);
-    void onPublishNamespaceRestore(const PublishNamespace& publishNamespace, RequestErrorCode result);
     void onPublishNamespaceDone(const PublishNamespaceDone& publishNamespaceDone);
     void onSubscribeNamespace(const SubscribeNamespace& subscribeNamespace);
-    void onSubscribeNamespaceRestore(const SubscribeNamespace& subscribeNamespace, RequestErrorCode result);
     void sendSubscribeNamespaceOk(SubscribeNamespaceOk subscribeNamespaceOk);
     void sendNamespace(uint64_t id, const TrackNamespace& suffix, bool done);
     void sendPublishNamespaceOk(PublishNamespaceOk publishNamespaceOk);
@@ -210,46 +206,63 @@ public:
         return requests_.contains(key);
     }
 
-    // from mediacallback
-    virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options) override;
-    virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header) override;
-    virtual void onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header) override;
-    virtual void onObjectPayload(const SubgroupHeader& subGroupHeader,
-                                 const SubgroupObjectHeader& objectHeader,
-                                 const uint8_t* payload,
-                                 size_t size,
-                                 bool objectComplete,
-                                 bool streamEof) override;
-    virtual void onEndOfStream(const SubgroupHeader& subGroupHeader) override;
-    virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
-    virtual void onFetchStreamBegin(uint64_t requestId, uint64_t streamId) override;
-    virtual void onFetchObjectHeader(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) override;
-    virtual void onFetchObjectStatus(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) override;
-    virtual void onFetchObjectPayload(uint64_t requestId,
-                                      uint64_t streamId,
-                                      const FetchObjectHeader& objectHeader,
-                                      const uint8_t* payload,
-                                      size_t size,
-                                      bool objectComplete,
-                                      bool streamEof) override;
-    virtual void onFetchStreamEnd(uint64_t requestId, uint64_t streamId) override;
+    // Direction of the FETCH response on this connection.
+    enum class FetchDirection { Receive, Send };
+    struct FetchContext
+    {
+        FullTrackName fullTrackName;
+        std::weak_ptr<Track> track;
+        FetchDirection direction;
+    };
+    const std::map<uint64_t, FetchContext>& fetchContexts() const
+    {
+        return fetches_;
+    }
+
+    void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publication) override;
+    void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
+    void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
+    void onObjectPayload(MediaStreamContext stream,
+                         const SubgroupHeader& subgroup,
+                         const SubgroupObjectHeader& object,
+                         const uint8_t* data,
+                         size_t size,
+                         bool complete,
+                         bool fin) override;
+    void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) override;
+    void
+    onObjectDatagram(const DatagramObjectHeader& header, const uint8_t* data, size_t size, std::optional<uint64_t> publication, bool before) override;
+
+    bool bindFetchTrack(uint64_t requestId, const FullTrackName& name, std::weak_ptr<Track> track, FetchDirection direction);
+    void clearFetchContext(uint64_t requestId, FetchDirection direction);
+    void onFetchStreamBegin(MediaStreamContext stream, uint64_t request) override;
+    void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override;
+    void onFetchObjectStatus(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override;
+    void onFetchObjectPayload(MediaStreamContext stream,
+                              uint64_t request,
+                              const FetchObjectHeader& object,
+                              const uint8_t* data,
+                              size_t size,
+                              bool complete,
+                              bool fin) override;
+    void onFetchStreamEnd(MediaStreamContext stream, uint64_t request) override;
+    void onFetchStreamInterrupted(StreamId stream, uint64_t request) override;
+    void onFetchSendResult(uint64_t requestId, bool success) override;
 
     // from relay
-    virtual int relaySubgroupBegin(const std::string& fullTrackName, const SubgroupHeader& header, const SubgroupOptions& options) override;
+    int relaySubgroupBegin(const std::string& fullTrackName, const SubgroupHeader& header, const SubgroupOptions& options);
 
-    virtual int
-    relayObjectHeader(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader) override;
-    virtual int
-    relayObjectStatus(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader) override;
-    virtual int relayObjectPayload(const std::string& fullTrackName,
-                                   const SubgroupHeader& subGroupHeader,
-                                   const SubgroupObjectHeader& objectHeader,
-                                   const uint8_t* payload,
-                                   size_t size,
-                                   bool objectComplete,
-                                   bool streamEof) override;
-    virtual int relayEndOfStream(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader) override;
-    virtual int relayDatagram(const std::string& fullTrackName, const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
+    int relayObjectHeader(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader);
+    int relayObjectStatus(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader);
+    int relayObjectPayload(const std::string& fullTrackName,
+                           const SubgroupHeader& subGroupHeader,
+                           const SubgroupObjectHeader& objectHeader,
+                           const uint8_t* payload,
+                           size_t size,
+                           bool objectComplete,
+                           bool streamEof);
+    int relayEndOfStream(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader);
+    int relayDatagram(const std::string& fullTrackName, const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
 
     bool relayFetchStreamBegin(uint64_t requestId);
     int relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& objectHeader);
@@ -287,10 +300,6 @@ public:
     {
         return subNodeMap_;
     }
-    std::map<uint64_t, FullTrackName>& getFetchTrack()
-    {
-        return fetchNodeMap_;
-    }
     std::map<uint64_t, PubSubInfo>& getPubNamespace()
     {
         return pubNamespaceMap_;
@@ -312,18 +321,10 @@ public:
         return status_ == SessionStatusSetupOk;
     }
 
-    void clearMediaObs(TrackAlias alias, uint64_t requestId);
+    void unbindTrackAlias(TrackAlias alias, uint64_t requestId);
     bool ownsInboundAlias(uint64_t alias, uint64_t publication) const;
-    void handleFetchStreamInterruption(uint64_t requestId);
-    void handleSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options, uint64_t publication);
-
-public:
     void clearSubContext(const std::string& fullTrackName, uint64_t requestId);
     bool scheduleOnReactor(std::chrono::milliseconds delay, std::function<void(MoqSession&)> callback);
-    void setFetchContext(uint64_t requestId, const FullTrackName& fullTrackName);
-    bool bindFetchTrack(uint64_t requestId, std::weak_ptr<Track> track);
-    void clearFetchContext(uint64_t requestId);
-
     // Client-mode methods
     void updateLogPrefix()
     {
@@ -374,6 +375,8 @@ private:
     using RejectRequest = std::function<void(moq::RequestErrorCode)>;
     struct TrackOptions;
 
+    void bindTrackAlias(TrackAlias alias, uint64_t requestId, const std::string& tiid, std::shared_ptr<Track> track);
+    void registerNamespaceSubscription(const SubscribeNamespace& subscribeNamespace);
     void handleSetup(StreamId stream, const moq::Setup& setup);
     void handleGoAway(StreamId stream, const moq::GoAway& goAway);
     bool bindRequest(uint64_t id, StreamId stream, bool withProperties = true);
@@ -406,8 +409,12 @@ private:
     void handleNativeResponse(uint64_t id, const moq::Message& message);
     bool replyNative(uint64_t requestId, const moq::Message& message, bool fin = false);
     void closeNativeRequest(StreamId stream);
-    std::shared_ptr<Track> findFetchTrack(uint64_t requestId);
-    ReceivedMedia* processingMedia_ = nullptr;
+    ReceivedMedia* acceptMediaStream(MediaStreamContext context);
+    PublishAliasInstance* findPublication(uint64_t alias, std::optional<uint64_t> publication);
+    std::shared_ptr<Track> findTrackByAlias(TrackAlias alias, const ReceivedMedia* stream);
+    const FetchContext* findFetchContext(uint64_t requestId, FetchDirection direction) const;
+    std::shared_ptr<Track> findTrackByFetchRequestId(uint64_t requestId, FetchDirection direction);
+    ReceivedMedia* acceptFetchStream(MediaStreamContext context);
     std::optional<SubgroupHeader> downstreamSubgroup(const std::string& name, SubgroupHeader subgroup);
     void advancePublication(uint64_t alias, bool expire = false);
     void retireMediaStream(const ReceivedMedia& stream);
@@ -422,20 +429,18 @@ public:
 
     // Callbacks
     MoqSessionSignalObserver* sObs_ = nullptr;
-    MediaCallback* mObs_ = nullptr;
 
     // Caches
     std::unique_ptr<uint8_t[]> sendBuffer_ = nullptr;
     size_t sendBufferSize_ = 1024 * 4;
     // Resource records
-    std::map<uint64_t, PubSubInfo> pubNodeMap_;                       // requestId -> ftn: tracks published by this session
-    std::map<uint64_t, PubSubInfo> subNodeMap_;                       // requestId -> ftn: tracks subscribed to by this session
-    std::map<uint64_t, FullTrackName> fetchNodeMap_;                  // requestId -> ftn: Fetch requests involving this session
-    std::map<uint64_t, PubSubInfo> pubNamespaceMap_;                  // requestId -> ftn: namespaces published by this session
-    std::map<uint64_t, PubSubInfo> subNamespaceMap_;                  // requestId -> ftn: namespaces subscribed to by this session
+    std::map<uint64_t, PubSubInfo> pubNodeMap_;  // requestId -> ftn: tracks published by this session
+    std::map<uint64_t, PubSubInfo> subNodeMap_;  // requestId -> ftn: tracks subscribed to by this session
+    std::map<uint64_t, FetchContext> fetches_;
+    std::map<uint64_t, PubSubInfo> pubNamespaceMap_;  // requestId -> ftn: namespaces published by this session
+    std::map<uint64_t, PubSubInfo> subNamespaceMap_;  // requestId -> ftn: namespaces subscribed to by this session
     uint64_t nextInboundPublication_ = 0;
-    std::map<uint64_t, PublishAliasInstance> trackMap_;               // trackAlias -> Track
-    std::map<uint64_t, std::weak_ptr<Track>> trackFetchMap_;          // Fetch requestId -> Track
+    std::map<uint64_t, PublishAliasInstance> trackMap_;  // trackAlias -> Track
 
     // Statistics
 

@@ -83,7 +83,6 @@ MoqSession::~MoqSession()
     sObs_ = nullptr;
     channelMap_.clear();
     recvStreams_.clear();
-    trackFetchMap_.clear();
 
     // Connections are closed by the xquic onConnectionDestroy callback or an explicit session closeConnection call.
     connectionAlive_ = false;
@@ -103,8 +102,7 @@ void MoqSession::clearTrack()
     authTokens_ = {};
     pubNodeMap_.clear();
     subNodeMap_.clear();
-    fetchNodeMap_.clear();
-    trackFetchMap_.clear();
+    fetches_.clear();
     pubNamespaceMap_.clear();
     subNamespaceMap_.clear();
     MOQ_LOG_INFO("{}[clearTrack] end", logPreffix_);
@@ -225,7 +223,7 @@ void MoqSession::handleGoAway(StreamId stream, const moq::GoAway& goAway)
         return;
     const auto id = request->requestId;
     // Wait for transport close before replacing a subscription or offer.
-    if ((id & 1) && !trackFetchMap_.count(id)) {
+    if ((id & 1) && !findFetchContext(id, FetchDirection::Receive)) {
         request->reissueOnClose = true;
         qService_->closeStream(connId_, stream, static_cast<uint64_t>(ResetStreamErrorCode::CANCELLED));
         return;
@@ -233,7 +231,7 @@ void MoqSession::handleGoAway(StreamId stream, const moq::GoAway& goAway)
     handleRequestGoAway(id, goAway);
 }
 
-void MoqSession::handleMoqMessage(StreamId stream, const moq::Message& message)
+void MoqSession::onMoqMessage(StreamId stream, const moq::Message& message)
 {
     if (!connectionAlive_)
         return;
@@ -256,7 +254,7 @@ void MoqSession::handleMoqMessage(StreamId stream, const moq::Message& message)
     }
 }
 
-void MoqSession::handleStreamOpenFailed(StreamId streamId, MCStreamType)
+void MoqSession::onStreamOpenFailed(uint64_t, StreamId streamId, MCStreamType)
 {
     if (!connectionAlive_)
         return;
@@ -272,7 +270,7 @@ void MoqSession::handleStreamOpenFailed(StreamId streamId, MCStreamType)
     }
 }
 
-void MoqSession::handleStreamClose(StreamId streamId, const StreamCloseStats&)
+void MoqSession::onStreamClose(uint64_t, StreamId streamId, const StreamCloseStats&)
 {
     if (streamId == sendControlId_ || streamId == receiveControlId_) {
         if (connectionAlive_)
@@ -290,19 +288,10 @@ void MoqSession::handleStreamClose(StreamId streamId, const StreamCloseStats&)
     }
 }
 
-void MoqSession::handleFetchStreamInterruption(uint64_t requestId)
+void MoqSession::onProtocolViolation(uint64_t, StreamId, bool, const char* reason, uint16_t code)
 {
-    auto fetch = fetchNodeMap_.find(requestId);
-    if (!connectionAlive_ || !sObs_ || fetch == fetchNodeMap_.end())
-        return;
-    RequestError error;
-    error.requestId = requestId;
-    error.errorCode = RequestErrorCode::INTERNAL_ERROR;
-    error.reasonPhrase = "Fetch response stream closed before FIN";
-    if (requests_.find(requestId).has_value())
-        onRequestError(error);
-    else
-        sObs_->onFetchError(this, fetch->second, error);
+    if (connectionAlive_)
+        closeConnection(reason, code);
 }
 
 bool MoqSession::acceptInput(StreamId id, bool beforeSetup)
@@ -316,36 +305,16 @@ bool MoqSession::acceptInput(StreamId id, bool beforeSetup)
     return true;
 }
 
-void MoqSession::handleBizData(StreamId streamId, const uint8_t* data, size_t len, bool end)
+void MoqSession::onStreamData(uint64_t, StreamId streamId, const uint8_t* data, size_t len, bool end, bool before)
 {
+    if (!acceptInput(streamId, before))
+        return;
     if (!isSetupOk() || !isBidiChannelEnabled()) {
         qService_->closeStream(connId_, streamId);
         return;
     }
     bizSession_.handleStreamCreate(streamId);
     bizSession_.handleStreamData(streamId, data, len, end);
-}
-
-void MoqSession::handleMediaEvent(StreamId id, const std::function<void(MoqSession&)>& event)
-{
-    recvStreams_[id].id = id;
-    auto it = recvStreams_.find(id);
-    if (it == recvStreams_.end())
-        return;
-    auto& stream = it->second;
-    if (stream.ignored || stream.finished)
-        return;
-    if (stream.publication && !ownsInboundAlias(stream.alias, *stream.publication))
-        return;
-    processingMedia_ = &stream;
-    event(*this);
-    processingMedia_ = nullptr;
-    if (stream.publication) {
-        if (stream.finished)
-            retireMediaStream(stream);
-        else
-            advancePublication(stream.alias);
-    }
 }
 
 MoqSession::RequestKey MoqSession::makeTrackRequestKey(const FullTrackName& fullTrackName)
@@ -366,11 +335,11 @@ MoqSession::RequestKey MoqSession::makeFetchRequestKey(uint64_t requestId) const
 bool MoqSession::admitResource(std::optional<uint64_t> requestId)
 {
     const size_t resources =
-        pubNodeMap_.size() + subNodeMap_.size() + pubNamespaceMap_.size() + subNamespaceMap_.size() + fetchNodeMap_.size() + requests_.size();
+        pubNodeMap_.size() + subNodeMap_.size() + pubNamespaceMap_.size() + subNamespaceMap_.size() + fetches_.size() + requests_.size();
     if (!isSetupOk())
         return false;
     if (requestId &&
-        (pubNodeMap_.count(*requestId) || subNodeMap_.count(*requestId) || subNamespaceMap_.count(*requestId) || fetchNodeMap_.count(*requestId))) {
+        (pubNodeMap_.count(*requestId) || subNodeMap_.count(*requestId) || subNamespaceMap_.count(*requestId) || fetches_.count(*requestId))) {
         closeConnection("duplicate_request_id");
         return false;
     }
@@ -389,11 +358,7 @@ void MoqSession::onPublishNamespace(const PublishNamespace& publishNamespace)
     }
     if (!admitResource(publishNamespace.requestId))
         return;
-    onPublishNamespaceRestore(publishNamespace, sObs_->onPublishNamespace(this, publishNamespace));
-}
-
-void MoqSession::onPublishNamespaceRestore(const PublishNamespace& publishNamespace, RequestErrorCode result)
-{
+    const auto result = sObs_->onPublishNamespace(this, publishNamespace);
     if (result != RequestErrorCode::NO_ERROR) {
         RequestError error;
         error.requestId = publishNamespace.requestId;
@@ -402,10 +367,10 @@ void MoqSession::onPublishNamespaceRestore(const PublishNamespace& publishNamesp
         sendRequestError(error);
         return;
     }
+    pubNamespaceMap_.insert_or_assign(publishNamespace.requestId, PubSubInfo{{publishNamespace.trackNamespace, ""}, false});
     if (!isSetupOk() || !hasConnection()) {
         return;
     }
-    pubNamespaceMap_.insert_or_assign(publishNamespace.requestId, PubSubInfo{{publishNamespace.trackNamespace, ""}, false});
     PublishNamespaceOk ok;
     ok.requestId = publishNamespace.requestId;
     sendPublishNamespaceOk(ok);
@@ -455,14 +420,9 @@ void MoqSession::onPublish(const Publish& publish)
         MoqUtil::upsertSeqTimestamp(normalizedPublish.params, MoqUtil::currentTimeMillis());
     }
     MOQ_LOG_INFO("{}[onPublish] calling sObs->onPublish", logPreffix_);
-    sObs_->onPublish(this, normalizedPublish);
-}
-
-void MoqSession::onPublishRestore(const Publish& publish, RequestErrorCode result, std::shared_ptr<MediaCallback> obs)
-{
-    MOQ_LOG_INFO("{}[onPublishRestore] ftn:{} alias:{}", logPreffix_, publish.fullTrackName.describe(), publish.trackAlias.value);
-    if (result != RequestErrorCode::NO_ERROR || !obs) {
-        const RequestErrorCode errorCode = result == RequestErrorCode::NO_ERROR ? RequestErrorCode::INTERNAL_ERROR : result;
+    auto track = sObs_->onPublish(this, normalizedPublish);
+    if (!track) {
+        const auto errorCode = RequestErrorCode::UNINTERESTED;
         if (!isSetupOk() || !hasConnection())
             return;
         RequestError error;
@@ -472,15 +432,12 @@ void MoqSession::onPublishRestore(const Publish& publish, RequestErrorCode resul
         sendRequestError(error);
         return;
     }
+    pubNodeMap_.insert_or_assign(publish.requestId, PubSubInfo{publish.fullTrackName, true});
     if (!isSetupOk() || !hasConnection())
         return;
-
-    const auto publication = ++nextInboundPublication_;
-    trackMap_[publish.trackAlias.value] = {obs, publish.tiid, publish.requestId, publication};
-    qService_->bindInboundAlias(connId_, publish.trackAlias.value, publication);
-    pubNodeMap_.insert_or_assign(publish.requestId, PubSubInfo{publish.fullTrackName, true});
-
+    bindTrackAlias(publish.trackAlias, publish.requestId, publish.tiid, track);
     replyNative(publish.requestId, {moq::Type::REQUEST_OK, moq::RequestOk{}});
+    track->notifyPublisherForward();
 }
 
 TrackAlias MoqSession::downstreamAlias(const FullTrackName& name, uint64_t generation)
@@ -657,11 +614,10 @@ uint64_t MoqSession::sendPublish(Publish publish)
 void MoqSession::onPublishOk(const PublishOk& publishOk)
 {
     MOQ_LOG_INFO("{}[onPublishOk] requestId:{}", logPreffix_, publishOk.requestId);
-    auto completed = requests_.take(publishOk.requestId);
     if (!isSetupOk()) {
         return;
     }
-    auto* context = completed ? std::get_if<PublishContext>(&completed->context) : nullptr;
+    auto context = requests_.takeAs<PublishContext>(publishOk.requestId);
     if (!context) {
         MOQ_LOG_WARN("{}[onPublishOk] requestId:{} not found", logPreffix_, publishOk.requestId);
         return;
@@ -813,7 +769,9 @@ void MoqSession::onSubscribe(const Subscribe& subscribe)
         info.filters = subscribe.filters;
         info.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
         subNodeMap_.insert_or_assign(id, std::move(info));
-        sObs_->onSubscribe(this, normalizedSubscribe);
+        const auto result = sObs_->onSubscribe(this, normalizedSubscribe);
+        if (result != RequestErrorCode::NO_ERROR)
+            return rejectSubscribe(id, result);
         auto sub = subNodeMap_.find(id);
         if (sub != subNodeMap_.end() && sub->second.waitingForPublisher) {
             const auto limit = std::chrono::duration_cast<std::chrono::milliseconds>(kSubscribeResponseTimeout);
@@ -860,30 +818,16 @@ void MoqSession::onFetch(const Fetch& fetch)
     sObs_->onFetch(this, fetch);
 }
 
-void MoqSession::onSubscribeRestore(const Subscribe& subscribe, RequestErrorCode result)
+void MoqSession::rejectSubscribe(uint64_t requestId, RequestErrorCode errorCode)
 {
-    MOQ_LOG_INFO("{}[onSubscribe] ftn:{}", logPreffix_, subscribe.fullTrackName.describe());
-    if (result != RequestErrorCode::NO_ERROR) {
-        subNodeMap_.erase(subscribe.requestId);
-        if (!isSetupOk() || !hasConnection())
-            return;
-        RequestError error;
-        error.requestId = subscribe.requestId;
-        error.errorCode = result;
-        error.reasonPhrase = "subscribe register rejected";
-        sendRequestError(error);
-        return;
-    }
+    subNodeMap_.erase(requestId);
     if (!isSetupOk() || !hasConnection())
         return;
-    auto context = subNodeMap_.find(subscribe.requestId);
-    if (context == subNodeMap_.end()) {
-        subNodeMap_.emplace(subscribe.requestId, PubSubInfo{subscribe.fullTrackName, true});
-    }
-    else {
-        context->second.fullTrackName = subscribe.fullTrackName;
-        context->second.passive = true;
-    }
+    RequestError error;
+    error.requestId = requestId;
+    error.errorCode = errorCode;
+    error.reasonPhrase = "subscribe register rejected";
+    sendRequestError(error);
 }
 
 void MoqSession::onSubscribeNamespace(const SubscribeNamespace& subscribeNamespace)
@@ -899,12 +843,12 @@ void MoqSession::onSubscribeNamespace(const SubscribeNamespace& subscribeNamespa
         return;
     }
 
-    sObs_->onSubscribeNamespace(this, subscribeNamespace);
+    registerNamespaceSubscription(subscribeNamespace);
 }
 
-void MoqSession::onSubscribeNamespaceRestore(const SubscribeNamespace& subscribeNamespace, RequestErrorCode result)
+void MoqSession::registerNamespaceSubscription(const SubscribeNamespace& subscribeNamespace)
 {
-    MOQ_LOG_INFO("{}[onSubscribeNamespace] ns:{}", logPreffix_, subscribeNamespace.trackNamespacePrefix.describe());
+    const auto result = sObs_->onSubscribeNamespace(this, subscribeNamespace);
     if (result != RequestErrorCode::NO_ERROR) {
         if (!isSetupOk() || !hasConnection())
             return;
@@ -915,16 +859,17 @@ void MoqSession::onSubscribeNamespaceRestore(const SubscribeNamespace& subscribe
         sendRequestError(error);
         return;
     }
-    if (!isSetupOk() || !hasConnection())
-        return;
     subNamespaceMap_.insert_or_assign(subscribeNamespace.requestId, PubSubInfo{{subscribeNamespace.trackNamespacePrefix, ""},
                                                                                true,
                                                                                subscribeNamespace.discoveryOnly,
                                                                                subscribeNamespace.filters,
                                                                                subscribeNamespace.forward});
+    if (!isSetupOk() || !hasConnection())
+        return;
     SubscribeNamespaceOk ok;
     ok.requestId = subscribeNamespace.requestId;
     sendSubscribeNamespaceOk(ok);
+    sObs_->sendExistingTracks(this, subscribeNamespace);
 }
 
 bool MoqSession::sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replaces)
@@ -974,7 +919,7 @@ void MoqSession::cancelPendingSubscribe(const FullTrackName& name)
         abortNativeRequest(pending->requestId);
 }
 
-std::optional<uint64_t> MoqSession::sendFetch(Fetch fetch)
+std::optional<uint64_t> MoqSession::sendFetch(Fetch fetch, std::weak_ptr<Track> track)
 {
     if (!admitResource())
         return std::nullopt;
@@ -1014,17 +959,22 @@ std::optional<uint64_t> MoqSession::sendFetch(Fetch fetch)
             qService_->setFetchDescending(connId_, requestId, false);
         return std::nullopt;
     }
-    setFetchContext(requestId, fullTrackName);
+    if (!bindFetchTrack(requestId, fullTrackName, std::move(track), FetchDirection::Receive)) {
+        requests_.takeAs<FetchRequestContext>(requestId);
+        abortNativeRequest(requestId);
+        if (descending)
+            qService_->setFetchDescending(connId_, requestId, false);
+        return std::nullopt;
+    }
     return requestId;
 }
 
 void MoqSession::onFetchOk(const FetchOk& fetchOk)
 {
-    if (!isSetupOk()) {
+    if (!isSetupOk() || !findFetchContext(fetchOk.requestId, FetchDirection::Receive)) {
         return;
     }
-    auto completed = requests_.take(fetchOk.requestId);
-    auto* context = completed ? std::get_if<FetchRequestContext>(&completed->context) : nullptr;
+    auto context = requests_.takeAs<FetchRequestContext>(fetchOk.requestId);
     if (!context) {
         MOQ_LOG_WARN("{}[onFetchOk] requestId:{} not found", logPreffix_, fetchOk.requestId);
         return;
@@ -1039,16 +989,13 @@ void MoqSession::onFetchCancel(const FetchCancel& fetchCancel)
     if (!isSetupOk()) {
         return;
     }
-    auto it = fetchNodeMap_.find(fetchCancel.requestId);
-    if (it == fetchNodeMap_.end()) {
-        MOQ_LOG_WARN("{}[onFetchCancel] requestId:{} not found", logPreffix_, fetchCancel.requestId);
+    const auto* fetch = findFetchContext(fetchCancel.requestId, FetchDirection::Send);
+    if (!fetch)
         return;
-    }
-    const FullTrackName fullTrackName = it->second;
-    if (sObs_) {
-        sObs_->onFetchCancel(this, fullTrackName, fetchCancel);
-    }
-    clearFetchContext(fetchCancel.requestId);
+    const auto name = fetch->fullTrackName;
+    clearFetchContext(fetchCancel.requestId, FetchDirection::Send);
+    if (sObs_)
+        sObs_->onFetchCancel(this, name, fetchCancel);
 }
 
 void MoqSession::onSubscribeOk(const SubscribeOk& subscribeOk)
@@ -1057,22 +1004,19 @@ void MoqSession::onSubscribeOk(const SubscribeOk& subscribeOk)
         MOQ_LOG_INFO("{} [onSubscribeOk] status invalid", logPreffix_);
         return;
     }
-    auto completed = requests_.take(subscribeOk.requestId);
-    auto* context = completed ? std::get_if<SubscribeContext>(&completed->context) : nullptr;
+    auto context = requests_.takeAs<SubscribeContext>(subscribeOk.requestId);
     if (!context) {
         MOQ_LOG_WARN("{}[onSubscribeOk] requestId:{} not found", logPreffix_, subscribeOk.requestId);
         return;
     }
 
     const FullTrackName& ftn = context->subscribe.fullTrackName;
-    std::shared_ptr<MediaCallback> obs = sObs_ ? sObs_->onSubscribeOk(this, subscribeOk, context->subscribe, context->replaces) : nullptr;
+    std::shared_ptr<Track> obs = sObs_ ? sObs_->onSubscribeOk(this, subscribeOk, context->subscribe, context->replaces) : nullptr;
     if (!obs) {
         MOQ_LOG_WARN("{}[onSubscribeOk] subscribe observer is null", logPreffix_);
         return;
     }
-    const auto publication = ++nextInboundPublication_;
-    trackMap_[subscribeOk.trackAlias.value] = {obs, context->subscribe.tiid, subscribeOk.requestId, publication};
-    qService_->bindInboundAlias(connId_, subscribeOk.trackAlias.value, publication);
+    bindTrackAlias(subscribeOk.trackAlias, subscribeOk.requestId, context->subscribe.tiid, std::move(obs));
     PubSubInfo binding{ftn, false};
     binding.groupOrder = context->subscribe.groupOrder;
     pubNodeMap_.insert_or_assign(subscribeOk.requestId, std::move(binding));
@@ -1192,9 +1136,10 @@ bool MoqSession::sendFetchOk(const FetchOk& fetchOk)
 
 void MoqSession::sendFetchCancel(const FetchCancel& fetchCancel)
 {
-    requests_.take(fetchCancel.requestId);
+    if (!findFetchContext(fetchCancel.requestId, FetchDirection::Receive))
+        return;
     abortNativeRequest(fetchCancel.requestId);
-    clearFetchContext(fetchCancel.requestId);
+    clearFetchContext(fetchCancel.requestId, FetchDirection::Receive);
 }
 
 void MoqSession::sendSubscribeOk(SubscribeOk subscribeOk)
@@ -1226,157 +1171,233 @@ void MoqSession::sendPublishNamespaceOk(PublishNamespaceOk publishNamespaceOk)
 
 /* ==================== media ==================== */
 
-void MoqSession::handleSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options, uint64_t publication)
+MoqSession::ReceivedMedia* MoqSession::acceptMediaStream(MediaStreamContext context)
 {
-    if (!ownsInboundAlias(header.trackAlias.value, publication)) {
-        processingMedia_->ignored = true;
-        return;
-    }
-    onSubgroupBegin(header, options);
-}
-
-void MoqSession::onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options)
-{
-    MOQ_LOG_DEBUG("{}[onSubgroupBegin] {}", logPreffix_, header.logString());
-    auto it = trackMap_.find(header.trackAlias.value);
-    if (it == trackMap_.end()) {
-        if (processingMedia_)
-            processingMedia_->ignored = true;
-        MOQ_LOG_DEBUG("{}[onSubgroupBegin] no sink stream for trackAlias: {}", logPreffix_, header.trackAlias.value);
-        return;
-    }
-    MOQ_LOG_DEBUG("{}[onSubgroupBegin] {},tiid: {}", logPreffix_, header.logString(), it->second.tiid);
-    if (it->second.notified) {
-        if (processingMedia_)
-            processingMedia_->ignored = true;
-        return;
-    }
-    ++it->second.startedStreams;
-    if (processingMedia_) {
-        processingMedia_->alias = header.trackAlias.value;
-        processingMedia_->publication = it->second.publication;
-        it->second.openStreams.insert(processingMedia_->id);
-    }
-    it->second.mediaCallback->onSubgroupBegin(header, options);
-}
-
-void MoqSession::onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header)
-{
-    MOQ_LOG_DEBUG("{}[onObjectHeader] {}", logPreffix_, subGroupHeader.logString());
-    auto it = trackMap_.find(subGroupHeader.trackAlias.value);
-    if (it == trackMap_.end()) {
-        return;
-    }
-    MOQ_LOG_DEBUG("{}[onObjectHeader] {},tiid: {}", logPreffix_, subGroupHeader.logString(), it->second.tiid);
-    it->second.mediaCallback->onObjectHeader(subGroupHeader, header);
-}
-
-void MoqSession::onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header)
-{
-    MOQ_LOG_DEBUG("{}[onObjectStatus] {}", logPreffix_, subGroupHeader.logString());
-    auto it = trackMap_.find(subGroupHeader.trackAlias.value);
-    if (it == trackMap_.end()) {
-        return;
-    }
-    MOQ_LOG_DEBUG("{}[onObjectStatus] {},tiid: {}", logPreffix_, subGroupHeader.logString(), it->second.tiid);
-    it->second.mediaCallback->onObjectStatus(subGroupHeader, header);
-}
-
-void MoqSession::onObjectPayload(const SubgroupHeader& subGroupHeader,
-                                 const SubgroupObjectHeader& objectHeader,
-                                 const uint8_t* payload,
-                                 size_t size,
-                                 bool objectComplete,
-                                 bool streamEof)
-{
-    MOQ_LOG_DEBUG("{}[onObjectPayload] {} oid:{} sz:{}", logPreffix_, subGroupHeader.logString(), objectHeader.objectId, size);
-    auto it = trackMap_.find(subGroupHeader.trackAlias.value);
-    if (it == trackMap_.end()) {
-        return;
-    }
-    MOQ_LOG_DEBUG("{}[onObjectPayload] {} oid:{} sz:{} tiid:{}", logPreffix_, subGroupHeader.logString(), objectHeader.objectId, size,
-                  it->second.tiid);
-    it->second.mediaCallback->onObjectPayload(subGroupHeader, objectHeader, payload, size, objectComplete, streamEof);
-}
-
-void MoqSession::onEndOfStream(const SubgroupHeader& subGroupHeader)
-{
-    if (processingMedia_)
-        processingMedia_->finished = true;
-    MOQ_LOG_DEBUG("{}[onEndOfStream] {}", logPreffix_, subGroupHeader.logString());
-    auto it = trackMap_.find(subGroupHeader.trackAlias.value);
-    if (it == trackMap_.end()) {
-        return;
-    }
-    MOQ_LOG_DEBUG("{}[onEndOfStream] {} tiid:{}", logPreffix_, subGroupHeader.logString(), it->second.tiid);
-    it->second.mediaCallback->onEndOfStream(subGroupHeader);
-}
-
-void MoqSession::onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
-{
-    MOQ_LOG_DEBUG("{}[onDatagram] {} sz:{}", logPreffix_, header.logString(), size);
-    auto it = trackMap_.find(header.trackAlias.value);
-    if (it == trackMap_.end()) {
-        return;
-    }
-    MOQ_LOG_DEBUG("{}[onDatagram] {} sz:{} tiid:{}", logPreffix_, header.logString(), size, it->second.tiid);
-    it->second.mediaCallback->onDatagram(header, payload, size);
-}
-
-std::shared_ptr<Track> MoqSession::findFetchTrack(uint64_t requestId)
-{
-    auto it = trackFetchMap_.find(requestId);
-    if (it == trackFetchMap_.end())
+    if (!acceptInput(context.id, context.beforeSetup))
         return nullptr;
-    auto track = it->second.lock();
+    auto& stream = recvStreams_[context.id];
+    stream.id = context.id;
+    return stream.ignored || stream.finished ? nullptr : &stream;
+}
+
+MoqSession::PublishAliasInstance* MoqSession::findPublication(uint64_t alias, std::optional<uint64_t> publication)
+{
+    auto it = trackMap_.find(alias);
+    if (it == trackMap_.end() || (publication && it->second.publication != *publication))
+        return nullptr;
+    return &it->second;
+}
+
+void MoqSession::onSubgroupBegin(MediaStreamContext context, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publication)
+{
+    auto* stream = acceptMediaStream(context);
+    if (!stream || stream->publication)
+        return;
+    const auto alias = subgroup.trackAlias.value;
+    auto* binding = findPublication(alias, publication);
+    if (!binding || binding->notified) {
+        stream->ignored = true;
+        return;
+    }
+
+    stream->alias = alias;
+    stream->publication = publication;
+    ++binding->startedStreams;
+    binding->openStreams.insert(context.id);
+    MOQ_LOG_DEBUG("{}[onSubgroupBegin] {} tiid:{}", logPreffix_, subgroup.logString(), binding->tiid);
+    binding->track->onSubgroupBegin(subgroup, options);
+    advancePublication(alias);
+}
+
+std::shared_ptr<Track> MoqSession::findTrackByAlias(TrackAlias alias, const ReceivedMedia* stream)
+{
+    if (!stream || !stream->publication || stream->alias != alias.value)
+        return nullptr;
+    auto* binding = findPublication(alias.value, stream->publication);
+    return binding ? binding->track : nullptr;
+}
+
+void MoqSession::onObjectHeader(MediaStreamContext context, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+{
+    const auto* stream = acceptMediaStream(context);
+    if (auto track = findTrackByAlias(subgroup.trackAlias, stream))
+        track->onObjectHeader(subgroup, object);
+}
+
+void MoqSession::onObjectStatus(MediaStreamContext context, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+{
+    const auto* stream = acceptMediaStream(context);
+    if (auto track = findTrackByAlias(subgroup.trackAlias, stream))
+        track->onObjectStatus(subgroup, object);
+}
+
+void MoqSession::onObjectPayload(MediaStreamContext context,
+                                 const SubgroupHeader& subgroup,
+                                 const SubgroupObjectHeader& object,
+                                 const uint8_t* data,
+                                 size_t size,
+                                 bool complete,
+                                 bool fin)
+{
+    const auto* stream = acceptMediaStream(context);
+    if (auto track = findTrackByAlias(subgroup.trackAlias, stream))
+        track->onObjectPayload(subgroup, object, data, size, complete, fin);
+}
+
+void MoqSession::onEndOfStream(MediaStreamContext context, const SubgroupHeader& subgroup)
+{
+    auto* stream = acceptMediaStream(context);
+    if (auto track = findTrackByAlias(subgroup.trackAlias, stream)) {
+        stream->finished = true;
+        const auto ended = *stream;
+        track->onEndOfStream(subgroup);
+        retireMediaStream(ended);
+    }
+}
+
+void MoqSession::onObjectDatagram(const DatagramObjectHeader& header,
+                                  const uint8_t* data,
+                                  size_t size,
+                                  std::optional<uint64_t> publication,
+                                  bool beforeSetup)
+{
+    if (!connectionAlive_)
+        return;
+    if (connectionType_ == ConnectionType::WebSocket && (beforeSetup || !isSetupOk())) {
+        closeConnection("websocket_before_setup", 4001);
+        return;
+    }
+    // A preceding PUBLISH may have bound the alias while this datagram was queued.
+    if (auto* binding = findPublication(header.trackAlias.value, publication)) {
+        MOQ_LOG_DEBUG("{}[onObjectDatagram] {} sz:{} tiid:{}", logPreffix_, header.logString(), size, binding->tiid);
+        binding->track->onDatagram(header, data, size);
+    }
+}
+
+bool MoqSession::bindFetchTrack(uint64_t requestId, const FullTrackName& name, std::weak_ptr<Track> track, FetchDirection direction)
+{
+    if (track.expired())
+        return false;
+    return fetches_.try_emplace(requestId, FetchContext{name, std::move(track), direction}).second;
+}
+
+const MoqSession::FetchContext* MoqSession::findFetchContext(uint64_t requestId, FetchDirection direction) const
+{
+    auto it = fetches_.find(requestId);
+    return it != fetches_.end() && it->second.direction == direction ? &it->second : nullptr;
+}
+
+std::shared_ptr<Track> MoqSession::findTrackByFetchRequestId(uint64_t requestId, FetchDirection direction)
+{
+    const auto* fetch = findFetchContext(requestId, direction);
+    if (!fetch)
+        return {};
+    auto track = fetch->track.lock();
     if (!track)
-        trackFetchMap_.erase(it);
+        clearFetchContext(requestId, direction);
     return track;
 }
 
-void MoqSession::onFetchStreamBegin(uint64_t requestId, uint64_t streamId)
+void MoqSession::clearFetchContext(uint64_t requestId, FetchDirection direction)
 {
-    if (auto track = findFetchTrack(requestId))
-        track->receiveFetchStreamBegin(this, requestId, streamId);
+    auto it = fetches_.find(requestId);
+    if (it == fetches_.end() || it->second.direction != direction)
+        return;
+    if (direction == FetchDirection::Receive) {
+        requests_.takeAs<FetchRequestContext>(requestId);
+        if (hasConnection())
+            qService_->setFetchDescending(connId_, requestId, false);
+    }
+    fetches_.erase(it);
+    // A Fill can share the live subscription's request stream.
+    if (!subNodeMap_.count(requestId)) {
+        if (auto request = requestStreams_.take(requestId); request && hasConnection()) {
+            if (qService_->sendStream(connId_, request->streamId, nullptr, 0, true) < 0)
+                qService_->closeStream(connId_, request->streamId);
+        }
+    }
+}
+
+MoqSession::ReceivedMedia* MoqSession::acceptFetchStream(MediaStreamContext context)
+{
+    auto* stream = acceptMediaStream(context);
+    return stream && !stream->publication ? stream : nullptr;
+}
+
+void MoqSession::onFetchStreamBegin(MediaStreamContext context, uint64_t requestId)
+{
+    if (!acceptFetchStream(context))
+        return;
+    if (auto track = findTrackByFetchRequestId(requestId, FetchDirection::Receive))
+        track->receiveFetchStreamBegin(this, requestId, context.id);
     else
         MOQ_LOG_WARN("{}[onFetchStreamBegin] requestId:{} has no Track route", logPreffix_, requestId);
 }
 
-void MoqSession::onFetchObjectHeader(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header)
+void MoqSession::onFetchObjectHeader(MediaStreamContext context, uint64_t requestId, const FetchObjectHeader& object)
 {
-    if (auto track = findFetchTrack(requestId))
-        track->receiveFetchObjectHeader(this, requestId, streamId, header);
+    if (!acceptFetchStream(context))
+        return;
+    if (auto track = findTrackByFetchRequestId(requestId, FetchDirection::Receive))
+        track->receiveFetchObjectHeader(this, requestId, context.id, object);
 }
 
-void MoqSession::onFetchObjectStatus(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header)
+void MoqSession::onFetchObjectStatus(MediaStreamContext context, uint64_t requestId, const FetchObjectHeader& object)
 {
-    if (auto track = findFetchTrack(requestId))
-        track->receiveFetchObjectStatus(this, requestId, streamId, header);
+    if (!acceptFetchStream(context))
+        return;
+    if (auto track = findTrackByFetchRequestId(requestId, FetchDirection::Receive))
+        track->receiveFetchObjectStatus(this, requestId, context.id, object);
 }
 
-void MoqSession::onFetchObjectPayload(uint64_t requestId,
-                                      uint64_t streamId,
-                                      const FetchObjectHeader& objectHeader,
-                                      const uint8_t* payload,
+void MoqSession::onFetchObjectPayload(MediaStreamContext context,
+                                      uint64_t requestId,
+                                      const FetchObjectHeader& object,
+                                      const uint8_t* data,
                                       size_t size,
-                                      bool objectComplete,
-                                      bool streamEof)
+                                      bool complete,
+                                      bool fin)
 {
-    if (auto track = findFetchTrack(requestId))
-        track->receiveFetchObjectPayload(this, requestId, streamId, objectHeader, payload, size, objectComplete, streamEof);
+    if (!acceptFetchStream(context))
+        return;
+    if (auto track = findTrackByFetchRequestId(requestId, FetchDirection::Receive))
+        track->receiveFetchObjectPayload(this, requestId, context.id, object, data, size, complete, fin);
 }
 
-void MoqSession::onFetchStreamEnd(uint64_t requestId, uint64_t streamId)
+void MoqSession::onFetchStreamEnd(MediaStreamContext context, uint64_t requestId)
 {
-    if (processingMedia_)
-        processingMedia_->finished = true;
-    if (auto track = findFetchTrack(requestId))
-        track->receiveFetchStreamEnd(this, requestId, streamId);
+    auto* stream = acceptFetchStream(context);
+    if (!stream)
+        return;
+    stream->finished = true;
+    if (auto track = findTrackByFetchRequestId(requestId, FetchDirection::Receive))
+        track->receiveFetchStreamEnd(this, requestId, context.id);
+}
+
+void MoqSession::onFetchStreamInterrupted(StreamId, uint64_t requestId)
+{
+    const auto* fetch = findFetchContext(requestId, FetchDirection::Receive);
+    if (!connectionAlive_ || !sObs_ || !fetch)
+        return;
+    RequestError error;
+    error.requestId = requestId;
+    error.errorCode = RequestErrorCode::INTERNAL_ERROR;
+    error.reasonPhrase = "Fetch response stream closed before FIN";
+    // A reset can arrive either before or after FETCH_OK removed the pending request.
+    const auto name = fetch->fullTrackName;
+    clearFetchContext(requestId, FetchDirection::Receive);
+    sObs_->onFetchError(this, name, error);
+}
+
+void MoqSession::onFetchSendResult(uint64_t requestId, bool success)
+{
+    if (auto track = findTrackByFetchRequestId(requestId, FetchDirection::Send))
+        track->onFetchSendResult(this, requestId, success);
 }
 
 bool MoqSession::relayFetchStreamBegin(uint64_t requestId)
 {
-    return hasConnection() && fetchNodeMap_.count(requestId) && qService_->relayFetchStreamBegin(connId_, requestId) > 0;
+    return hasConnection() && findFetchContext(requestId, FetchDirection::Send) && qService_->relayFetchStreamBegin(connId_, requestId) > 0;
 }
 
 int MoqSession::relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& objectHeader)
@@ -1477,18 +1498,20 @@ int MoqSession::relayDatagram(const std::string& fullTrackName, const DatagramOb
     return qService_->relayDatagram(connId_, sinkHeader, payload, size) > 0 ? size : 0;
 }
 
-void MoqSession::handleMaxStreamsUpdate(MCStreamType, uint64_t)
-{
-    // New streams are admitted by their transport owner.
-}
-
 bool MoqSession::ownsInboundAlias(uint64_t alias, uint64_t publication) const
 {
     auto it = trackMap_.find(alias);
     return it != trackMap_.end() && it->second.publication == publication;
 }
 
-void MoqSession::clearMediaObs(TrackAlias alias, uint64_t requestId)
+void MoqSession::bindTrackAlias(TrackAlias alias, uint64_t requestId, const std::string& tiid, std::shared_ptr<Track> track)
+{
+    const auto publication = ++nextInboundPublication_;
+    trackMap_[alias.value] = {std::move(track), tiid, requestId, publication};
+    qService_->bindInboundAlias(connId_, alias.value, publication);
+}
+
+void MoqSession::unbindTrackAlias(TrackAlias alias, uint64_t requestId)
 {
     auto it = trackMap_.find(alias.value);
     if (it == trackMap_.end() || it->second.requestId != requestId)
@@ -1525,40 +1548,4 @@ void MoqSession::clearSubContext(const std::string& fullTrackName, uint64_t requ
             ++ait;
         }
     }
-}
-
-void MoqSession::setFetchContext(uint64_t requestId, const FullTrackName& fullTrackName)
-{
-    fetchNodeMap_.insert_or_assign(requestId, fullTrackName);
-    MOQ_LOG_INFO("{}[setFetchContext] requestId:{} ftn:{}", logPreffix_, requestId, fullTrackName.describe());
-}
-
-bool MoqSession::bindFetchTrack(uint64_t requestId, std::weak_ptr<Track> track)
-{
-    if (fetchNodeMap_.find(requestId) == fetchNodeMap_.end() || track.expired()) {
-        return false;
-    }
-    trackFetchMap_.insert_or_assign(requestId, std::move(track));
-    MOQ_LOG_INFO("{}[bindFetchTrack] requestId:{}", logPreffix_, requestId);
-    return true;
-}
-
-void MoqSession::clearFetchContext(uint64_t requestId)
-{
-    if (hasConnection() && trackFetchMap_.count(requestId))
-        qService_->setFetchDescending(connId_, requestId, false);
-    trackFetchMap_.erase(requestId);
-    auto it = fetchNodeMap_.find(requestId);
-    if (it == fetchNodeMap_.end()) {
-        return;
-    }
-    // A Fill can share the live subscription's request stream.
-    if (!subNodeMap_.count(requestId)) {
-        if (auto request = requestStreams_.take(requestId); request && hasConnection()) {
-            if (qService_->sendStream(connId_, request->streamId, nullptr, 0, true) < 0)
-                qService_->closeStream(connId_, request->streamId);
-        }
-    }
-    MOQ_LOG_INFO("{}[clearFetchContext] requestId:{} ftn:{}", logPreffix_, requestId, it->second.describe());
-    fetchNodeMap_.erase(it);
 }

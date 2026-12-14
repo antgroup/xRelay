@@ -2,6 +2,7 @@
 #pragma once
 #include "MStream.h"
 #include "MoqCallback.h"
+#include "MoqWire.h"
 #include "QServerDef.h"
 #include "reactor/Reactor.h"
 #include <atomic>
@@ -72,7 +73,56 @@ public:
 };
 
 class MoqMediaStream;
-class QServiceObserver;
+// Capture the setup state when the transport receives the bytes, before queueing.
+struct MediaStreamContext
+{
+    StreamId id;
+    bool beforeSetup;
+};
+
+// Stream and media events have the same payload on both sides of the application queue.
+class MoqDataObserver {
+public:
+    virtual ~MoqDataObserver() = default;
+    virtual void onStreamData(uint64_t connId, StreamId streamId, const uint8_t* data, size_t len, bool end, bool beforeSetup = false) {}
+    virtual void onProtocolViolation(uint64_t, StreamId, bool beforeSetup, const char* reason, uint16_t closeCode) {}
+
+    virtual void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publication) {}
+    virtual void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
+    virtual void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
+    virtual void onObjectPayload(MediaStreamContext stream,
+                                 const SubgroupHeader& subgroup,
+                                 const SubgroupObjectHeader& object,
+                                 const uint8_t* data,
+                                 size_t size,
+                                 bool complete,
+                                 bool fin)
+    {
+    }
+    virtual void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) {}
+    virtual void onObjectDatagram(const DatagramObjectHeader&, const uint8_t*, size_t, std::optional<uint64_t> publication, bool beforeSetup) {}
+
+    virtual void onFetchStreamBegin(MediaStreamContext stream, uint64_t request) {}
+    virtual void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) {}
+    virtual void onFetchObjectStatus(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) {}
+    virtual void onFetchObjectPayload(MediaStreamContext stream,
+                                      uint64_t request,
+                                      const FetchObjectHeader& object,
+                                      const uint8_t* data,
+                                      size_t size,
+                                      bool complete,
+                                      bool fin)
+    {
+    }
+    virtual void onFetchStreamEnd(MediaStreamContext stream, uint64_t request) {}
+    virtual void onFetchStreamInterrupted(StreamId stream, uint64_t request) {}
+};
+
+// MConnection delivers decoded input synchronously on the transport owner.
+class MoqIngressObserver : public MoqDataObserver {
+public:
+    virtual void onMoqMessage(StreamId stream, moq::Message&& message, size_t wireSize) = 0;
+};
 
 /**
  * @brief Abstract QUIC connection interface.
@@ -91,7 +141,7 @@ class MConnection : private MediaCallback {
 public:
     explicit MConnection(uint64_t connId);
     virtual ~MConnection();
-    void setIngressObserver(QServiceObserver* observer)
+    void setIngressObserver(MoqIngressObserver* observer)
     {
         ingressObserver_ = observer;
     }
@@ -274,7 +324,6 @@ protected:
     MStream* getStreamInternal(StreamId streamId);
 
 private:
-    void onConnectionError() override {}
     bool canStartSubgroup(const SubgroupHeader& subgroup) const override;
     void onSubgroupBegin(const SubgroupHeader& subgroup, const SubgroupOptions& options) override;
     void onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
@@ -325,9 +374,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> inboundAliases_;
     bool ingressDead_ = false;
     // MoqMediaStream invokes its callbacks synchronously on the transport owner.
-    StreamId activeMediaStream_ = 0;
-    QServiceObserver* ingressObserver_ = nullptr;
-    bool beforeSetup_ = false;
+    MediaStreamContext activeMedia_{};
+    MoqIngressObserver* ingressObserver_ = nullptr;
     bool admitted_ = true;
 
     // Execute CloseStream on the Reactor thread.

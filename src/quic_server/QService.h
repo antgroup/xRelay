@@ -1,111 +1,49 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "MConnection.h"
-#include "MoqWire.h"
 #include "QServerDef.h"
 #include "websocket/WebSocketConfig.h"
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 
 enum class ConnectionType { Quic, WebTransport, WebSocket };
 class Reactor;
 
-/**
- * @brief Unified QService event observer interface.
- *
- * Handles both server (incoming connection) and client (outgoing connection) events.
- */
+// QService selects one observer per connection and calls it on the application Reactor.
+class QConnectionObserver : public MoqDataObserver {
+public:
+    ~QConnectionObserver() override = default;
+    virtual void onStreamCreate(uint64_t connId, StreamId streamId, MCStreamType type, CreateDir direction, bool beforeSetup = false) {}
+    virtual void onStreamOpenFailed(uint64_t connId, StreamId streamId, MCStreamType type) {}
+    virtual void onStreamClose(uint64_t connId, StreamId streamId, const StreamCloseStats& stats) {}
+    virtual void onDatagramRead(uint64_t connId, const uint8_t* data, size_t len, uint64_t unixTs, bool beforeSetup = false) {}
+    virtual void onMaxStreamsUpdate(uint64_t connId, MCStreamType type, uint64_t maxStreams) {}
+
+    // Posted after an admitted FETCH write fails or its terminal write is accepted by the transport.
+    virtual void onFetchSendResult(uint64_t request, bool success) {}
+
+    virtual void onMoqMessage(StreamId stream, const moq::Message& message) {}
+};
+
 class QServiceObserver {
 public:
     virtual ~QServiceObserver() = default;
+    // Queried synchronously by transport owners. Only read immutable or thread-safe state.
     // Zero selects raw byte callbacks. Relay supplies its per-session stream limit.
     virtual size_t moqStreamLimit() const
     {
         return 0;
     }
-    virtual void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) {}
-    virtual void onSubgroupBegin(uint64_t conn,
-                                 StreamId stream,
-                                 const SubgroupHeader& subgroup,
-                                 const SubgroupOptions& options,
-                                 uint64_t publication,
-                                 bool beforeSetup)
-    {
-    }
-    virtual void onObjectHeader(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool beforeSetup)
-    {
-    }
-    virtual void onObjectStatus(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool beforeSetup)
-    {
-    }
-    virtual void onObjectPayload(uint64_t conn,
-                                 StreamId stream,
-                                 const SubgroupHeader& subgroup,
-                                 const SubgroupObjectHeader& object,
-                                 const uint8_t* data,
-                                 size_t size,
-                                 bool complete,
-                                 bool fin,
-                                 bool beforeSetup)
-    {
-    }
-    virtual void onEndOfStream(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, bool beforeSetup) {}
-    virtual void onFetchStreamBegin(uint64_t conn, StreamId stream, uint64_t request, bool beforeSetup) {}
-    virtual void onFetchObjectHeader(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool beforeSetup) {}
-    virtual void onFetchObjectStatus(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool beforeSetup) {}
-    virtual void onFetchObjectPayload(uint64_t conn,
-                                      StreamId stream,
-                                      uint64_t request,
-                                      const FetchObjectHeader& object,
-                                      const uint8_t* data,
-                                      size_t size,
-                                      bool complete,
-                                      bool fin,
-                                      bool beforeSetup)
-    {
-    }
-    virtual void onFetchStreamEnd(uint64_t conn, StreamId stream, uint64_t request, bool beforeSetup) {}
-    // Posted after an admitted FETCH write fails or its terminal write is accepted by the transport.
-    virtual void onFetchSendResult(uint64_t conn, uint64_t request, bool success) {}
-    virtual void onFetchStreamInterrupted(uint64_t conn, StreamId stream, uint64_t request) {}
-    virtual void
-    onObjectDatagram(uint64_t, const DatagramObjectHeader&, const uint8_t*, size_t, std::optional<uint64_t> publication, bool beforeSetup)
-    {
-    }
-    virtual void onProtocolViolation(uint64_t, StreamId, bool beforeSetup, const char* reason, uint16_t closeCode) {}
 
-    /**
-     * @brief Connection creation callback.
-     *
-     * Called after either a successful server accept or a successful client connect.
-     *
-     * @param connId Identifier of the new connection.
-     * @param type Transport type of the connection.
-     */
-    virtual void onConnectionCreate(uint64_t connId, ConnectionType type) = 0;
-
-    /**
-     * @brief Connection destruction callback.
-     *
-     * @param connId Identifier of the destroyed connection; no underlying connection pointer is exposed.
-     */
+    // The application owns the observer. An empty or expired binding suppresses
+    // connection events, including those already queued for the application.
+    virtual std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type) = 0;
     virtual void onConnectionDestroy(uint64_t connId) = 0;
 
-    /**
-     * @brief Connection error callback, used only for failed outgoing client connections.
-     *
-     * @param error Error description.
-     * @param connId Connection identifier, correlated with the value returned by connect().
-     */
+    // Failed outgoing connections have no connection observer.
     virtual void onError(const std::string& error, uint64_t connId) {}
-    virtual void onStreamCreate(uint64_t connId, StreamId streamId, MCStreamType type, CreateDir direction, bool beforeSetup = false) {}
-    virtual void onStreamOpenFailed(uint64_t connId, StreamId streamId, MCStreamType type) {}
-    virtual void onStreamClose(uint64_t connId, StreamId streamId, const StreamCloseStats& stats) {}
-    virtual void onStreamData(uint64_t connId, StreamId streamId, const uint8_t* data, size_t len, bool end, bool beforeSetup = false) {}
-    virtual void onDatagramRead(uint64_t connId, const uint8_t* data, size_t len, uint64_t unixTs, bool beforeSetup = false) {}
-    virtual void onMaxStreamsUpdate(uint64_t connId, MCStreamType type, uint64_t maxStreams) {}
-
 };
 
 /**

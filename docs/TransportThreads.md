@@ -2,10 +2,19 @@
 
 xRelay keeps session, namespace and track state on one application reactor.
 QUIC connections and WebSocket connections stay on their transport owner threads.
-QService commands use connection IDs and copy payloads before enqueueing them;
-application code must not retain transport pointers. All QService observer
-callbacks run on the application reactor. A successful asynchronous send means
-queue admission, not peer delivery.
+QService commands use connection IDs and copy payloads before enqueueing them.
+Application code must not retain transport pointers. Connection and lifecycle
+callbacks run on the application reactor. Transport owners query
+`QServiceObserver::moqStreamLimit()` synchronously, so the implementation must
+read immutable or thread-safe state. A successful asynchronous send confirms
+queue admission. Delivery requires confirmation from the peer.
+
+The application Reactor processes connection creation, data, and destruction
+in queue order. `MoqRelay::onConnectionCreate` retains a session and returns a
+weak reference to its `QConnectionObserver` interface. QService resolves that
+reference when dispatching each event, so queued work cannot keep a session
+alive. It removes the binding before calling `MoqRelay::onConnectionDestroy`
+and releases the connection ID after the callback returns.
 
 `QServer.quicThreads` selects 1–16 QUIC workers. Zero selects the available CPU
 count, capped at 16. The shared UDP receiver routes server-issued connection
@@ -30,7 +39,7 @@ affected connection; it must not leave truncated application data in service.
 
 Shutdown first joins delayed-task producers, then stops transport intake and
 owners, drains destruction callbacks, and finally releases the application
-reactor. Keep the observer alive until `QService::stop()` returns.
+reactor. Keep the service observer alive until `QService::stop()` returns.
 
 The [integration suite](../tests/integration/README.md) validates native QUIC
 and WebTransport. Its JavaScript client and native QUIC helper cover payload

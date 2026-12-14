@@ -68,17 +68,18 @@ bool readExact(uint8_t* data, size_t size, bool allowEmptyEof = false)
     return size == 0;
 }
 
-class NativeClient final : public QServiceObserver {
+class NativeClient final : public QServiceObserver, public QConnectionObserver, public std::enable_shared_from_this<NativeClient> {
 public:
     explicit NativeClient(int output) : output_(output) {}
 
     QService* service = nullptr;
 
-    void onConnectionCreate(uint64_t connection, ConnectionType) override
+    std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t connection, ConnectionType) override
     {
         connection_ = connection;
         service->setSessionReady(connection_);
         writeRecord({});
+        return weak_from_this();
     }
 
     void onConnectionDestroy(uint64_t) override
@@ -310,12 +311,12 @@ int main(int argc, char** argv)
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, stopSignal);
     std::signal(SIGTERM, stopSignal);
-    NativeClient observer(output);
+    auto observer = std::make_shared<NativeClient>(output);
     QServiceConfig config;
-    config.obs = &observer;
+    config.obs = observer.get();
     config.logLevel = 2;
     std::unique_ptr<QService> client(QService::create(config));
-    observer.service = client.get();
+    observer->service = client.get();
     if (!client || !client->start()) {
         fail("QService startup failed");
         return 1;
@@ -343,12 +344,12 @@ int main(int argc, char** argv)
         std::vector<uint8_t> bytes(size);
         if (!readExact(bytes.data(), bytes.size()))
             break;
-        if (!invoke(*client, [&observer, bytes = std::move(bytes)] { observer.process(bytes); })) {
+        if (!invoke(*client, [&observer, bytes = std::move(bytes)] { observer->process(bytes); })) {
             fail("native command dispatch failed");
             break;
         }
     }
-    invoke(*client, [&] { observer.close(); });
+    invoke(*client, [&] { observer->close(); });
     client->stop();
     close(output);
     return failed.load() ? 1 : 0;

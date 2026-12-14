@@ -96,9 +96,9 @@ void MoqSession::closeNativeRequest(StreamId stream)
     }
     else if (subNodeMap_.count(id))
         onUnSubscribe(UnSubscribe{id});
-    else if (auto fetch = fetchNodeMap_.find(id); fetch != fetchNodeMap_.end()) {
-        if (trackFetchMap_.count(id)) {
-            const auto name = fetch->second;
+    else if (auto fetch = fetches_.find(id); fetch != fetches_.end()) {
+        if (fetch->second.direction == FetchDirection::Receive) {
+            const auto name = fetch->second.fullTrackName;
             if (sObs_)
                 sObs_->onFetchError(this, name, {id, RequestErrorCode::CANCELLED, "upstream FETCH closed"});
         }
@@ -145,8 +145,8 @@ void MoqSession::handleRequestGoAway(uint64_t id, const moq::GoAway& goAway)
         const auto name = sub->second.fullTrackName;
         sObs_->onRequestGoAway(this, name, id, goAway.timeout);
     }
-    else if (auto fetch = fetchNodeMap_.find(id); fetch != fetchNodeMap_.end() && trackFetchMap_.count(id)) {
-        const auto name = fetch->second;
+    else if (auto fetch = fetches_.find(id); fetch != fetches_.end() && fetch->second.direction == FetchDirection::Receive) {
+        const auto name = fetch->second.fullTrackName;
         sObs_->onRequestGoAway(this, name, id, goAway.timeout);
     }
 }
@@ -497,8 +497,8 @@ void MoqSession::handleRequestUpdate(uint64_t id, StreamId stream, const moq::Up
     }
     if (sub != subNodeMap_.end())
         return updateSubscription(id, wire, sub->second, reject);
-    if (auto fetch = fetchNodeMap_.find(id); fetch != fetchNodeMap_.end() && !trackFetchMap_.count(id))
-        return updateFetch(id, wire.parameters, fetch->second, reject);
+    if (auto fetch = fetches_.find(id); fetch != fetches_.end() && fetch->second.direction == FetchDirection::Send)
+        return updateFetch(id, wire.parameters, fetch->second.fullTrackName, reject);
     if (auto ns = subNamespaceMap_.find(id); ns != subNamespaceMap_.end() && sObs_)
         return updateNamespace(id, wire.parameters, ns->second, reject);
     reject(Error::NOT_SUPPORTED);
@@ -552,7 +552,8 @@ void MoqSession::updateNamespace(uint64_t id, const moq::Parameters& parameters,
         }
         // Reuse registration to acknowledge the update before replaying the new subtree.
         sObs_->onUnSubscribeNamespace(this, oldPrefix, id);
-        sObs_->onSubscribeNamespace(this, next);
+        subNamespaceMap_.erase(id);
+        registerNamespaceSubscription(next);
         return;
     }
     state.forward = next.forward;

@@ -79,6 +79,8 @@ python3 tests/integration/transport/RunTransportIntegration.py
 
 FETCH 可以按组号升序或降序从已连接的发布端获取对象。xRelay 不缓存对象。
 
+响应 Relay 发起的 Fetch 时，须沿用 Relay 提供的请求 ID。只有发起 Fetch 的一端可以取消该请求。
+
 具体 Track 的基础用例先等待发布成功再订阅。也可以先用 `SUBSCRIBE_TRACKS` 订阅命名空间前缀，等待后续发布。如果 Relay 尚无该 Track 的发布者，会先尝试宣告了精确 Namespace 的发布者。没有精确匹配时才查找匹配的前缀。默认情况下，没有可用发布者时 Relay 会拒绝订阅。可设置 `RENDEZVOUS_TIMEOUT`（毫秒）等待发布者，最长等待 10 秒。到期仍无发布者接受订阅时，Relay 返回 `TIMEOUT`。FETCH 要求 Relay 已知该 Track 的发布者。
 
 ## Draft-22 回环测试

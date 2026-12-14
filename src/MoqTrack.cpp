@@ -527,17 +527,14 @@ size_t Track::removeSubscribers(const SubscriberFilter& filter, const Subscriber
     return removed;
 }
 
-void Track::rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error)
+void Track::rejectPendingSubscribers(RequestErrorCode error)
 {
     const auto rejected = std::remove_if(subscribers_.begin(), subscribers_.end(), [&](const TrackSubscriber& subscriber) {
         if (subscriber.waitingForPublisher && error != RequestErrorCode::UNSUPPORTED_EXTENSION)
             return false;
         if (subscriber.isNamespaceSubscribe || subscriber.haveSentSubOk || subscriber.haveSentSubError)
             return false;
-        Subscribe subscribe;
-        subscribe.fullTrackName = fullTrackName;
-        subscribe.requestId = subscriber.requestId;
-        subscriber.session->onSubscribeRestore(subscribe, error);
+        subscriber.session->rejectSubscribe(subscriber.requestId, error);
         return true;
     });
     subscribers_.erase(rejected, subscribers_.end());
@@ -620,7 +617,7 @@ void Track::removePublisher(const PublisherRemoveEvent& event)
     MoqSession* removedSession = publisher_.session;
     const uint64_t removedRequestId = publisher_.requestId;
     if (publisher_.session) {
-        publisher_.session->clearMediaObs(alias_, removedRequestId);
+        publisher_.session->unbindTrackAlias(alias_, removedRequestId);
         if (event.reason == PublisherRemoveReason::Replaced) {
             publisher_.session->getPubTrack().erase(removedRequestId);
         }

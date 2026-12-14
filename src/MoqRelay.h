@@ -40,60 +40,13 @@ public:
     void disconnectAllSessions();
 
     // implementation of QServiceObserver
-    virtual void onConnectionCreate(uint64_t connId, ConnectionType type) override;
+    std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type) override;
     virtual void onConnectionDestroy(uint64_t connId) override;
     virtual void onError(const std::string& error, uint64_t connId) override;
-    void onStreamOpenFailed(uint64_t connId, StreamId streamId, MCStreamType type) override;
-    void onStreamClose(uint64_t connId, StreamId streamId, const StreamCloseStats& stats) override;
     size_t moqStreamLimit() const override
     {
         return config_.maxSessionResources_;
     }
-    void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) override;
-    void onSubgroupBegin(uint64_t conn,
-                         StreamId stream,
-                         const SubgroupHeader& subgroup,
-                         const SubgroupOptions& options,
-                         uint64_t publication,
-                         bool beforeSetup) override;
-    void
-    onObjectHeader(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool beforeSetup) override;
-    void
-    onObjectStatus(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool beforeSetup) override;
-    void onObjectPayload(uint64_t conn,
-                         StreamId stream,
-                         const SubgroupHeader& subgroup,
-                         const SubgroupObjectHeader& object,
-                         const uint8_t* data,
-                         size_t size,
-                         bool complete,
-                         bool fin,
-                         bool beforeSetup) override;
-    void onEndOfStream(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, bool beforeSetup) override;
-    void onFetchStreamBegin(uint64_t conn, StreamId stream, uint64_t request, bool beforeSetup) override;
-    void onFetchObjectHeader(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool beforeSetup) override;
-    void onFetchObjectStatus(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool beforeSetup) override;
-    void onFetchObjectPayload(uint64_t conn,
-                              StreamId stream,
-                              uint64_t request,
-                              const FetchObjectHeader& object,
-                              const uint8_t* data,
-                              size_t size,
-                              bool complete,
-                              bool fin,
-                              bool beforeSetup) override;
-    void onFetchStreamEnd(uint64_t conn, StreamId stream, uint64_t request, bool beforeSetup) override;
-    void onFetchSendResult(uint64_t conn, uint64_t requestId, bool success) override;
-    void onStreamData(uint64_t conn, StreamId id, const uint8_t* data, size_t size, bool fin, bool before) override;
-    void onFetchStreamInterrupted(uint64_t conn, StreamId stream, uint64_t request) override;
-    void onObjectDatagram(uint64_t conn,
-                          const DatagramObjectHeader& header,
-                          const uint8_t* data,
-                          size_t size,
-                          std::optional<uint64_t> publication,
-                          bool before) override;
-    void onProtocolViolation(uint64_t conn, StreamId id, bool before, const char* reason, uint16_t code) override;
-    void onMaxStreamsUpdate(uint64_t connId, MCStreamType type, uint64_t maxStreams) override;
     void clearTrack(MoqSession* session) override;
 
     // implementation of MoqSessionSignalObserver
@@ -101,18 +54,19 @@ public:
     virtual RequestErrorCode onPublishNamespace(MoqSession* session, const PublishNamespace& publishNamespace) override;
     virtual void onPublishNamespaceDone(MoqSession* session, const TrackNamespace& trackNamespace, uint64_t requestId) override;
     virtual void onPublishOk(MoqSession* session, const Publish& publish, const PublishOk& publishOk) override;
-    virtual void onPublish(MoqSession* session, const Publish& publish) override;
+    virtual std::shared_ptr<Track> onPublish(MoqSession* session, const Publish& publish) override;
     void onPublishDraining(MoqSession* session, const FullTrackName& name, const PublishDone& done) override;
     virtual RequestErrorCode onPublishDone(MoqSession* session, const FullTrackName& fullTrackName, const PublishDone& publishDone) override;
-    virtual void onSubscribe(MoqSession* session, const Subscribe& subscribe) override;
+    virtual RequestErrorCode onSubscribe(MoqSession* session, const Subscribe& subscribe) override;
     void onPublisherLocation(MoqSession*, const FullTrackName&, uint64_t, AbsoluteLocation) override;
     virtual void onSubscribeUpdate(MoqSession* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) override;
     virtual RequestErrorCode onUnSubscribe(MoqSession* session, const FullTrackName& fullTrackName, uint64_t requestId) override;
     virtual void onRequestGoAway(MoqSession* session, const FullTrackName& name, uint64_t id, uint64_t timeoutMs) override;
-    virtual std::shared_ptr<MediaCallback>
+    virtual std::shared_ptr<Track>
     onSubscribeOk(MoqSession* session, const SubscribeOk& ok, const Subscribe& subscribe, std::optional<uint64_t> replaces) override;
     void onSubscribeError(MoqSession* session, const FullTrackName& fullTrackName, RequestErrorCode error) override;
-    virtual void onSubscribeNamespace(MoqSession* session, const SubscribeNamespace& subscribeNamespace) override;
+    virtual void sendExistingTracks(MoqSession* session, const SubscribeNamespace& subscribeNamespace) override;
+    virtual RequestErrorCode onSubscribeNamespace(MoqSession* session, const SubscribeNamespace& subscribeNamespace) override;
     virtual std::optional<moq::RequestOk> trackStatus(const FullTrackName& name) override;
     virtual RequestErrorCode
     onUnSubscribeNamespace(MoqSession* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) override;
@@ -126,8 +80,6 @@ public:
     virtual void onBizClose(MoqSession* session, StreamId streamId, const FullTrackName& fullTrackName) override;
 
 private:
-    void handleMedia(uint64_t conn, StreamId stream, bool beforeSetup, const std::function<void(MoqSession&)>& event);
-    std::shared_ptr<MoqSession> sessionFor(uint64_t conn) const;
     void clearFetchers(MoqSession* session);
     int sessionId_ = 0;
     RelayConfig config_;

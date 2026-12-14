@@ -112,9 +112,15 @@ struct Connection
 struct Owner final : TaskQueue, QServerObserver, QClientObserver, MConnectionObserver, QuicStreamObserver
 {
     explicit Owner(uint32_t shard) : ids(shard) {}
+
+    QServiceImpl* service = nullptr;
     ConnIdPool ids;
     std::mutex registryMutex;
     std::unordered_map<uint64_t, std::shared_ptr<Connection>> connections;
+
+    std::unique_ptr<QServer> server;
+    std::unique_ptr<QClient> client;
+
     std::shared_ptr<Connection> find(uint64_t id)
     {
         std::lock_guard<std::mutex> lock(registryMutex);
@@ -137,9 +143,6 @@ struct Owner final : TaskQueue, QServerObserver, QClientObserver, MConnectionObs
             server->stop();
         drain();  // Transport destruction defers connection and stream deletion.
     }
-    QServiceImpl* service = nullptr;
-    std::unique_ptr<QServer> server;
-    std::unique_ptr<QClient> client;
     bool onQueueData(void* data, void* context) override {
         const bool keep = TaskQueue::onQueueData(data, context);
         // WT writes use raw H3 transport streams: xqc_stream_send intentionally
@@ -152,12 +155,12 @@ struct Owner final : TaskQueue, QServerObserver, QClientObserver, MConnectionObs
     void onError(const std::string&, uint64_t) override;
     void onStreamCreate(MConnection*, StreamId) override;
     void onStreamClose(MConnection*, StreamId, const StreamCloseStats&) override;
+    void onData(MConnection*, StreamId, const uint8_t*, size_t, bool) override;
     void onDatagramRead(MConnection*, const uint8_t*, size_t, uint64_t) override;
     void onMaxStreamsUpdate(MConnection*, MCStreamType, uint64_t) override;
-    void onData(MConnection*, StreamId, const uint8_t*, size_t, bool) override;
 };
 
-class QServiceImpl final : public QService, public QServiceObserver, public TaskQueue {
+class QServiceImpl final : public QService, public MoqIngressObserver, public TaskQueue {
 public:
     explicit QServiceImpl(const QServiceConfig& config) : config_(config) {}
     ~QServiceImpl() override { stop(); }
@@ -483,7 +486,7 @@ public:
                 if (!success)
                     conn.relayFetchAbort(requestId);
                 if ((!success || terminal) &&
-                    !emit([id = conn.getConnId(), requestId, success](QServiceObserver& obs) { obs.onFetchSendResult(id, requestId, success); }))
+                    !emit(conn.getConnId(), [requestId, success](QConnectionObserver& obs) { obs.onFetchSendResult(requestId, success); }))
                     conn.close();
             },
             extra);
@@ -528,7 +531,7 @@ public:
         }
         return owner->post([this, entry, id, streamId, type] {
             if (auto* conn = entry->conn; conn && !entry->closed && !conn->openStreamWithId(streamId, type)) {
-                if (!emit([id, streamId, type](QServiceObserver& obs) { obs.onStreamOpenFailed(id, streamId, type); }))
+                if (!emit(id, [id, streamId, type](QConnectionObserver& obs) { obs.onStreamOpenFailed(id, streamId, type); }))
                     conn->close();
             }
         }) ?
@@ -627,6 +630,7 @@ public:
             clientOwner_->stop();
         if (reactor) reactor->stop();
         drain(); // destroy notifications still see the application's observer
+        connectionObservers_.clear();
         {
             std::lock_guard<std::mutex> lock(registryMutex_);
             websocketIds_.clear();
@@ -651,16 +655,19 @@ public:
         conn->setIngressObserver(this);
         onConnectionCreate(id, type);
     }
-    void onConnectionCreate(uint64_t id, ConnectionType type) override
+    void onConnectionCreate(uint64_t id, ConnectionType type)
     {
-        auto announce = [id, type](QServiceObserver& obs) { obs.onConnectionCreate(id, type); };
+        auto announce = [this, id, type] {
+            if (config_.obs)
+                connectionObservers_.emplace(id, config_.obs->onConnectionCreate(id, type));
+        };
         if (type == ConnectionType::WebSocket) {
             auto ticket = reserveLifecycle();
             {
                 std::lock_guard<std::mutex> lock(registryMutex_);
                 websocketIds_[id] = ticket;
             }
-            if (!ticket || !emit(announce)) {
+            if (!ticket || !post(announce)) {
                 {
                     std::lock_guard<std::mutex> lock(registryMutex_);
                     websocketIds_[id].reset();
@@ -670,11 +677,11 @@ public:
             return;
         }
         auto entry = ownerOf(id)->find(id);
-        entry->announced = entry->lifecycle && emit(announce);
+        entry->announced = entry->lifecycle && post(announce);
         if (!entry->announced)
             entry->conn->close();
     }
-    void onConnectionDestroy(uint64_t id) override
+    void onConnectionDestroy(uint64_t id)
     {
         if (ConnShardId(id) == owners_.size() + 2) {
             std::shared_ptr<void> ticket;
@@ -726,10 +733,21 @@ public:
             owner->ids.release(id);
         }
     }
-    bool emit(std::function<void(QServiceObserver&)> operation, size_t bytes = 0) {
-        return post([this, operation = std::move(operation)] { if (config_.obs) operation(*config_.obs); }, bytes);
+    template <class Event>
+    bool emit(uint64_t id, Event event, size_t bytes = 0, WebSocketServer::Receipt receipt = {})
+    {
+        // Resolve at execution time. Data can arrive before the create callback runs.
+        return post(
+            [this, id, event = std::move(event), receipt = std::move(receipt)]() mutable {
+                auto it = connectionObservers_.find(id);
+                if (it == connectionObservers_.end())
+                    return;
+                if (auto observer = it->second.lock())
+                    event(*observer);
+            },
+            bytes);
     }
-    size_t moqStreamLimit() const override
+    size_t moqStreamLimit() const
     {
         return config_.obs ? config_.obs->moqStreamLimit() : 0;
     }
@@ -737,102 +755,14 @@ public:
     void postIngress(Event event, size_t bytes = 0)
     {
         auto& receive = *ReceiveScope::current;
-        if (!post([observer = config_.obs, receipt = receive.receipt, event = std::move(event)] { event(*observer); }, bytes))
+        if (!emit(receive.connection.getConnId(), std::move(event), bytes, receive.receipt))
             receive.connection.rejectIngress();
     }
 
-    void onMoqMessage(uint64_t conn, StreamId stream, const moq::Message& message, size_t wireSize) override
+    void onMoqMessage(StreamId stream, moq::Message&& message, size_t wireSize) override
     {
-        postIngress([=](QServiceObserver& observer) { observer.onMoqMessage(conn, stream, message, wireSize); }, sizeof(moq::Message) + wireSize);
-    }
-    void onSubgroupBegin(uint64_t conn,
-                         StreamId stream,
-                         const SubgroupHeader& subgroup,
-                         const SubgroupOptions& options,
-                         uint64_t publication,
-                         bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onSubgroupBegin(conn, stream, subgroup, options, publication, before); });
-    }
-    void onObjectHeader(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onObjectHeader(conn, stream, subgroup, object, before); },
-                    sizeof(object) + propertyBytes(object.properties));
-    }
-    void onObjectStatus(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onObjectStatus(conn, stream, subgroup, object, before); },
-                    sizeof(object) + propertyBytes(object.properties));
-    }
-    void onObjectPayload(uint64_t conn,
-                         StreamId stream,
-                         const SubgroupHeader& subgroup,
-                         const SubgroupObjectHeader& object,
-                         const uint8_t* data,
-                         size_t size,
-                         bool complete,
-                         bool fin,
-                         bool before) override
-    {
-        std::vector<uint8_t> bytes;
-        if (size)
-            bytes.assign(data, data + size);
-        postIngress(
-            [=, bytes = std::move(bytes)](QServiceObserver& observer) {
-                observer.onObjectPayload(conn, stream, subgroup, object, bytes.data(), bytes.size(), complete, fin, before);
-            },
-            sizeof(object) + propertyBytes(object.properties) + size);
-    }
-    void onEndOfStream(uint64_t conn, StreamId stream, const SubgroupHeader& subgroup, bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onEndOfStream(conn, stream, subgroup, before); });
-    }
-    void onFetchStreamBegin(uint64_t conn, StreamId stream, uint64_t request, bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onFetchStreamBegin(conn, stream, request, before); });
-    }
-    void onFetchObjectHeader(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onFetchObjectHeader(conn, stream, request, object, before); },
-                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
-    }
-    void onFetchObjectStatus(uint64_t conn, StreamId stream, uint64_t request, const FetchObjectHeader& object, bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onFetchObjectStatus(conn, stream, request, object, before); },
-                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
-    }
-    void onFetchObjectPayload(uint64_t conn,
-                              StreamId stream,
-                              uint64_t request,
-                              const FetchObjectHeader& object,
-                              const uint8_t* data,
-                              size_t size,
-                              bool complete,
-                              bool fin,
-                              bool before) override
-    {
-        std::vector<uint8_t> bytes;
-        if (size)
-            bytes.assign(data, data + size);
-        postIngress(
-            [=, bytes = std::move(bytes)](QServiceObserver& observer) {
-                observer.onFetchObjectPayload(conn, stream, request, object, bytes.data(), bytes.size(), complete, fin, before);
-            },
-            sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size() + size);
-    }
-    void onFetchStreamEnd(uint64_t conn, StreamId stream, uint64_t request, bool before) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onFetchStreamEnd(conn, stream, request, before); });
-    }
-    void onFetchStreamInterrupted(uint64_t conn, StreamId stream, uint64_t request) override
-    {
-        postIngress([=](QServiceObserver& observer) { observer.onFetchStreamInterrupted(conn, stream, request); });
-    }
-    void onProtocolViolation(uint64_t conn, StreamId stream, bool before, const char* reason, uint16_t code) override
-    {
-        postIngress([=, reason = std::string(reason)](QServiceObserver& observer) {
-            observer.onProtocolViolation(conn, stream, before, reason.c_str(), code);
-        });
+        postIngress([stream, message = std::move(message)](QConnectionObserver& observer) { observer.onMoqMessage(stream, message); },
+                    sizeof(moq::Message) + wireSize);
     }
     void onStreamData(uint64_t conn, StreamId stream, const uint8_t* data, size_t size, bool fin, bool before) override
     {
@@ -840,22 +770,100 @@ public:
         if (size)
             bytes.assign(data, data + size);
         postIngress([=, bytes = std::move(bytes)](
-                        QServiceObserver& observer) { observer.onStreamData(conn, stream, bytes.data(), bytes.size(), fin, before); },
+                        QConnectionObserver& observer) { observer.onStreamData(conn, stream, bytes.data(), bytes.size(), fin, before); },
                     size);
     }
-    void onObjectDatagram(uint64_t conn,
-                          const DatagramObjectHeader& object,
-                          const uint8_t* data,
-                          size_t size,
-                          std::optional<uint64_t> publication,
-                          bool before) override
+    void onProtocolViolation(uint64_t conn, StreamId stream, bool before, const char* reason, uint16_t code) override
+    {
+        postIngress([=, reason = std::string(reason)](QConnectionObserver& observer) {
+            observer.onProtocolViolation(conn, stream, before, reason.c_str(), code);
+        });
+    }
+
+    void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publication) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onSubgroupBegin(stream, subgroup, options, publication); });
+    }
+    void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onObjectHeader(stream, subgroup, object); },
+                    sizeof(object) + propertyBytes(object.properties));
+    }
+    void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onObjectStatus(stream, subgroup, object); },
+                    sizeof(object) + propertyBytes(object.properties));
+    }
+    void onObjectPayload(MediaStreamContext stream,
+                         const SubgroupHeader& subgroup,
+                         const SubgroupObjectHeader& object,
+                         const uint8_t* data,
+                         size_t size,
+                         bool complete,
+                         bool fin) override
+    {
+        std::vector<uint8_t> bytes;
+        if (size)
+            bytes.assign(data, data + size);
+        postIngress(
+            [=, bytes = std::move(bytes)](QConnectionObserver& observer) {
+                observer.onObjectPayload(stream, subgroup, object, bytes.data(), bytes.size(), complete, fin);
+            },
+            sizeof(object) + propertyBytes(object.properties) + size);
+    }
+    void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onEndOfStream(stream, subgroup); });
+    }
+    void
+    onObjectDatagram(const DatagramObjectHeader& object, const uint8_t* data, size_t size, std::optional<uint64_t> publication, bool before) override
     {
         std::vector<uint8_t> bytes;
         if (size)
             bytes.assign(data, data + size);
         postIngress([=, bytes = std::move(bytes)](
-                        QServiceObserver& observer) { observer.onObjectDatagram(conn, object, bytes.data(), bytes.size(), publication, before); },
+                        QConnectionObserver& observer) { observer.onObjectDatagram(object, bytes.data(), bytes.size(), publication, before); },
                     sizeof(object) + propertyBytes(object.properties) + size);
+    }
+
+    void onFetchStreamBegin(MediaStreamContext stream, uint64_t request) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onFetchStreamBegin(stream, request); });
+    }
+    void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onFetchObjectHeader(stream, request, object); },
+                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
+    }
+    void onFetchObjectStatus(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onFetchObjectStatus(stream, request, object); },
+                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
+    }
+    void onFetchObjectPayload(MediaStreamContext stream,
+                              uint64_t request,
+                              const FetchObjectHeader& object,
+                              const uint8_t* data,
+                              size_t size,
+                              bool complete,
+                              bool fin) override
+    {
+        std::vector<uint8_t> bytes;
+        if (size)
+            bytes.assign(data, data + size);
+        postIngress(
+            [=, bytes = std::move(bytes)](QConnectionObserver& observer) {
+                observer.onFetchObjectPayload(stream, request, object, bytes.data(), bytes.size(), complete, fin);
+            },
+            sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size() + size);
+    }
+    void onFetchStreamEnd(MediaStreamContext stream, uint64_t request) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onFetchStreamEnd(stream, request); });
+    }
+    void onFetchStreamInterrupted(StreamId stream, uint64_t request) override
+    {
+        postIngress([=](QConnectionObserver& observer) { observer.onFetchStreamInterrupted(stream, request); });
     }
 
 private:
@@ -901,6 +909,7 @@ private:
         }
         // This slot was reserved at connection creation; data saturation cannot lose teardown.
         auto* task = new std::function<void()>([this, id, ticket, socket, owner] {
+            connectionObservers_.erase(id);
             if (config_.obs)
                 config_.obs->onConnectionDestroy(id);
             if (owner)
@@ -954,14 +963,21 @@ private:
         try { return result.get(); } catch (const std::future_error&) { return fallback; }
     }
     bool startWebSocket();
+
     QServiceConfig config_;
     std::atomic<bool> stopping_{true};
-    std::unique_ptr<Owner> clientOwner_;
     mutable std::mutex submitMutex_;
+
+    // Only the application queue accesses these bindings. The owner cannot
+    // reuse an ID until its terminal callback has erased the binding.
+    std::unordered_map<uint64_t, std::weak_ptr<QConnectionObserver>> connectionObservers_;
+    std::shared_ptr<std::atomic<size_t>> lifecycleBytes_ = std::make_shared<std::atomic<size_t>>(0);
+
     std::mutex registryMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<void>> websocketIds_;
-    std::shared_ptr<std::atomic<size_t>> lifecycleBytes_ = std::make_shared<std::atomic<size_t>>(0);
+
     std::vector<std::unique_ptr<Owner>> owners_;
+    std::unique_ptr<Owner> clientOwner_;
     std::shared_ptr<WebSocketServer> websocket_;
     std::unique_ptr<UdpServer> udp_;
 };
@@ -978,7 +994,7 @@ bool QServiceImpl::startWebSocket()
         const auto id = conn.getConnId();
         if (const auto limit = moqStreamLimit(); limit && !conn.ingressStreamCreate(stream, type, direction, limit))
             return false;
-        return emit([id, stream, type, direction, receipt](QServiceObserver& obs) {
+        return emit(id, [id, stream, type, direction, receipt](QConnectionObserver& obs) {
             obs.onStreamCreate(id, stream, type, direction, receipt && receipt->receivedBeforeSetup);
         });
     };
@@ -990,15 +1006,18 @@ bool QServiceImpl::startWebSocket()
         std::vector<uint8_t> bytes;
         if (size)
             bytes.assign(data, data + size);
-        return emit([id, stream, bytes = std::move(bytes), end, receipt](QServiceObserver& obs) {
-            obs.onStreamData(id, stream, bytes.data(), bytes.size(), end, receipt && receipt->receivedBeforeSetup);
-        }, size);
+        return emit(
+            id,
+            [id, stream, bytes = std::move(bytes), end, receipt](QConnectionObserver& obs) {
+                obs.onStreamData(id, stream, bytes.data(), bytes.size(), end, receipt && receipt->receivedBeforeSetup);
+            },
+            size);
     };
     observer.onStreamClose = [this](MConnection& conn, StreamId stream, uint64_t lifetime, uint64_t duration, WebSocketServer::Receipt receipt) {
         ReceiveScope receive(conn, receipt);
         const auto id = conn.getConnId();
         return conn.ingressStreamClose(stream, [this, id, stream, lifetime, duration, receipt] {
-            return emit([id, stream, lifetime, duration, receipt](QServiceObserver& obs) {
+            return emit(id, [id, stream, lifetime, duration, receipt](QConnectionObserver& obs) {
                 obs.onStreamClose(id, stream, StreamCloseStats{stream, lifetime, duration});
             });
         });
@@ -1011,9 +1030,12 @@ bool QServiceImpl::startWebSocket()
         std::vector<uint8_t> bytes;
         if (size)
             bytes.assign(data, data + size);
-        return emit([id, bytes = std::move(bytes), receipt, timestamp = Util::timeMicro()](QServiceObserver& obs) {
-            obs.onDatagramRead(id, bytes.data(), bytes.size(), timestamp, receipt && receipt->receivedBeforeSetup);
-        }, size);
+        return emit(
+            id,
+            [id, bytes = std::move(bytes), receipt, timestamp = Util::timeMicro()](QConnectionObserver& obs) {
+                obs.onDatagramRead(id, bytes.data(), bytes.size(), timestamp, receipt && receipt->receivedBeforeSetup);
+            },
+            size);
     };
     websocket_.reset(new WebSocketServer(config_.websocket, config_.certFile, config_.certKeyFile, owners_.size() + 2, std::move(observer)));
     if (!websocket_->start()) { stop(); return false; }
@@ -1036,14 +1058,15 @@ void Owner::onStreamCreate(MConnection* conn, StreamId stream) {
         conn->close();
         return;
     }
-    if (!service->emit([id = conn->getConnId(), stream, type, direction, before](QServiceObserver& obs) {
-        obs.onStreamCreate(id, stream, type, direction, before);
-    })) conn->close();
+    if (!service->emit(conn->getConnId(), [id = conn->getConnId(), stream, type, direction, before](QConnectionObserver& obs) {
+            obs.onStreamCreate(id, stream, type, direction, before);
+        }))
+        conn->close();
 }
 void Owner::onStreamClose(MConnection* conn, StreamId stream, const StreamCloseStats& stats) {
     ReceiveScope receive(*conn);
     if (!conn->ingressStreamClose(stream, [service = service, id = conn->getConnId(), stream, stats] {
-            return service->emit([id, stream, stats](QServiceObserver& obs) { obs.onStreamClose(id, stream, stats); });
+            return service->emit(id, [id, stream, stats](QConnectionObserver& obs) { obs.onStreamClose(id, stream, stats); });
         })) {
         conn->close();
     }
@@ -1059,9 +1082,13 @@ void Owner::onData(MConnection* conn, StreamId stream, const uint8_t* data, size
     }
     std::vector<uint8_t> bytes;
     if (size) bytes.assign(data, data + size);
-    if (!service->emit([id = conn->getConnId(), stream, bytes = std::move(bytes), end, before](QServiceObserver& obs) {
-        obs.onStreamData(id, stream, bytes.data(), bytes.size(), end, before);
-    }, size)) conn->close();
+    if (!service->emit(
+            conn->getConnId(),
+            [id = conn->getConnId(), stream, bytes = std::move(bytes), end, before](QConnectionObserver& obs) {
+                obs.onStreamData(id, stream, bytes.data(), bytes.size(), end, before);
+            },
+            size))
+        conn->close();
 }
 void Owner::onDatagramRead(MConnection* conn, const uint8_t* data, size_t size, uint64_t timestamp) {
     ReceiveScope receive(*conn);
@@ -1074,12 +1101,17 @@ void Owner::onDatagramRead(MConnection* conn, const uint8_t* data, size_t size, 
     }
     std::vector<uint8_t> bytes;
     if (size) bytes.assign(data, data + size);
-    if (!service->emit([id = conn->getConnId(), bytes = std::move(bytes), timestamp, before](QServiceObserver& obs) {
-        obs.onDatagramRead(id, bytes.data(), bytes.size(), timestamp, before);
-    }, size)) conn->close();
+    if (!service->emit(
+            conn->getConnId(),
+            [id = conn->getConnId(), bytes = std::move(bytes), timestamp, before](QConnectionObserver& obs) {
+                obs.onDatagramRead(id, bytes.data(), bytes.size(), timestamp, before);
+            },
+            size))
+        conn->close();
 }
 void Owner::onMaxStreamsUpdate(MConnection* conn, MCStreamType type, uint64_t maxStreams) {
-    service->emit([id = conn->getConnId(), type, maxStreams](QServiceObserver& obs) { obs.onMaxStreamsUpdate(id, type, maxStreams); });
+    service->emit(conn->getConnId(),
+                  [id = conn->getConnId(), type, maxStreams](QConnectionObserver& obs) { obs.onMaxStreamsUpdate(id, type, maxStreams); });
 }
 } // namespace
 QService* QService::create(const QServiceConfig& config) {

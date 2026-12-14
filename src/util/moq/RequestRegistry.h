@@ -5,6 +5,7 @@
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 template <typename RequestId, typename Key, typename Context>
@@ -69,12 +70,18 @@ public:
             return std::nullopt;
         }
 
-        Entry entry = std::move(it->second);
-        if (entry.dedupKey) {
-            requestIdByKey_.erase(*entry.dedupKey);
-        }
-        pendingById_.erase(it);
-        return entry;
+        return extractPending(it);
+    }
+
+    // A mismatched response must leave the request and its deduplication key intact.
+    template <typename T>
+    std::optional<T> takeAs(const RequestId& requestId)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = pendingById_.find(requestId);
+        if (it == pendingById_.end() || !std::holds_alternative<T>(it->second.context))
+            return std::nullopt;
+        return std::get<T>(extractPending(it).context);
     }
 
     template <typename Predicate>
@@ -87,10 +94,7 @@ public:
                 ++it;
                 continue;
             }
-            if (it->second.dedupKey)
-                requestIdByKey_.erase(*it->second.dedupKey);
-            taken.push_back(std::move(it->second));
-            it = pendingById_.erase(it);
+            taken.push_back(extractPending(it++));
         }
         return taken;
     }
@@ -127,6 +131,17 @@ public:
     }
 
 private:
+    using PendingMap = std::unordered_map<RequestId, Entry>;
+
+    Entry extractPending(typename PendingMap::iterator it)
+    {
+        Entry entry = std::move(it->second);
+        if (entry.dedupKey)
+            requestIdByKey_.erase(*entry.dedupKey);
+        pendingById_.erase(it);
+        return entry;
+    }
+
     AddResult addPendingImpl(const RequestId& requestId, std::optional<Key> dedupKey, Context context)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -145,7 +160,7 @@ private:
     }
 
     mutable std::mutex mutex_;
-    std::unordered_map<RequestId, Entry> pendingById_;
+    PendingMap pendingById_;
     std::unordered_map<Key, RequestId> requestIdByKey_;
     std::unordered_map<Key, Context> deferredByKey_;
 };

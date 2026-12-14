@@ -3,7 +3,6 @@
 #include "MoqMessage.h"
 #include "MoqStream.h"
 #include "MoqUtil.h"
-#include "QService.h"
 #include "QuicUtil.h"
 #include "reactor/Reactor.h"
 #include "util/Logger.h"
@@ -602,7 +601,7 @@ bool MConnection::ingressStreamClose(StreamId id, std::function<bool()> notifyCl
     }
     waitingSubgroups_.erase(id);
     if (interruptedFetch && !ingressDead_ && admitted_ && ingressObserver_)
-        ingressObserver_->onFetchStreamInterrupted(id_, id, *interruptedFetch);
+        ingressObserver_->onFetchStreamInterrupted(id, *interruptedFetch);
     if (admitted_ && notifyClose && !notifyClose())
         rejectIngress();
     return admitted_;
@@ -656,7 +655,7 @@ bool MConnection::canStartSubgroup(const SubgroupHeader& subgroup) const
 
 bool MConnection::ownsInboundSubgroup(const SubgroupHeader& header) const
 {
-    const auto& stream = incomingMedia_.at(activeMediaStream_);
+    const auto& stream = incomingMedia_.at(activeMedia_.id);
     const auto binding = inboundAliases_.find(header.trackAlias.value);
     return binding != inboundAliases_.end() && stream.publication == binding->second;
 }
@@ -693,7 +692,7 @@ bool MConnection::ingressNative(StreamId id, const uint8_t* bytes, size_t size, 
     auto& control = state.control;
     using Result = moq::MessageDecoder::Result;
     auto deliver = [&](moq::Message&& message, size_t wireSize) {
-        ingressObserver_->onMoqMessage(id_, id, message, wireSize);
+        ingressObserver_->onMoqMessage(id, std::move(message), wireSize);
         return admitted_ && !ingressDead_;
     };
     if (auto it = state.requests.find(id); it != state.requests.end()) {
@@ -822,8 +821,7 @@ bool MConnection::ingressMedia(StreamId id, const uint8_t* bytes, size_t size, b
         return admitted_;
     }
     media.lastActive = now;
-    activeMediaStream_ = id;
-    beforeSetup_ = before;
+    activeMedia_ = {id, before};
     const auto code = media.parser->process(bytes, size, fin);
     if (media.parser->parseState_ == MoqMediaStream::ParseState::WAIT_ALIAS && !waitingSubgroups_.count(id)) {
         if (waitingSubgroups_.size() == kMaxWaitingSubgroups)
@@ -863,7 +861,7 @@ bool MConnection::ingressDatagram(const uint8_t* bytes, size_t size, bool before
     // A queued PUBLISH can bind the alias before this event reaches the application.
     const auto publication = binding == inboundAliases_.end() ? std::nullopt : std::optional{binding->second};
     header.receivedAt = moq::Clock::now();
-    ingressObserver_->onObjectDatagram(id_, header, bytes + offset, size - offset, publication, before);
+    ingressObserver_->onObjectDatagram(header, bytes + offset, size - offset, publication, before);
     return admitted_;
 }
 
@@ -873,9 +871,9 @@ void MConnection::onSubgroupBegin(const SubgroupHeader& subgroup, const Subgroup
     if (binding == inboundAliases_.end())
         return;
     const auto publication = binding->second;
-    incomingMedia_.at(activeMediaStream_).publication = publication;
+    incomingMedia_.at(activeMedia_.id).publication = publication;
     if (admitted_)
-        ingressObserver_->onSubgroupBegin(id_, activeMediaStream_, subgroup, options, publication, beforeSetup_);
+        ingressObserver_->onSubgroupBegin(activeMedia_, subgroup, options, publication);
 }
 
 void MConnection::onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
@@ -883,7 +881,7 @@ void MConnection::onObjectHeader(const SubgroupHeader& subgroup, const SubgroupO
     if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
-        ingressObserver_->onObjectHeader(id_, activeMediaStream_, subgroup, object, beforeSetup_);
+        ingressObserver_->onObjectHeader(activeMedia_, subgroup, object);
 }
 
 void MConnection::onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
@@ -891,7 +889,7 @@ void MConnection::onObjectStatus(const SubgroupHeader& subgroup, const SubgroupO
     if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
-        ingressObserver_->onObjectStatus(id_, activeMediaStream_, subgroup, object, beforeSetup_);
+        ingressObserver_->onObjectStatus(activeMedia_, subgroup, object);
 }
 
 void MConnection::onObjectPayload(const SubgroupHeader& subgroup,
@@ -904,7 +902,7 @@ void MConnection::onObjectPayload(const SubgroupHeader& subgroup,
     if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
-        ingressObserver_->onObjectPayload(id_, activeMediaStream_, subgroup, object, data, size, complete, fin, beforeSetup_);
+        ingressObserver_->onObjectPayload(activeMedia_, subgroup, object, data, size, complete, fin);
 }
 
 void MConnection::onEndOfStream(const SubgroupHeader& subgroup)
@@ -912,7 +910,7 @@ void MConnection::onEndOfStream(const SubgroupHeader& subgroup)
     if (!ownsInboundSubgroup(subgroup))
         return;
     if (admitted_)
-        ingressObserver_->onEndOfStream(id_, activeMediaStream_, subgroup, beforeSetup_);
+        ingressObserver_->onEndOfStream(activeMedia_, subgroup);
 }
 
 void MConnection::onFetchStreamBegin(uint64_t request, uint64_t streamId)
@@ -921,19 +919,19 @@ void MConnection::onFetchStreamBegin(uint64_t request, uint64_t streamId)
     if (auto it = incomingMedia_.find(streamId); it != incomingMedia_.end())
         it->second.parser->fetchDecoder_.descending = descendingFetches_.erase(request) != 0;
     if (admitted_)
-        ingressObserver_->onFetchStreamBegin(id_, streamId, request, beforeSetup_);
+        ingressObserver_->onFetchStreamBegin({streamId, activeMedia_.beforeSetup}, request);
 }
 
 void MConnection::onFetchObjectHeader(uint64_t request, uint64_t streamId, const FetchObjectHeader& object)
 {
     if (admitted_)
-        ingressObserver_->onFetchObjectHeader(id_, streamId, request, object, beforeSetup_);
+        ingressObserver_->onFetchObjectHeader({streamId, activeMedia_.beforeSetup}, request, object);
 }
 
 void MConnection::onFetchObjectStatus(uint64_t request, uint64_t streamId, const FetchObjectHeader& object)
 {
     if (admitted_)
-        ingressObserver_->onFetchObjectStatus(id_, streamId, request, object, beforeSetup_);
+        ingressObserver_->onFetchObjectStatus({streamId, activeMedia_.beforeSetup}, request, object);
 }
 
 void MConnection::onFetchObjectPayload(uint64_t request,
@@ -945,11 +943,11 @@ void MConnection::onFetchObjectPayload(uint64_t request,
                                        bool fin)
 {
     if (admitted_)
-        ingressObserver_->onFetchObjectPayload(id_, streamId, request, object, data, size, complete, fin, beforeSetup_);
+        ingressObserver_->onFetchObjectPayload({streamId, activeMedia_.beforeSetup}, request, object, data, size, complete, fin);
 }
 
 void MConnection::onFetchStreamEnd(uint64_t request, uint64_t streamId)
 {
     if (admitted_)
-        ingressObserver_->onFetchStreamEnd(id_, streamId, request, beforeSetup_);
+        ingressObserver_->onFetchStreamEnd({streamId, activeMedia_.beforeSetup}, request);
 }

@@ -27,12 +27,7 @@ std::optional<uint64_t> openUpstreamFetch(MoqSession* session, const TrackFetche
     upstreamFetch.groupOrder = fetcher.groupOrder;
     upstreamFetch.range = fetcher.range;
 
-    auto id = session->sendFetch(std::move(upstreamFetch));
-    if (id && !session->bindFetchTrack(*id, std::move(track))) {
-        session->sendFetchCancel({*id});
-        return std::nullopt;
-    }
-    return id;
+    return session->sendFetch(std::move(upstreamFetch), std::move(track));
 }
 
 }  // namespace
@@ -153,7 +148,8 @@ bool Track::addFetcher(MoqSession* session, const Fetch& fetch)
     }
     fetcher.subscriberPriority = fetch.subscriberPriority;
     fetcher.groupOrder = fetch.groupOrder;
-    session->setFetchContext(fetch.requestId, fetch.range.fullTrackName);
+    if (!session->bindFetchTrack(fetch.requestId, fetch.range.fullTrackName, weak_from_this(), MoqSession::FetchDirection::Send))
+        return false;
     fetchers_.push_back(std::move(fetcher));
 
     if (fetch.range.timeout || fetch.range.fillSubscription) {
@@ -472,9 +468,9 @@ void Track::removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& e
     }
 
     if (removed.fetcherSession)
-        removed.fetcherSession->clearFetchContext(removed.fetcherRequestId);
+        removed.fetcherSession->clearFetchContext(removed.fetcherRequestId, MoqSession::FetchDirection::Send);
     if (removed.publisherSession && removed.publisherRequestId)
-        removed.publisherSession->clearFetchContext(*removed.publisherRequestId);
+        removed.publisherSession->clearFetchContext(*removed.publisherRequestId, MoqSession::FetchDirection::Receive);
 
     // Namespace-routed FETCH can be the only owner of a track, even on timeout or stream failure.
     if (empty() && removed.fetcherSession && removed.fetcherSession->sObs_)

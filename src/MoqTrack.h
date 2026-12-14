@@ -338,8 +338,6 @@ public:
     void receiveFetchStreamEnd(MoqSession* source, uint64_t requestId, uint64_t streamId);
     void onFetchSendResult(MoqSession* session, uint64_t requestId, bool success);
 
-    virtual void onConnectionError() override {}
-
     bool addSubscriber(MoqSession* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
     bool updateSubscriber(MoqSession* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
     std::optional<bool> subscriberForward() const;
@@ -352,7 +350,7 @@ public:
     size_t removeFetchers(const FetcherFilter& filter, const FetcherRemoveEvent& event);
     void notifyPublishDone(const PublisherRemoveEvent& event);
     size_t removeSubscribers(const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
-    void rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error);
+    void rejectPendingSubscribers(RequestErrorCode error);
     void clearSubscribers();
     bool setPublisher(const Publish& publish, MoqSession* pub, const PublisherExtInfo& publisherExtInfo);
     void removePublisher(const PublisherRemoveEvent& event);

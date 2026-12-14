@@ -34,15 +34,27 @@ def stop(process):
 
 def ready(process, tcp_port):
     deadline = time.monotonic() + 15
+    listening = False
+    names = []
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RuntimeError("Relay exited before listening: %s" % process.returncode)
-        try:
-            with socket.create_connection(("127.0.0.1", tcp_port), timeout=0.2):
-                return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError("Relay did not start listening within 15 seconds")
+            raise RuntimeError("Relay exited before becoming ready: %s" % process.returncode)
+        if not listening:
+            try:
+                with socket.create_connection(("127.0.0.1", tcp_port), timeout=0.2):
+                    listening = True
+            except OSError:
+                pass
+        # libwebsockets can listen before the WebSocket service threads start.
+        if listening:
+            names = [entry.read_text().strip() for entry in Path('/proc/%d/task' % process.pid).glob('*/comm')]
+            if (sum(name.startswith('quic-server-') for name in names) == 2 and names.count('quic-client') == 1
+                    and names.count('udp-io') == 1 and sum(name.startswith('websocket-') for name in names) == 2):
+                return names
+        time.sleep(0.05)
+    if not listening:
+        raise RuntimeError("Relay did not start listening within 15 seconds")
+    raise RuntimeError('unexpected UDP, QUIC server/client or WebSocket thread count after 15 seconds: ' + repr(names))
 
 
 def native_exit(path):
@@ -82,12 +94,7 @@ Relay = { relayId = "transport-integration"; logDir = %s; logRelayLevel = 2; };
         process = subprocess.Popen([str(args.build_dir / "relay"), "--config", str(conf)],
                                    cwd=directory, env=environment, stdout=logfile, stderr=subprocess.STDOUT)
         try:
-            ready(process, tcp_port)
-            names = [entry.read_text().strip() for entry in Path('/proc/%d/task' % process.pid).glob('*/comm')]
-            outcome['threads'] = names
-            if (sum(name.startswith('quic-server-') for name in names) != 2 or names.count('quic-client') != 1
-                    or names.count('udp-io') != 1 or sum(name.startswith('websocket-') for name in names) != 2):
-                raise RuntimeError('unexpected UDP, QUIC server/client or WebSocket thread count: ' + repr(names))
+            outcome['threads'] = ready(process, tcp_port)
             for publish_quic in (False, True):
                 name = "quic-to-" + mode if publish_quic else mode + "-to-quic"
                 native_log = directory / (name + ".native.log")

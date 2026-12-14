@@ -88,6 +88,9 @@ are rejected with exit code `2`.
 
 FETCH reads objects from a connected publisher in ascending or descending group order. xRelay does not cache objects.
 
+When responding to a relay-initiated Fetch, use the relay's original request
+ID. Only the endpoint that initiated a Fetch can cancel it.
+
 For a specific track, wait for publication to succeed before subscribing. Use
 `SUBSCRIBE_TRACKS` to follow a prefix before its tracks are published. For a track with no known publisher, the relay tries publishers
 that announced the exact namespace, or falls back to matching prefixes if
