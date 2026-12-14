@@ -145,21 +145,25 @@ protected:
 
 TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackReturns)
 {
-    struct BlockingSetup : QServiceObserver
+    struct BlockingSetup : QServiceObserver, QConnectionObserver, std::enable_shared_from_this<BlockingSetup>
     {
         std::promise<void> entered, release;
         size_t moqStreamLimit() const override
         {
             return 16;
         }
-        void onConnectionCreate(uint64_t, ConnectionType) override {}
+        std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t, ConnectionType) override
+        {
+            return weak_from_this();
+        }
         void onConnectionDestroy(uint64_t) override {}
-        void onClientSetup(uint64_t, StreamId, const ClientSetup&, bool) override
+        void onClientSetup(const ClientSetup&) override
         {
             entered.set_value();
             release.get_future().wait_for(6s);
         }
-    } observer;
+    };
+    auto observer = std::make_shared<BlockingSetup>();
     ClientSetup setup;
     setup.supportedVersions = {kRelayMoqVersion};
     MoqMsgWriter writer;
@@ -176,7 +180,7 @@ TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackR
     config.maxPendingBytes = config.maxMessageBytes;
     QServiceConfig serviceConfig;
     serviceConfig.websocket = config;
-    serviceConfig.obs = &observer;
+    serviceConfig.obs = observer.get();
     std::unique_ptr<QService> service(QService::create(serviceConfig));
     ASSERT_TRUE(service->start());
     Client client;
@@ -186,14 +190,14 @@ TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackR
     for (size_t i = 0; i < setupMessage.size(); ++i)
         frame.push_back(setupMessage[i] ^ mask[i % 4]);
     ASSERT_EQ(client.write(frame.data(), frame.size()), static_cast<ssize_t>(frame.size()));
-    ASSERT_EQ(observer.entered.get_future().wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(observer->entered.get_future().wait_for(3s), std::future_status::ready);
 
     // A valid application PING fits by itself. The blocked SETUP still owns the receive budget.
     const uint8_t ping[] = {0x82, 0x83, 1, 2, 3, 4, 0, 0x42, 0x43};
     ASSERT_EQ(client.write(ping, sizeof(ping)), static_cast<ssize_t>(sizeof(ping)));
     uint8_t closeHeader[4]{};
     const auto read = recv(client.fd, closeHeader, sizeof(closeHeader), MSG_WAITALL);
-    observer.release.set_value();
+    observer->release.set_value();
     ASSERT_EQ(read, static_cast<ssize_t>(sizeof(closeHeader)));
     EXPECT_EQ(closeHeader[0], 0x88);  // Server close frame, status 4003 (receive queue full).
     EXPECT_EQ((closeHeader[2] << 8) | closeHeader[3], 4003);
@@ -201,14 +205,15 @@ TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackR
 
 TEST_F(WebSocketSmpTest, OpenReturnsReservedIdsAndReportsAnOwnerRejection)
 {
-    struct Observer : QServiceObserver
+    struct Observer : QServiceObserver, QConnectionObserver, std::enable_shared_from_this<Observer>
     {
         std::promise<uint64_t> connected;
         std::promise<StreamId> rejected;
         bool reported = false;
-        void onConnectionCreate(uint64_t id, ConnectionType) override
+        std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
         {
             connected.set_value(id);
+            return weak_from_this();
         }
         void onConnectionDestroy(uint64_t) override {}
         void onStreamClose(uint64_t, StreamId stream, const StreamCloseStats&) override
@@ -218,14 +223,15 @@ TEST_F(WebSocketSmpTest, OpenReturnsReservedIdsAndReportsAnOwnerRejection)
                 rejected.set_value(stream);
             }
         }
-    } observer;
-    auto connected = observer.connected.get_future();
-    auto rejected = observer.rejected.get_future();
+    };
+    auto observer = std::make_shared<Observer>();
+    auto connected = observer->connected.get_future();
+    auto rejected = observer->rejected.get_future();
     config.maxStreams = 1;
     config.maxMessageBytes = 128;
     QServiceConfig serviceConfig;
     serviceConfig.websocket = config;
-    serviceConfig.obs = &observer;
+    serviceConfig.obs = observer.get();
     std::unique_ptr<QService> service(QService::create(serviceConfig));
     ASSERT_TRUE(service->start());
     Client client;

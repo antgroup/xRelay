@@ -27,6 +27,7 @@ Start from an up-to-date `main`. Choose a recommended prefix based on the change
 
 - `dev/<feature>` for a new feature.
 - `fix/<function-or-module>` for a bug fix.
+- `refactor/<function-or-module>` for restructuring code without changing its behavior.
 - `perf/<optimization>` for a performance improvement.
 - `doc/<documentation>` for a documentation change.
 

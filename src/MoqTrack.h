@@ -262,13 +262,6 @@ class Track : public MediaCallback, public std::enable_shared_from_this<Track> {
 public:
     Track();
     virtual ~Track();
-    TrackNamespace trackNamespace_;
-    std::string trackId_;
-    TrackAlias alias_;
-    TrackPublisher publisher_;                  // Publisher session information associated with this track.
-    std::vector<TrackSubscriber> subscribers_;  // non-owning
-    std::vector<TrackFetcher> fetchers_;        // non-owning sessions, finite Fetch lifetime
-    TrackStat stat_;
 
     void setPublishParamsCache(const Parameters& params)
     {
@@ -289,9 +282,20 @@ public:
         return !publisher_.session && subscribers_.empty() && fetchers_.empty();
     }
 
-    void notifySubscribeOk(TrackSubscriber& subscriber);
+    bool setPublisher(const Publish& publish, MoqSession* pub, const PublisherExtInfo& publisherExtInfo);
     // Notify all subscribers that a new publisher has arrived.
     void onUpdatePublisher();
+    void notifyPublishDone(const PublisherRemoveEvent& event);
+    void removePublisher(const PublisherRemoveEvent& event);
+
+    bool addSubscriber(MoqSession* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
+    void notifySubscribeOk(TrackSubscriber& subscriber);
+    bool updateSubscriber(MoqSession* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
+    std::optional<bool> subscriberForward() const;
+    void notifyPublisherForward();
+    size_t removeSubscribers(const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
+    void rejectPendingSubscribers(RequestErrorCode error);
+    void clearSubscribers();
 
     virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options) override;
     virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader) override;
@@ -304,6 +308,10 @@ public:
                                  bool streamEof) override;
     virtual void onEndOfStream(const SubgroupHeader& subGroupHeader) override;
     virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
+
+    bool addFetcher(MoqSession* session, const Fetch& fetch);
+    void setFetchPublisher(MoqSession* session);
+    bool notifyFetchOk(MoqSession* session, const FetchOk& fetchOk);
     virtual void onFetchStreamBegin(uint64_t requestId, uint64_t streamId) override;
     virtual void onFetchObjectHeader(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) override;
     virtual void onFetchObjectStatus(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) override;
@@ -316,29 +324,23 @@ public:
                                       bool streamEof) override;
     virtual void onFetchStreamEnd(uint64_t requestId, uint64_t streamId) override;
     void onFetchSendResult(MoqSession* session, uint64_t requestId, bool success);
-
-    virtual void onConnectionError() override {}
-
-    bool addSubscriber(MoqSession* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
-    bool updateSubscriber(MoqSession* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
-    std::optional<bool> subscriberForward() const;
-    void notifyPublisherForward();
-    bool addFetcher(MoqSession* session, const Fetch& fetch);
-    void setFetchPublisher(MoqSession* session);
-    bool notifyFetchOk(MoqSession* session, const FetchOk& fetchOk);
     size_t removeFetchers(const FetcherFilter& filter, const FetcherRemoveEvent& event);
-    void notifyPublishDone(const PublisherRemoveEvent& event);
-    size_t removeSubscribers(const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
-    void rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error);
-    void clearSubscribers();
-    bool setPublisher(const Publish& publish, MoqSession* pub, const PublisherExtInfo& publisherExtInfo);
-    void removePublisher(const PublisherRemoveEvent& event);
+
+    TrackNamespace trackNamespace_;
+    std::string trackId_;
+
+    TrackAlias alias_;
+    TrackPublisher publisher_;                  // Publisher session information associated with this track.
+    std::vector<TrackSubscriber> subscribers_;  // non-owning
+    std::vector<TrackFetcher> fetchers_;        // non-owning sessions, finite Fetch lifetime
+
+    TrackStat stat_;
 
 private:
     bool shouldForwardToSubscriber(const TrackSubscriber& subscriber) const;
+    bool removeSubscriberInternal(size_t index, const SubscriberRemoveEvent& event);
     bool beginFetcherStream(TrackFetcher& fetcher);
     bool removeFetcherInternal(size_t index, const FetcherRemoveEvent& event);
-    bool removeSubscriberInternal(size_t index, const SubscriberRemoveEvent& event);
 };
 
 // ======================= Namespace lifecycle =======================

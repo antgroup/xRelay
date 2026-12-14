@@ -79,6 +79,8 @@ python3 tests/integration/transport/RunTransportIntegration.py
 
 Standalone、Relative Joining 和 Absolute Joining Fetch 均从连接到当前 Relay 的发布端获取对象。xRelay 不缓存对象。
 
+响应 Relay 发起的 Fetch 时，须沿用 Relay 提供的请求 ID。只有发起 Fetch 的一端可以取消该请求。
+
 具体 Track 的基础用例先等待发布成功再订阅。Namespace 可以先订阅，等待后续发布。如果 Relay 尚无该 Track 的发布者，会先尝试宣告了精确 Namespace 的发布者。没有精确匹配时才查找匹配的前缀。所有候选都失败后，Relay 拒绝订阅。Fetch 要求 Relay 已知该 Track 的发布者。
 
 ## 客户端接入与协议版本

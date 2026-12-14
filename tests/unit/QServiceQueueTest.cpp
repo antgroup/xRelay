@@ -12,6 +12,8 @@
 #include <future>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -62,54 +64,91 @@ public:
         return decodeMoq ? 256 : 0;
     }
 
-    void onClientSetup(uint64_t id, StreamId stream, const ClientSetup&, bool) override
+    struct Receiver final : QConnectionObserver
     {
-        EXPECT_TRUE(service->isOnApplicationThread());
-        service->bindInboundAlias(id, 1, 1);
-        const uint8_t byte = 42;
-        service->sendStream(id, stream, &byte, 1, false);
-    }
-    void onObjectHeader(uint64_t id, StreamId, const SubgroupHeader&, const SubgroupObjectHeader&, bool) override
-    {
-        auto* gate = mediaGate.load();
-        if (gate->executed.fetch_add(1) == 0) {
-            EXPECT_TRUE(service->isOnApplicationThread());
-            gate->connectionId = id;
-            gate->entered.set_value();
-            gate->gate.wait_for(12s);
+        Receiver(Peer& peer, uint64_t id) : peer(peer), connection(id) {}
+        Peer& peer;
+        uint64_t connection;
+        StreamId controlStream = 0;
+        bool acceptSignal(StreamId stream, bool) override
+        {
+            EXPECT_TRUE(peer.service->isOnApplicationThread());
+            controlStream = stream;
+            return true;
         }
-    }
-    void onObjectPayload(uint64_t, StreamId, const SubgroupHeader&, const SubgroupObjectHeader&, const uint8_t* data, size_t size, bool, bool, bool)
-        override
-    {
-        auto* gate = mediaGate.load();
-        if (size && !gate->sawPayload.exchange(true)) {
-            // The owner has already closed the saturated peer before the application resumes.
-            ASSERT_EQ(size, 1u);
-            EXPECT_EQ(data[0], 42u);
+        void onClientSetup(const ClientSetup&) override
+        {
+            EXPECT_TRUE(peer.service->isOnApplicationThread());
+            peer.service->bindInboundAlias(connection, 1, 1);
+            const uint8_t byte = 42;
+            peer.service->sendStream(connection, controlStream, &byte, 1, false);
         }
-    }
-    void onConnectionCreate(uint64_t id, ConnectionType) override
+        std::optional<MediaStreamContext> subgroup;
+        void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader&, const SubgroupOptions&, uint64_t) override
+        {
+            subgroup = stream;
+        }
+        void onObjectHeader(MediaStreamContext stream, const SubgroupHeader&, const SubgroupObjectHeader&) override
+        {
+            auto* gate = peer.mediaGate.load();
+            if (gate->executed.fetch_add(1) == 0) {
+                EXPECT_TRUE(peer.service->isOnApplicationThread());
+                ASSERT_TRUE(subgroup);
+                EXPECT_EQ(stream.id, subgroup->id);
+                EXPECT_EQ(stream.beforeSetup, subgroup->beforeSetup);
+                gate->connectionId = connection;
+                gate->entered.set_value();
+                gate->gate.wait_for(12s);
+            }
+        }
+        void onObjectPayload(MediaStreamContext stream,
+                             const SubgroupHeader&,
+                             const SubgroupObjectHeader&,
+                             const uint8_t* data,
+                             size_t size,
+                             bool,
+                             bool) override
+        {
+            auto* gate = peer.mediaGate.load();
+            if (size && !gate->sawPayload.exchange(true)) {
+                // The owner has already closed the saturated peer before the application resumes.
+                EXPECT_EQ(connection, gate->connectionId);
+                ASSERT_TRUE(subgroup);
+                EXPECT_EQ(stream.id, subgroup->id);
+                EXPECT_EQ(stream.beforeSetup, subgroup->beforeSetup);
+                ASSERT_EQ(size, 1u);
+                EXPECT_EQ(data[0], 42u);
+            }
+        }
+        void onStreamData(uint64_t id, StreamId stream, const uint8_t* data, size_t size, bool end, bool) override
+        {
+            EXPECT_EQ(id, connection);
+            if (size == 1 && *data == 42)
+                peer.record(peer.received, id);
+        }
+    };
+    std::map<uint64_t, std::shared_ptr<Receiver>> receivers;
+
+    std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
     {
         std::lock_guard<std::mutex> lock(mutex);
         applicationThread = std::this_thread::get_id();
         closed.erase(id);
         connected.insert(id);
         changed.notify_all();
+        auto receiver = std::make_shared<Receiver>(*this, id);
+        receivers.emplace(id, receiver);
+        return receiver;
     }
     void onConnectionDestroy(uint64_t id) override
     {
         std::lock_guard<std::mutex> lock(mutex);
         EXPECT_EQ(std::this_thread::get_id(), applicationThread);
+        EXPECT_EQ(receivers.erase(id), 1u);
         connected.erase(id);
         received.erase(id);
         closed.insert(id);
         changed.notify_all();
-    }
-    void onStreamData(uint64_t id, StreamId stream, const uint8_t* data, size_t size, bool end, bool) override
-    {
-        if (size == 1 && *data == 42)
-            record(received, id);
     }
     void record(std::set<uint64_t>& ids, uint64_t id)
     {
@@ -250,15 +289,16 @@ TEST(QServiceQueueTest, FullApplicationQueueClosesPeerRecoversAndDrainsOnStop)
     }
 }
 
-class LoopbackObserver : public QServiceObserver {
+class LoopbackObserver : public QServiceObserver, public QConnectionObserver, public std::enable_shared_from_this<LoopbackObserver> {
 public:
     QService* service = nullptr;
     std::promise<uint64_t> connected;
 
-    void onConnectionCreate(uint64_t id, ConnectionType type) override
+    std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType type) override
     {
         EXPECT_EQ(type, ConnectionType::Quic);
         connected.set_value(id);
+        return weak_from_this();
     }
     void onConnectionDestroy(uint64_t) override {}
 };
@@ -306,6 +346,69 @@ struct QuicLoopback
     }
 };
 
+TEST(QServiceQueueTest, ExpiredConnectionObserverSkipsQueuedDataButStillReportsDestroy)
+{
+    struct Server final : LoopbackObserver
+    {
+        struct Receiver final : QConnectionObserver
+        {
+            explicit Receiver(Server& server) : server(server) {}
+            Server& server;
+            void onStreamData(uint64_t id, StreamId, const uint8_t* data, size_t size, bool, bool) override
+            {
+                ASSERT_TRUE(server.service->isOnApplicationThread());
+                ASSERT_FALSE(received) << "Data delivered after the application released its observer";
+                received = true;
+                ASSERT_EQ(size, 1u);
+                EXPECT_EQ(*data, 42u);
+                server.awaitingSecondRead = true;
+                server.firstRead.set_value();
+
+                // Keep the application thread here until the owner has finished queuing the second read.
+                ASSERT_EQ(server.secondRead.get_future().wait_for(4s), std::future_status::ready);
+                ASSERT_TRUE(server.service->canCreateNewOutgoingStream(id, MCBidiStream));
+                server.receiver.reset();
+                server.released.set_value();
+            }
+            bool received = false;
+        };
+        std::shared_ptr<Receiver> receiver = std::make_shared<Receiver>(*this);
+        std::promise<void> firstRead, released, destroyed;
+        mutable std::atomic<bool> awaitingSecondRead{false};
+        mutable std::promise<void> secondRead;
+        size_t moqStreamLimit() const override
+        {
+            // The existing stream's next read is the only ingress event while the application is blocked.
+            if (awaitingSecondRead.exchange(false))
+                secondRead.set_value();
+            return 0;
+        }
+        std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
+        {
+            connected.set_value(id);
+            return receiver;
+        }
+        void onConnectionDestroy(uint64_t) override
+        {
+            destroyed.set_value();
+        }
+    } server;
+    auto client = std::make_shared<LoopbackObserver>();
+    std::weak_ptr<QConnectionObserver> binding = server.receiver;
+    QuicLoopback loopback;
+    ASSERT_NO_FATAL_FAILURE(loopback.start(server, *client));
+    const auto stream = loopback.client->openStream(loopback.connection, MCUniStream);
+    ASSERT_NE(stream, 0u);
+    const uint8_t data = 42;
+    ASSERT_EQ(loopback.client->sendStream(loopback.connection, stream, &data, 1, false), 1);
+    ASSERT_EQ(server.firstRead.get_future().wait_for(4s), std::future_status::ready);
+    ASSERT_EQ(loopback.client->sendStream(loopback.connection, stream, &data, 1, true), 1);
+    ASSERT_EQ(server.released.get_future().wait_for(4s), std::future_status::ready);
+    loopback.client->closeConnection(loopback.connection);
+    ASSERT_EQ(server.destroyed.get_future().wait_for(4s), std::future_status::ready);
+    EXPECT_TRUE(binding.expired());
+}
+
 TEST(QServiceQueueTest, EchoesMultipleWritesAndFinOnOneBidirectionalQuicStream)
 {
     struct ReceivedStream
@@ -342,11 +445,12 @@ TEST(QServiceQueueTest, EchoesMultipleWritesAndFinOnOneBidirectionalQuicStream)
         bool receivedFin_ = false;
     };
 
-    EchoPeer serverObserver(true), clientObserver(false);
-    auto request = serverObserver.finished.get_future();
-    auto reply = clientObserver.finished.get_future();
+    auto serverObserver = std::make_shared<EchoPeer>(true);
+    auto clientObserver = std::make_shared<EchoPeer>(false);
+    auto request = serverObserver->finished.get_future();
+    auto reply = clientObserver->finished.get_future();
     QuicLoopback loopback;
-    ASSERT_NO_FATAL_FAILURE(loopback.start(serverObserver, clientObserver));
+    ASSERT_NO_FATAL_FAILURE(loopback.start(*serverObserver, *clientObserver));
 
     const StreamId stream = loopback.client->openStream(loopback.connection, MCBidiStream);
     ASSERT_NE(stream, 0u);
@@ -446,9 +550,10 @@ TEST(QServiceQueueTest, EchoesAndClosesRepeatedBatchesOfUnidirectionalQuicStream
         std::map<StreamId, Stream> streams_;
     };
 
-    UniPeer serverObserver(true), clientObserver(false);
+    auto serverObserver = std::make_shared<UniPeer>(true);
+    auto clientObserver = std::make_shared<UniPeer>(false);
     QuicLoopback loopback;
-    ASSERT_NO_FATAL_FAILURE(loopback.start(serverObserver, clientObserver));
+    ASSERT_NO_FATAL_FAILURE(loopback.start(*serverObserver, *clientObserver));
 
     constexpr size_t streamsPerBatch = 16;
     std::multiset<std::vector<uint8_t>> expected;
@@ -465,10 +570,10 @@ TEST(QServiceQueueTest, EchoesAndClosesRepeatedBatchesOfUnidirectionalQuicStream
         }
 
         const auto totalStreams = expected.size() * 2;  // One request and one reply stream per payload.
-        ASSERT_TRUE(serverObserver.waitForClosedStreams(totalStreams)) << "server still has open streams";
-        ASSERT_TRUE(clientObserver.waitForClosedStreams(totalStreams)) << "client still has open streams";
-        EXPECT_EQ(serverObserver.receivedPayloads(), expected);
-        EXPECT_EQ(clientObserver.receivedPayloads(), expected);
+        ASSERT_TRUE(serverObserver->waitForClosedStreams(totalStreams)) << "server still has open streams";
+        ASSERT_TRUE(clientObserver->waitForClosedStreams(totalStreams)) << "client still has open streams";
+        EXPECT_EQ(serverObserver->receivedPayloads(), expected);
+        EXPECT_EQ(clientObserver->receivedPayloads(), expected);
     }
 }
 

@@ -27,15 +27,31 @@ a peer changes its UDP address. All engines of one service instance share the
 TLS ticket key generated at startup.
 
 `MConnection` parses control messages, subgroup and FETCH streams, and object
-datagrams on the transport owner and calls its typed observer, `QServiceImpl`,
-synchronously. The observer copies borrowed payloads and enqueues each event
-against the application queue budget. On the application Reactor, `MoqRelay`
-looks up the session by connection ID and handles the event. Datagram alias lookup runs in application
-queue order so it can observe a preceding publication. Each downstream connection encodes its
-Datagrams and owns its subgroup and FETCH send streams. Object ID deltas belong to the outgoing stream.
-Application code uses the IDs supplied by the `QServiceObserver` connection and
-stream callbacks. Callback data pointers are valid for the duration of the
-callback. Copy the data before using it asynchronously.
+datagrams on the transport owner. Its `MoqIngressObserver`, implemented by
+`QServiceImpl`, moves each decoded control message into the application queue
+and copies borrowed payloads. The queue charges each event against its budget.
+
+On the application Reactor, `QService::dispatchSignal` calls the connection
+observer's `acceptSignal(stream, beforeSetup)` once per message. If accepted,
+it invokes the typed handler directly, for example `MoqSession::onUnSubscribe(message)`.
+Only the transport ingress interface receives `MoqSignalInfo`.
+Request errors also carry their MoQ message type. The session asks `MoqRelay`
+to route subscriptions.
+
+`QService` uses the connection ID to resolve the observer when a queued event
+runs. Subgroup and FETCH callbacks receive a `MediaStreamContext` with the
+stream ID and the setup state at receipt. `MoqSession` checks the stream and
+forwards each event directly to the bound `Track`. A subgroup stays bound to
+the publication that opened it, even if the alias is reused. FETCH responses
+use the receive direction, and write completions use the send direction.
+Datagram alias lookup runs in queue order so it can observe a preceding
+publication.
+
+Each downstream connection encodes its datagrams and owns its subgroup and
+FETCH send streams. Object ID deltas belong to the outgoing stream. Application
+code uses the IDs supplied by the connection and stream callbacks. Callback
+data pointers are valid for the duration of the callback. Copy the data before
+using it asynchronously.
 
 ## QService interface
 
@@ -53,14 +69,19 @@ callback. Copy the data before using it asynchronously.
 | `updateCert(cert, key)` | Update the certificate on the application Reactor. A call from another thread reports queue admission. |
 | `stop()` | Stop accepting tasks and shut down the transport owners and application Reactor. |
 
-Observer callbacks include `onConnectionCreate(connId, type)`,
-`onConnectionDestroy(connId)`, `onStreamCreate`, `onStreamOpenFailed`, `onStreamData`,
-`onStreamClose`, and `onDatagramRead`. `ConnectionType` identifies a
-connection as `Quic`, `WebTransport`, or `WebSocket`.
+Set `QServiceConfig::obs` to a `QServiceObserver` for connection creation,
+destruction, and outgoing connection errors. Its `onConnectionCreate(connId, type)`
+returns a `std::weak_ptr<QConnectionObserver>`. The application retains the
+corresponding shared pointer. In xRelay, `MoqRelay` owns the sessions.
+
+The connection observer receives stream, datagram and typed MoQ callbacks.
+QService locks its weak reference when the queued event runs. An empty or
+expired reference skips the event. The service observer still receives
+`onConnectionDestroy(connId)` before the ID can be reused.
 
 Send calls copy and enqueue the data. A successful call confirms queue
 admission. Handle return values and closure callbacks, and verify delivery at
-the receiver. Keep the observer alive until `stop()` returns.
+the receiver. Keep the service observer alive until `stop()` returns.
 
 WS stream write failure resets that stream. WS datagrams above the admission
 limit are rejected before queueing. A datagram that reaches the owner and

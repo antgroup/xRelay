@@ -74,7 +74,57 @@ public:
 
 class MoqControlStream;
 class MoqMediaStream;
-class QServiceObserver;
+
+// Capture the setup state when the transport receives the bytes, before queueing.
+struct MediaStreamContext
+{
+    StreamId id;
+    bool beforeSetup;
+};
+
+// Stream and media events have the same payload on both sides of the application queue.
+class MoqDataObserver {
+public:
+    virtual ~MoqDataObserver() = default;
+    virtual void onStreamData(uint64_t connId, StreamId streamId, const uint8_t* data, size_t len, bool end, bool beforeSetup = false) {}
+    virtual void onProtocolViolation(uint64_t, StreamId, bool beforeSetup, const char* reason, uint16_t closeCode) {}
+
+    virtual void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publication) {}
+    virtual void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
+    virtual void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
+    virtual void onObjectPayload(MediaStreamContext stream,
+                                 const SubgroupHeader& subgroup,
+                                 const SubgroupObjectHeader& object,
+                                 const uint8_t* data,
+                                 size_t size,
+                                 bool complete,
+                                 bool fin)
+    {
+    }
+    virtual void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) {}
+    virtual void onObjectDatagram(const DatagramObjectHeader&, const uint8_t*, size_t, std::optional<uint64_t> publication, bool beforeSetup) {}
+
+    virtual void onFetchStreamBegin(MediaStreamContext stream, uint64_t request) {}
+    virtual void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) {}
+    virtual void onFetchObjectStatus(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) {}
+    virtual void onFetchObjectPayload(MediaStreamContext stream,
+                                      uint64_t request,
+                                      const FetchObjectHeader& object,
+                                      const uint8_t* data,
+                                      size_t size,
+                                      bool complete,
+                                      bool fin)
+    {
+    }
+    virtual void onFetchStreamEnd(MediaStreamContext stream, uint64_t request) {}
+    virtual void onFetchStreamInterrupted(StreamId stream, uint64_t request) {}
+};
+
+// MConnection delivers decoded input synchronously on the transport owner.
+class MoqIngressObserver : public MoqDataObserver {
+public:
+    virtual void onSignal(StreamId stream, MoqSignalInfo&& info, bool beforeSetup) = 0;
+};
 
 /**
  * @brief Abstract QUIC connection interface.
@@ -93,7 +143,7 @@ class MConnection : private MediaCallback {
 public:
     explicit MConnection(uint64_t connId);
     virtual ~MConnection();
-    void setIngressObserver(QServiceObserver* observer)
+    void setIngressObserver(MoqIngressObserver* observer)
     {
         ingressObserver_ = observer;
     }
@@ -102,17 +152,13 @@ public:
     {
         admitted_ = false;
     }
-    size_t signalWireBytes() const
-    {
-        return signalWireBytes_;
-    }
     bool ingressStreamCreate(StreamId id, MCStreamType type, CreateDir direction, size_t streamLimit);
     bool ingressStreamClose(StreamId id, std::function<bool()> notifyClose = {});
-    void bindInboundAlias(uint64_t alias, uint64_t publication);
-    void unbindInboundAlias(uint64_t alias, uint64_t publication);
     void scanIdleStreams(std::chrono::steady_clock::time_point now);
     bool ingressData(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool beforeSetup);
     bool ingressDatagram(const uint8_t* bytes, size_t size, bool beforeSetup);
+    void bindInboundAlias(uint64_t alias, uint64_t publication);
+    void unbindInboundAlias(uint64_t alias, uint64_t publication);
 
     virtual void setObserver(MConnectionObserver* obs) = 0;
     virtual MConnectionObserver* getObserver() = 0;
@@ -268,8 +314,15 @@ protected:
     MStream* getStreamInternal(StreamId streamId);
 
 private:
-    void onConnectionError() override {}
+    void setSignalStream(StreamId id);
+    bool dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool before);
+    bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
+
     bool canStartSubgroup(const SubgroupHeader& subgroup) const override;
+    bool ownsInboundSubgroup(const SubgroupHeader& header) const;
+    void expireWaitingSubgroups(std::chrono::steady_clock::time_point now);
+    void discardWaitingSubgroup(StreamId id);
+
     void onSubgroupBegin(const SubgroupHeader& subgroup, const SubgroupOptions& options) override;
     void onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
     void onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
@@ -280,6 +333,7 @@ private:
                          bool complete,
                          bool fin) override;
     void onEndOfStream(const SubgroupHeader& subgroup) override;
+
     void onFetchStreamBegin(uint64_t request, uint64_t streamId) override;
     void onFetchObjectHeader(uint64_t request, uint64_t streamId, const FetchObjectHeader& object) override;
     void onFetchObjectStatus(uint64_t request, uint64_t streamId, const FetchObjectHeader& object) override;
@@ -292,39 +346,6 @@ private:
                               bool fin) override;
     void onFetchStreamEnd(uint64_t request, uint64_t streamId) override;
 
-    void setSignalStream(StreamId id);
-    bool dispatchSignal(StreamId stream, MoqSignalInfo&& info, bool before);
-    bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
-    bool ownsInboundSubgroup(const SubgroupHeader& header) const;
-    void expireWaitingSubgroups(std::chrono::steady_clock::time_point now);
-    void discardWaitingSubgroup(StreamId id);
-    static constexpr size_t kRecvStreamIdleMaxCount = 300;
-    static constexpr auto kRecvStreamIdleTimeout = std::chrono::seconds(30);
-    static constexpr size_t kMaxWaitingSubgroups = 8;
-    static constexpr auto kAliasWait = std::chrono::milliseconds(250);
-    struct InboundStream
-    {
-        std::unique_ptr<MoqMediaStream> parser;
-        std::optional<uint64_t> publication;
-        std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
-        std::chrono::steady_clock::time_point aliasDeadline{};
-        std::optional<std::function<bool()>> deferredClose;
-        bool beforeSetup = false;
-    };
-    std::unique_ptr<MoqControlStream> controlStream_;
-    std::optional<StreamId> signalStreamId_;
-    std::unordered_map<StreamId, InboundStream> incomingMedia_;
-    std::set<StreamId> waitingSubgroups_;
-    std::unordered_map<uint64_t, uint64_t> inboundAliases_;
-    bool ingressDead_ = false;
-    bool webSocketSetupReceived_ = false;
-    // MoqMediaStream invokes its callbacks synchronously on the transport owner.
-    StreamId activeMediaStream_ = 0;
-    QServiceObserver* ingressObserver_ = nullptr;
-    size_t signalWireBytes_ = 0;
-    bool beforeSetup_ = false;
-    bool admitted_ = true;
-
     // Execute CloseStream on the Reactor thread.
     void doCloseStreamInternal(StreamId streamId);
     // Execute SendStream on the Reactor thread.
@@ -334,17 +355,50 @@ private:
 
     ssize_t relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin);
 
-    std::map<uint64_t, StreamId> fetchSendStreams_;  // stream ID 0 records an accepted payload FIN
-    std::map<SubgroupKey, StreamId> subgroups_;
-    std::map<uint64_t, uint64_t> subgroupCounts_;
+    static constexpr size_t kRecvStreamIdleMaxCount = 300;
+    static constexpr auto kRecvStreamIdleTimeout = std::chrono::seconds(30);
+    static constexpr size_t kMaxWaitingSubgroups = 8;
+    static constexpr auto kAliasWait = std::chrono::milliseconds(250);
+
+    struct InboundStream
+    {
+        std::unique_ptr<MoqMediaStream> parser;
+        std::optional<uint64_t> publication;
+        std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point aliasDeadline{};
+        std::optional<std::function<bool()>> deferredClose;
+        bool beforeSetup = false;
+    };
+
     uint64_t id_;
     void* userData_ = nullptr;
+    Reactor* reactor_ = nullptr;
+
+    std::atomic<uint64_t> nextStreamId_{1};
+    std::mutex streamMtx_;
+    std::unordered_map<StreamId, MStream*> streams_;
+
+    // Inbound control and media dispatch
+    MoqIngressObserver* ingressObserver_ = nullptr;
+    bool admitted_ = true;
+    bool ingressDead_ = false;
+
+    std::optional<StreamId> signalStreamId_;
+    std::unique_ptr<MoqControlStream> controlStream_;
+    bool webSocketSetupReceived_ = false;
+
+    std::unordered_map<uint64_t, uint64_t> inboundAliases_;
+    std::unordered_map<StreamId, InboundStream> incomingMedia_;
+    std::set<StreamId> waitingSubgroups_;
+    // MoqMediaStream invokes its callbacks synchronously on the transport owner.
+    MediaStreamContext activeMedia_{};
+
+    // Outbound subgroup and FETCH streams
+    std::map<SubgroupKey, StreamId> subgroups_;
+    std::map<uint64_t, uint64_t> subgroupCounts_;
+    std::map<uint64_t, StreamId> fetchSendStreams_;  // stream ID 0 records an accepted payload FIN
 
     // Shared with queued tasks so releasing a discarded task never touches a
     // destroyed connection. Charge metadata as well as payload (including FIN).
     std::shared_ptr<std::atomic<size_t>> queuedSendBytes_ = std::make_shared<std::atomic<size_t>>(0);
-    Reactor* reactor_ = nullptr;
-    std::atomic<uint64_t> nextStreamId_{1};
-    std::mutex streamMtx_;
-    std::unordered_map<StreamId, MStream*> streams_;
 };

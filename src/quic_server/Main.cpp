@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
-#include "QService.h"
 #include "QServerDef.h"
+#include "QService.h"
 #include "util/Logger.h"
 #include <atomic>
-#include <cstdlib>
-#include <cstring>
-#include <unordered_map>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <memory>
 #include <stdarg.h>
 #include <thread>
+#include <unordered_map>
 
 static std::atomic<bool> g_running{true};
 
@@ -25,14 +26,15 @@ static void qsLogHandler(int level, const char* fmt, ...)
     fprintf(stderr, "[QUIC] %s\n", buf);
 }
 
-class DemoServiceObserver : public QServiceObserver {
+class DemoServiceObserver : public QServiceObserver, public QConnectionObserver, public std::enable_shared_from_this<DemoServiceObserver> {
 public:
     QService* service = nullptr;
 
-    void onConnectionCreate(uint64_t connId, ConnectionType type) override
+    std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type) override
     {
         std::cout << "New connection: " << connId << " type=" << static_cast<int>(type) << std::endl;
         service->setSessionReady(connId);
+        return weak_from_this();
     }
 
     void onConnectionDestroy(uint64_t connId) override
@@ -80,7 +82,7 @@ int main(int argc, char* argv[])
     signal(SIGTERM, signalHandler);
     qsSetLogger(qsLogHandler);
 
-    DemoServiceObserver obs;
+    auto obs = std::make_shared<DemoServiceObserver>();
 
     QServiceConfig cfg;
     cfg.type = MStreamEngineTypeXquic;
@@ -90,7 +92,7 @@ int main(int argc, char* argv[])
     cfg.certKeyFile = "cert/certificate.key";
     cfg.quicProName = "moq-00";
     cfg.logLevel = 5;
-    cfg.obs = &obs;
+    cfg.obs = obs.get();
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) cfg.listenPort = atoi(argv[++i]);
@@ -102,7 +104,7 @@ int main(int argc, char* argv[])
         }
     }
     QService* service = QService::create(cfg);
-    obs.service = service;
+    obs->service = service;
     if (!service || !service->start()) {
         std::cerr << "Failed to start QService" << std::endl;
         delete service;

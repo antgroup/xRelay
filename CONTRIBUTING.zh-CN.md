@@ -18,6 +18,7 @@
 
 - `dev/<feature>` 用于新增功能。
 - `fix/<function-or-module>` 用于修复缺陷。
+- `refactor/<function-or-module>` 用于在保持行为不变的前提下重构代码。
 - `perf/<optimization>` 用于性能优化。
 - `doc/<documentation>` 用于文档改动。
 
