@@ -377,14 +377,6 @@ public:
             }))
             closeConnection(id);
     }
-    void expireSubgroup(uint64_t id, const SubgroupHeader& subgroup) override
-    {
-        updateInboundState(id, [subgroup](Connection& conn) { conn.expireSubgroup(subgroup); });
-    }
-    void setFetchDescending(uint64_t id, uint64_t request, bool enabled) override
-    {
-        updateInboundState(id, [request, enabled](Connection& conn) { conn.setFetchDescending(request, enabled); });
-    }
     void bindInboundAlias(uint64_t id, uint64_t alias, uint64_t publication) override
     {
         updateInboundState(id, [alias, publication](Connection& conn) { conn.bindInboundAlias(alias, publication); });
@@ -416,6 +408,55 @@ public:
         else if (!submit(id, std::move(apply)))
             closeConnection(id);
     }
+
+    StreamId openStream(uint64_t id, MCStreamType type) override
+    {
+        if (auto ws = webSocket(id))
+            return ws->openStream(id, type);
+        if (type != MCUniStream && type != MCBidiStream)
+            return 0;
+        std::lock_guard<std::mutex> lock(submitMutex_);
+        if (stopping_)
+            return 0;
+        auto* owner = ownerOf(id);
+        if (!owner)
+            return 0;
+        std::shared_ptr<ConnectionEntry> entry;
+        StreamId streamId;
+        {
+            std::lock_guard<std::mutex> registry(owner->registryMutex);
+            const auto it = owner->connections.find(id);
+            if (it == owner->connections.end() || it->second->closeQueued)
+                return 0;
+            entry = it->second;
+            // Only the ID allocator is accessed off-owner. The registry lock
+            // keeps the connection live until the ID has been reserved.
+            streamId = entry->conn->allocateStreamId();
+        }
+        return owner->post([this, entry, id, streamId, type] {
+            if (auto* conn = entry->conn; conn && !entry->closed && !conn->openStreamWithId(streamId, type)) {
+                if (!emit(id, [id, streamId, type](ConnectionObserver& obs) { obs.onStreamOpenFailed(id, streamId, type); }))
+                    conn->close();
+            }
+        }) ?
+                   streamId :
+                   0;
+    }
+    void closeStream(uint64_t id, StreamId stream, uint64_t reason) override
+    {
+        if (auto ws = webSocket(id)) {
+            ws->resetStream(id, stream, reason);
+            return;
+        }
+        if (!submit(id, [stream, reason](Connection& conn) { conn.closeStream(stream, reason); }))
+            closeConnection(id);
+    }
+    bool canCreateNewOutgoingStream(uint64_t id, MCStreamType type) override
+    {
+        if (auto ws = webSocket(id))
+            return ws->query<bool>(id, [type](auto& conn) { return conn.canCreateNewOutgoingStream(type); }, false);
+        return query<bool>(id, [type](Connection& conn) { return conn.canCreateNewOutgoingStream(type); }, false);
+    }
     ssize_t sendStream(uint64_t id, StreamId stream, const uint8_t* data, size_t size, bool end) override
     {
         if (size > static_cast<size_t>(config_.websocket.maxPendingBytes) && webSocket(id))
@@ -429,6 +470,28 @@ public:
             }
         };
         return dispatchWrite(id, stream, data, size, write);
+    }
+
+    void expireSubgroup(uint64_t id, const SubgroupHeader& subgroup) override
+    {
+        updateInboundState(id, [subgroup](Connection& conn) { conn.expireSubgroup(subgroup); });
+    }
+    std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) override
+    {
+        auto count = [alias](Connection& conn) { return conn.subgroupCount(alias); };
+        if (auto ws = webSocket(id))
+            return ws->query<std::optional<uint64_t>>(id, count, {});
+        return query<std::optional<uint64_t>>(id, count, {});
+    }
+    void releaseSubgroups(uint64_t id, uint64_t alias) override
+    {
+        auto release = [alias](Connection& conn) { conn.releaseSubgroups(alias); };
+        if (auto ws = webSocket(id)) {
+            if (!ws->submit(id, {}, [release](auto& conn, const auto&) { release(conn); }))
+                closeConnection(id);
+        }
+        else if (!submit(id, release))
+            closeConnection(id);
     }
     ssize_t relaySubgroupBegin(uint64_t id, const SubgroupHeader& subgroup) override
     {
@@ -460,17 +523,10 @@ public:
     {
         return dispatchSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relayEndOfStream(subgroup); });
     }
-    ssize_t relayDatagram(uint64_t id, const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override
+
+    void setFetchDescending(uint64_t id, uint64_t request, bool enabled) override
     {
-        if (size >= static_cast<size_t>(config_.websocket.maxMessageBytes) && webSocket(id))
-            return -1;
-        return dispatchWrite(
-            id, 0, payload, size,
-            [header](Connection& conn, const auto& bytes) {
-                if (conn.relayDatagram(header, bytes.data(), bytes.size()) < 0 && conn.transType() == QuicConnTypeWebSocket)
-                    conn.close();
-            },
-            sizeof(header) + propertyBytes(header.properties));
+        updateInboundState(id, [request, enabled](Connection& conn) { conn.setFetchDescending(request, enabled); });
     }
     ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId) override
     {
@@ -500,23 +556,30 @@ public:
         if (ret < 0)
             closeConnection(id);
     }
-    std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) override
+
+    DatagramId sendDataGram(uint64_t id, const uint8_t* data, size_t size) override
     {
-        auto count = [alias](Connection& conn) { return conn.subgroupCount(alias); };
-        if (auto ws = webSocket(id))
-            return ws->query<std::optional<uint64_t>>(id, count, {});
-        return query<std::optional<uint64_t>>(id, count, {});
+        if ((!size || size >= static_cast<size_t>(config_.websocket.maxMessageBytes)) && webSocket(id))
+            return static_cast<DatagramId>(-1);
+        const auto accepted = dispatchWrite(id, 0, data, size, [](Connection& conn, const auto& payload) {
+            if (conn.sendDataGram(payload.data(), payload.size()) == static_cast<DatagramId>(-1) && conn.transType() == QuicConnTypeWebSocket)
+                conn.close();
+        });
+        return accepted < 0 ? static_cast<DatagramId>(-1) : size;
     }
-    void releaseSubgroups(uint64_t id, uint64_t alias) override
+    ssize_t relayDatagram(uint64_t id, const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override
     {
-        auto release = [alias](Connection& conn) { conn.releaseSubgroups(alias); };
-        if (auto ws = webSocket(id)) {
-            if (!ws->submit(id, {}, [release](auto& conn, const auto&) { release(conn); }))
-                closeConnection(id);
-        }
-        else if (!submit(id, release))
-            closeConnection(id);
+        if (size >= static_cast<size_t>(config_.websocket.maxMessageBytes) && webSocket(id))
+            return -1;
+        return dispatchWrite(
+            id, 0, payload, size,
+            [header](Connection& conn, const auto& bytes) {
+                if (conn.relayDatagram(header, bytes.data(), bytes.size()) < 0 && conn.transType() == QuicConnTypeWebSocket)
+                    conn.close();
+            },
+            sizeof(header) + propertyBytes(header.properties));
     }
+
     template <class Write>
     ssize_t dispatchSubgroup(uint64_t id, const uint8_t* data, size_t size, Write write, size_t extra = 0)
     {
@@ -566,64 +629,7 @@ public:
                    static_cast<ssize_t>(size ? size : 1) :
                    -1;
     }
-    StreamId openStream(uint64_t id, MCStreamType type) override
-    {
-        if (auto ws = webSocket(id))
-            return ws->openStream(id, type);
-        if (type != MCUniStream && type != MCBidiStream)
-            return 0;
-        std::lock_guard<std::mutex> lock(submitMutex_);
-        if (stopping_)
-            return 0;
-        auto* owner = ownerOf(id);
-        if (!owner)
-            return 0;
-        std::shared_ptr<ConnectionEntry> entry;
-        StreamId streamId;
-        {
-            std::lock_guard<std::mutex> registry(owner->registryMutex);
-            const auto it = owner->connections.find(id);
-            if (it == owner->connections.end() || it->second->closeQueued)
-                return 0;
-            entry = it->second;
-            // Only the ID allocator is accessed off-owner. The registry lock
-            // keeps the connection live until the ID has been reserved.
-            streamId = entry->conn->allocateStreamId();
-        }
-        return owner->post([this, entry, id, streamId, type] {
-            if (auto* conn = entry->conn; conn && !entry->closed && !conn->openStreamWithId(streamId, type)) {
-                if (!emit(id, [id, streamId, type](ConnectionObserver& obs) { obs.onStreamOpenFailed(id, streamId, type); }))
-                    conn->close();
-            }
-        }) ?
-                   streamId :
-                   0;
-    }
-    void closeStream(uint64_t id, StreamId stream, uint64_t reason) override
-    {
-        if (auto ws = webSocket(id)) {
-            ws->resetStream(id, stream, reason);
-            return;
-        }
-        if (!submit(id, [stream, reason](Connection& conn) { conn.closeStream(stream, reason); }))
-            closeConnection(id);
-    }
-    DatagramId sendDataGram(uint64_t id, const uint8_t* data, size_t size) override
-    {
-        if ((!size || size >= static_cast<size_t>(config_.websocket.maxMessageBytes)) && webSocket(id))
-            return static_cast<DatagramId>(-1);
-        const auto accepted = dispatchWrite(id, 0, data, size, [](Connection& conn, const auto& payload) {
-            if (conn.sendDataGram(payload.data(), payload.size()) == static_cast<DatagramId>(-1) && conn.transType() == QuicConnTypeWebSocket)
-                conn.close();
-        });
-        return accepted < 0 ? static_cast<DatagramId>(-1) : size;
-    }
-    bool canCreateNewOutgoingStream(uint64_t id, MCStreamType type) override
-    {
-        if (auto ws = webSocket(id))
-            return ws->query<bool>(id, [type](auto& conn) { return conn.canCreateNewOutgoingStream(type); }, false);
-        return query<bool>(id, [type](Connection& conn) { return conn.canCreateNewOutgoingStream(type); }, false);
-    }
+
     size_t getConnectionCount() override
     {
         std::lock_guard<std::mutex> admission(submitMutex_);
@@ -715,6 +721,7 @@ public:
         udp_.reset();
         reactor.reset();
     }
+
     void created(Owner* owner, Connection* conn)
     {
         auto entry = std::make_shared<ConnectionEntry>();

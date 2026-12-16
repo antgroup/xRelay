@@ -27,20 +27,24 @@ public:
     WebSocketServer(WebSocketConfig config, std::string certFile, std::string keyFile, uint32_t shardId, Observer observer);
     ~WebSocketServer() override;
     bool start();
-    void stop();
+
     // Admission owns the bytes and a bounded task slot until execution/discard.
     bool submit(uint64_t id,
                 std::vector<uint8_t> payload,
                 std::function<void(WebSocketConnection&, const std::vector<uint8_t>&)> operation,
                 StreamId streamId = 0,
                 size_t extraBytes = 0);
+
     StreamId openStream(uint64_t id, MCStreamType type);
     void closeConnection(uint64_t id, uint16_t code = 1000);
     void resetStream(uint64_t id, StreamId streamId, uint64_t reason);
     void setSessionReady(uint64_t id);
     void scanIdleStreams(uint64_t id, std::chrono::steady_clock::time_point now);
     void releaseConnId(uint64_t id);
+
     bool updateCert(const std::string& cert, const std::string& key);
+    void stop();
+
     uint32_t getShardId() const
     {
         return shardId_;
@@ -89,13 +93,14 @@ private:
         std::atomic<bool> closeQueued{false};
         std::unordered_map<StreamId, std::shared_ptr<std::atomic<size_t>>> pendingReceived;
     };
-    static int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len);
     bool createContext();
     bool post(Owner& owner, std::function<void()> task);
     std::shared_ptr<Peer> find(uint64_t id);
     int onEstablished(lws* wsi, void* user);
     void onClosed(WebSocketTransport* transport);
+    static int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len);
     bool onQueueData(void* data, void*) override;
+
     bool onFdEvent(int, uint32_t, void*) override
     {
         return true;

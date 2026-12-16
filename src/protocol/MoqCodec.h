@@ -248,36 +248,7 @@ struct Message
         body;
 };
 
-size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header);
-size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
-class SubgroupDecoder {
-public:
-    int parseSubgroupHeader(const uint8_t* buf, uint64_t bufLen, SubgroupHeader& subgroupHeader, const SubgroupOptions& options, ErrorCode& code);
-    int parseSubgroupObjectHeader(const uint8_t* buf,
-                                  uint64_t bufLen,
-                                  SubgroupObjectHeader& objectHeader,
-                                  const SubgroupOptions& options,
-                                  ErrorCode& code);
-
-private:
-    int parseObjectStatusAndLength(const uint8_t* buf, uint64_t bufLen, SubgroupObjectHeader& objectHeader, ErrorCode& code);
-    std::optional<uint64_t> previousObjectID_;
-};
-
-struct FetchDecoder
-{
-    // Commit delta state only after receiving the entire header.
-    bool descending = false;
-    bool haveLocation = false;
-    bool havePriority = false;
-    bool haveSubgroup = false;
-    size_t decode(const uint8_t* data, size_t size, FetchObjectHeader& previous, ErrorCode& error);
-};
-
-bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLocation>& previous, bool descending);
 size_t decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error);
-size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
-size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header);
 
 // Return the number of bytes written, or zero for invalid input or insufficient space.
 size_t encodeMessage(uint8_t* data, size_t capacity, const Message& message);
@@ -285,7 +256,6 @@ size_t encodeMessage(uint8_t* data, size_t capacity, const Message& message);
 // Consume exactly one frame. Incomplete input returns PARSE_UNDERFLOW.
 // On failure consumed is zero and message is unchanged.
 ErrorCode decodeMessage(const uint8_t* data, size_t size, Message& message, size_t& consumed);
-
 // One decoder per control or request stream. A callback that returns false
 // stops dispatch immediately. Only a partial frame needs to be retained.
 class MessageDecoder {
@@ -319,4 +289,34 @@ private:
     ErrorCode next(const uint8_t*& data, size_t& size, Message& message, size_t& wireSize);
     std::vector<uint8_t> partial_;
 };
+
+size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header);
+size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
+class SubgroupDecoder {
+public:
+    int parseSubgroupHeader(const uint8_t* buf, uint64_t bufLen, SubgroupHeader& subgroupHeader, const SubgroupOptions& options, ErrorCode& code);
+    int parseSubgroupObjectHeader(const uint8_t* buf,
+                                  uint64_t bufLen,
+                                  SubgroupObjectHeader& objectHeader,
+                                  const SubgroupOptions& options,
+                                  ErrorCode& code);
+
+private:
+    int parseObjectStatusAndLength(const uint8_t* buf, uint64_t bufLen, SubgroupObjectHeader& objectHeader, ErrorCode& code);
+    std::optional<uint64_t> previousObjectID_;
+};
+
+size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
+size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header);
+
+struct FetchDecoder
+{
+    // Commit delta state only after receiving the entire header.
+    bool descending = false;
+    bool haveLocation = false;
+    bool havePriority = false;
+    bool haveSubgroup = false;
+    size_t decode(const uint8_t* data, size_t size, FetchObjectHeader& previous, ErrorCode& error);
+};
+bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLocation>& previous, bool descending);
 }  // namespace moq

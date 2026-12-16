@@ -293,17 +293,8 @@ class Track : public MediaCallback, public std::enable_shared_from_this<Track> {
 public:
     Track();
     virtual ~Track();
-    TrackNamespace trackNamespace_;
-    std::string trackId_;
-    TrackAlias alias_;
-    const TrackPublisher& publisher() const
-    {
-        return publisher_;
-    }
-    const std::vector<TrackSubscriber>& subscribers() const
-    {
-        return subscribers_;
-    }
+
+    bool setPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo);
     void rebindPublisher(const SubscribeOk& ok, bool forward);
     void updateLargest(const AbsoluteLocation& location)
     {
@@ -313,9 +304,9 @@ public:
     {
         publisher_.outstandingGroup = group;
     }
-
-    TrackStat stat_;
-
+    // Notify all subscribers that a new publisher has arrived.
+    void onUpdatePublisher();
+    void removePublisher(const PublisherRemoveEvent& event);
     void setPublishParamsCache(const RelayParameters& params)
     {
         publisher_.cachedParams = params;
@@ -330,14 +321,16 @@ public:
         return false;
     }
 
-    bool empty() const
-    {
-        return !publisher_.session && subscribers_.empty() && fetchers_.empty();
-    }
-
+    bool addSubscriber(Session* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
+    bool updateSubscriber(Session* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
     void notifySubscribeOk(TrackSubscriber& subscriber);
-    // Notify all subscribers that a new publisher has arrived.
-    void onUpdatePublisher();
+    void notifyPublishDone(const PublisherRemoveEvent& event);
+    size_t removeSubscribers(const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
+    void rejectPendingSubscribers(RequestErrorCode error);
+    void clearSubscribers();
+
+    std::optional<bool> subscriberForward() const;
+    void notifyPublisherForward();
 
     virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options) override;
     virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader) override;
@@ -350,6 +343,12 @@ public:
                                  bool streamEof) override;
     virtual void onEndOfStream(const SubgroupHeader& subGroupHeader) override;
     virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
+
+    bool addFetcher(Session* session, const Fetch& fetch);
+    void setFetchPublisher(Session* session);
+    bool updateFetchPriority(Session* session, uint64_t id, uint8_t priority);
+    void migrateFetch(Session* session, uint64_t requestId, uint64_t timeoutMs);
+    bool notifyFetchOk(Session* session, const FetchOk& fetchOk);
     void receiveFetchStreamBegin(Session* source, uint64_t requestId, uint64_t streamId);
     void receiveFetchObjectHeader(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
     void receiveFetchObjectStatus(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
@@ -363,42 +362,45 @@ public:
                                    bool streamEof);
     void receiveFetchStreamEnd(Session* source, uint64_t requestId, uint64_t streamId);
     void onFetchSendResult(Session* session, uint64_t requestId, bool success);
-
-    bool addSubscriber(Session* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
-    bool updateSubscriber(Session* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
-    std::optional<bool> subscriberForward() const;
-    void notifyPublisherForward();
-    bool addFetcher(Session* session, const Fetch& fetch);
-    bool updateFetchPriority(Session* session, uint64_t id, uint8_t priority);
-    void migrateFetch(Session* session, uint64_t requestId, uint64_t timeoutMs);
-    void setFetchPublisher(Session* session);
-    bool notifyFetchOk(Session* session, const FetchOk& fetchOk);
     size_t removeFetchers(const FetcherFilter& filter, const FetcherRemoveEvent& event);
-    void notifyPublishDone(const PublisherRemoveEvent& event);
-    size_t removeSubscribers(const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
-    void rejectPendingSubscribers(RequestErrorCode error);
-    void clearSubscribers();
-    bool setPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo);
-    void removePublisher(const PublisherRemoveEvent& event);
+
+    const TrackPublisher& publisher() const
+    {
+        return publisher_;
+    }
+    const std::vector<TrackSubscriber>& subscribers() const
+    {
+        return subscribers_;
+    }
+    bool empty() const
+    {
+        return !publisher_.session && subscribers_.empty() && fetchers_.empty();
+    }
+
+    TrackNamespace trackNamespace_;
+    std::string trackId_;
+    TrackAlias alias_;
+    TrackStat stat_;
 
 private:
+    using FetcherIt = std::vector<TrackFetcher>::iterator;
+    bool removeSubscriberInternal(size_t index, const SubscriberRemoveEvent& event);
+    FetcherIt findFetcher(const FetcherFilter& filter);
+    FetcherIt findFetchStream(Session* source, uint64_t requestId, uint64_t streamId);
+    void startFill(const TrackSubscriber& subscriber, uint64_t requestId, const moq::Fill& fill);
+    void cancelFills(Session* session, uint64_t subscriptionId);
+    bool beginFetcherStream(TrackFetcher& fetcher);
+    void finishFetchIfReady(FetcherIt fetcher);
+    void failFetchRelay(FetcherIt fetcher, const char* reason);
+    void expireFetch(Session* session, uint64_t requestId);
+    void reportFetchFailure(TrackFetcher& fetcher, RequestErrorCode code, const std::string& reason);
+    void removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& event);
+
     TrackPublisher publisher_;                  // Publisher session information associated with this track.
     std::vector<TrackSubscriber> subscribers_;  // non-owning
 
     // Direct FETCH and Fill share a lifetime. Only Fill refers to a live subscription.
     std::vector<TrackFetcher> fetchers_;
-    using FetcherIt = std::vector<TrackFetcher>::iterator;
-    FetcherIt findFetcher(const FetcherFilter& filter);
-    FetcherIt findFetchStream(Session* source, uint64_t requestId, uint64_t streamId);
-    void failFetchRelay(FetcherIt fetcher, const char* reason);
-    void finishFetchIfReady(FetcherIt fetcher);
-    void cancelFills(Session* session, uint64_t subscriptionId);
-    void startFill(const TrackSubscriber& subscriber, uint64_t requestId, const moq::Fill& fill);
-    void expireFetch(Session* session, uint64_t requestId);
-    bool beginFetcherStream(TrackFetcher& fetcher);
-    void reportFetchFailure(TrackFetcher& fetcher, RequestErrorCode code, const std::string& reason);
-    void removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& event);
-    bool removeSubscriberInternal(size_t index, const SubscriberRemoveEvent& event);
 };
 
 // ======================= Namespace lifecycle =======================

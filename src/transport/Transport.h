@@ -173,6 +173,15 @@ struct TransportConfig
  */
 class Transport {
 public:
+    /**
+     * @brief Factory: create an instance for the engine selected by cfg.type.
+     *
+     * @param cfg Configuration.
+     * @return Instance pointer on success; nullptr on failure.
+     *
+     * Note: the caller must release the returned object.
+     */
+    static Transport* create(const TransportConfig& cfg);
     virtual ~Transport() = default;
 
     /**
@@ -185,7 +194,6 @@ public:
      * Initialize the client transport at startup; connect() initiates individual connections.
      */
     virtual bool start() = 0;
-
     /**
      * @brief Initiate a connection to a server.
      *
@@ -195,7 +203,6 @@ public:
      * Connection results are reported through TransportObserver callbacks.
      */
     virtual uint64_t connect(const TransportConnConfig& connCfg) = 0;
-
     /**
      * @brief Close the specified connection.
      *
@@ -206,30 +213,35 @@ public:
     virtual void closeConnection(uint64_t connId, uint16_t closeCode = 1000) = 0;
     virtual bool isConnectionClosed(uint64_t connId) = 0;
     virtual void setSessionReady(uint64_t connId) = 0;
-    virtual void expireSubgroup(uint64_t connId, const SubgroupHeader& subgroup) = 0;
-    virtual void setFetchDescending(uint64_t connId, uint64_t request, bool enabled) = 0;
+
     virtual void bindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publication) = 0;
     virtual void unbindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publication) = 0;
     virtual void scanIdleStreams(uint64_t connId) = 0;
+
+    // Return a reserved ID once admitted. The transport opens it in queue order.
+    virtual StreamId openStream(uint64_t connId, MCStreamType type) = 0;
+    virtual void closeStream(uint64_t connId, StreamId streamId, uint64_t reason = 0) = 0;
+    virtual bool canCreateNewOutgoingStream(uint64_t connId, MCStreamType type) = 0;
+    virtual ssize_t sendStream(uint64_t connId, StreamId streamId, const uint8_t* data, size_t size, bool end) = 0;
+
+    virtual void expireSubgroup(uint64_t connId, const SubgroupHeader& subgroup) = 0;
+    virtual std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) = 0;
+    virtual void releaseSubgroups(uint64_t id, uint64_t alias) = 0;
     virtual ssize_t relaySubgroupBegin(uint64_t conn, const SubgroupHeader& subgroup) = 0;
     virtual ssize_t relayObjectHeader(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) = 0;
     virtual ssize_t relayObjectStatus(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) = 0;
     virtual ssize_t relayObjectPayload(uint64_t conn, const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin) = 0;
     virtual ssize_t relayEndOfStream(uint64_t conn, const SubgroupHeader& subgroup) = 0;
-    virtual ssize_t relayDatagram(uint64_t conn, const DatagramObjectHeader& header, const uint8_t* payload, size_t size) = 0;
+
+    virtual void setFetchDescending(uint64_t connId, uint64_t request, bool enabled) = 0;
     virtual ssize_t relayFetchStreamBegin(uint64_t conn, uint64_t requestId) = 0;
     virtual ssize_t relayFetchObjectHeader(uint64_t conn, uint64_t requestId, const FetchObjectHeader& object) = 0;
     virtual ssize_t relayFetchObjectPayload(uint64_t conn, uint64_t requestId, const uint8_t* data, size_t size, bool fin) = 0;
     virtual ssize_t relayFetchStreamEnd(uint64_t conn, uint64_t requestId) = 0;
     virtual void relayFetchAbort(uint64_t conn, uint64_t requestId, uint64_t reason) = 0;
-    virtual std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) = 0;
-    virtual void releaseSubgroups(uint64_t id, uint64_t alias) = 0;
-    virtual ssize_t sendStream(uint64_t connId, StreamId streamId, const uint8_t* data, size_t size, bool end) = 0;
-    // Return a reserved ID once admitted. The transport opens it in queue order.
-    virtual StreamId openStream(uint64_t connId, MCStreamType type) = 0;
-    virtual void closeStream(uint64_t connId, StreamId streamId, uint64_t reason = 0) = 0;
+
     virtual DatagramId sendDataGram(uint64_t connId, const uint8_t* data, size_t size) = 0;
-    virtual bool canCreateNewOutgoingStream(uint64_t connId, MCStreamType type) = 0;
+    virtual ssize_t relayDatagram(uint64_t conn, const DatagramObjectHeader& header, const uint8_t* payload, size_t size) = 0;
 
     /**
      * @brief Get the number of active server and client connections.
@@ -252,12 +264,6 @@ public:
      * @return The update result on the application Reactor, or queue admission from another thread.
      */
     virtual bool updateCert(const std::string& cert, const std::string& key) = 0;
-
-    /**
-     * @brief Stop the service: close all connections and release resources.
-     */
-    virtual void stop() = 0;
-
     /**
      * @brief Change the server and client xquic engine log levels at runtime.
      *
@@ -268,14 +274,8 @@ public:
      * For out-of-range input (outside 1-5), use the current config_.logLevel to prevent misuse.
      */
     virtual void setLogLevel(int level) = 0;
-
     /**
-     * @brief Factory: create an instance for the engine selected by cfg.type.
-     *
-     * @param cfg Configuration.
-     * @return Instance pointer on success; nullptr on failure.
-     *
-     * Note: the caller must release the returned object.
+     * @brief Stop the service: close all connections and release resources.
      */
-    static Transport* create(const TransportConfig& cfg);
+    virtual void stop() = 0;
 };

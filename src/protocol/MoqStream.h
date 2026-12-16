@@ -47,22 +47,26 @@ public:
         OBJECT_PAYLOAD,
         STREAM_FIN_DELIVERED,
     };
+    std::string logPreffix_;
+    MediaCallback* mediaObs_ = nullptr;
+    uint64_t streamId_ = 0;
+
+    StreamType streamType_ = StreamType::SUBGROUP_HEADER_SG;
+    ParseState parseState_ = ParseState::OBJECT_STREAM;
+    bool finReceived_ = false;
+
+    SubgroupOptions subgroupOptions_;
+    bool subgroupBeginDelivered_ = false;
     SubgroupHeader subgroupHeader_{};
     SubgroupObjectHeader currentObjectHeader_{};
+    moq::SubgroupDecoder parser_;
+
     moq::FetchDecoder fetchDecoder_;
     FetchObjectHeader currentFetchObjectHeader_{};
     uint64_t fetchRequestId_ = 0;
-    ParseState parseState_ = ParseState::OBJECT_STREAM;
-    StreamType streamType_ = StreamType::SUBGROUP_HEADER_SG;
-    SubgroupOptions subgroupOptions_;
-    bool subgroupBeginDelivered_ = false;
-    bool finReceived_ = false;
-    std::string logPreffix_;
+
     uint8_t buffer_[MEDIA_BUFFER_NAX_LEN] = {0};
     uint32_t rpos_ = 0;
     uint32_t wpos_ = 0;
     ErrorCode connError_ = ErrorCode::NO_ERROR;
-    MediaCallback* mediaObs_ = nullptr;
-    moq::SubgroupDecoder parser_;
-    uint64_t streamId_ = 0;
 };

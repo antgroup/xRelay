@@ -697,186 +697,6 @@ bool RangeFilters::matches(const Properties& track,
     return rules.empty();
 }
 
-size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader& previous, ErrorCode& error)
-{
-    Reader in{data, size};
-    error = ErrorCode::PARSE_UNDERFLOW;
-    uint64_t flags;
-    if (!in.number(flags))
-        return 0;
-    auto invalid = [&]() -> size_t {
-        error = ErrorCode::PROTOCOL_VIOLATION;
-        return 0;
-    };
-    const bool marker = flags == 0x8c || flags == 0x10c || flags == 0x20c;
-    const bool datagram = flags & 0x40;
-    const auto subgroup = datagram ? 0 : flags & 3;
-    if ((flags >= 128 && !marker) || (!haveLocation && (flags & 12) != 12) || (!marker && !havePriority && !(flags & 16)) ||
-        (!haveSubgroup && (subgroup == 1 || subgroup == 2)))
-        return invalid();
-
-    FetchObjectHeader next;
-    next.flags = flags;
-    next.groupId = previous.groupId;
-    next.priority = previous.priority;
-    next.subGroupId = previous.subGroupId;
-    if (flags & 8) {
-        uint64_t delta;
-        if (!in.number(delta))
-            return 0;
-        if (!haveLocation)
-            next.groupId = delta;
-        else {
-            if (delta >= (descending ? previous.groupId : UINT64_MAX - previous.groupId))
-                return invalid();
-            next.groupId = descending ? previous.groupId - delta - 1 : previous.groupId + delta + 1;
-        }
-    }
-    if (!marker && !datagram) {
-        if (!subgroup)
-            next.subGroupId = 0;
-        else if (subgroup == 2) {
-            if (next.subGroupId == UINT64_MAX)
-                return invalid();
-            ++next.subGroupId;
-        }
-        else if (subgroup == 3 && !in.number(next.subGroupId))
-            return 0;
-    }
-    uint64_t delta = 1;
-    if ((flags & 4) && !in.number(delta))
-        return 0;
-    const uint64_t base = (flags & 12) == 12 ? 0 : previous.objectId;
-    if (delta > UINT64_MAX - base)
-        return invalid();
-    next.objectId = base + delta;
-    if ((flags & 16) && !in.byte(next.priority))
-        return 0;
-    if (flags & 32) {
-        auto n = decodeProperties(in.data, in.left, next.properties, error);
-        if (!n)
-            return 0;
-        in.left -= n;
-        in.data += n;
-    }
-    if (!marker && !in.number(next.payloadLength))
-        return 0;
-    // Unfiltered FETCH preserves the original wire encoding.
-    next.wireHeader.assign(data, in.data);
-    previous = std::move(next);
-    haveLocation = true;
-    if (!marker) {
-        havePriority = true;
-        haveSubgroup = !datagram;
-    }
-    error = ErrorCode::NO_ERROR;
-    return size - in.left;
-}
-
-// Filtering changes the delta base and can remove a referenced priority or subgroup.
-bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLocation>& previous, bool descending)
-{
-    const bool marker = object.flags >= 128;
-    const bool newGroup = !previous || previous->group != object.groupId;
-    if (marker && !newGroup)
-        return false;
-    uint64_t group = object.groupId;
-    uint64_t id = object.objectId;
-    if (previous && newGroup) {
-        if (descending != (group < previous->group))
-            return false;
-        group = descending ? previous->group - group - 1 : group - previous->group - 1;
-    }
-    else if (previous) {
-        if (id < previous->object)
-            return false;
-        id -= previous->object;
-    }
-    const bool datagram = object.flags & 0x40;
-    const uint64_t flags = marker ? object.flags : (newGroup ? 0x1c : 0x14) | (datagram ? 0x40 : 3) | (object.flags & 0x20);
-    object.wireHeader.resize(object.wireHeader.size() + 48);
-    Writer out{object.wireHeader.data(), object.wireHeader.size()};
-    if (!out.number(flags) || (newGroup && !out.number(group)) || (!marker && !datagram && !out.number(object.subGroupId)) || !out.number(id) ||
-        (!marker && !out.byte(object.priority)) || ((flags & 0x20) && !writeProperties(out, object.properties)) ||
-        (!marker && !out.number(object.payloadLength)))
-        return false;
-    object.wireHeader.resize(object.wireHeader.size() - out.left);
-    return true;
-}
-
-size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header)
-{
-    Writer out{data, capacity};
-    if (!out.number(header.type) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||
-        ((header.type & 4) && !out.number(header.subGroupId)) || (!(header.type & 0x20) && !out.byte(header.priority.value_or(128))))
-        return 0;
-    return capacity - out.left;
-}
-
-size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
-{
-    Writer out{data, capacity};
-    if (!out.number(object.objectIdDelta) || ((subgroup.type & 1) && !writeProperties(out, object.properties)) || !out.number(object.payloadLength) ||
-        (!object.payloadLength && (!object.objectStatus || !out.number(static_cast<uint64_t>(*object.objectStatus)))))
-        return 0;
-    return capacity - out.left;
-}
-
-size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
-{
-    const bool status = header.objectStatus != ObjectStatus::NORMAL;
-    if ((status && (size || header.endOfGroup || !header.properties.empty())) || (size && !payload))
-        return 0;
-    const uint8_t flags = (!header.properties.empty() ? 1 : 0) | (header.endOfGroup ? 2 : 0) | (!header.objectId ? 4 : 0) |
-                          (!header.priority ? 8 : 0) | (status ? 0x20 : 0);
-    Writer out{data, capacity};
-    if (!out.byte(flags) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||
-        (header.objectId && !out.number(header.objectId)) || (header.priority && !out.byte(*header.priority)) ||
-        (!header.properties.empty() && !writeProperties(out, header.properties)) ||
-        (status && !out.number(static_cast<uint64_t>(header.objectStatus))) || size > out.left)
-        return 0;
-    if (size)
-        std::memcpy(out.data, payload, size);
-    return capacity - out.left + size;
-}
-
-size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header)
-{
-    Reader in{data, size};
-    uint64_t flags;
-    if (!in.number(flags) || (flags & ~uint64_t{0x2f}) || (flags & 0x22) == 0x22 || !in.number(header.trackAlias.value) || !in.number(header.groupId))
-        return 0;
-    header.endOfGroup = flags & 2;
-    header.objectId = 0;
-    if (!(flags & 4) && !in.number(header.objectId))
-        return 0;
-    header.priority.reset();
-    if (!(flags & 8)) {
-        uint8_t priority;
-        if (!in.byte(priority))
-            return 0;
-        header.priority = priority;
-    }
-    header.properties.clear();
-    if (flags & 1) {
-        ErrorCode error = ErrorCode::NO_ERROR;
-        auto n = decodeProperties(in.data, in.left, header.properties, error);
-        if (!n || header.properties.empty())
-            return 0;
-        in.data += n;
-        in.left -= n;
-    }
-    header.objectStatus = ObjectStatus::NORMAL;
-    if (flags & 0x20) {
-        uint64_t status;
-        if (!in.number(status) || in.left || (status && (flags & 1)) || (status && status != 3 && status != 4))
-            return 0;
-        header.objectStatus = static_cast<ObjectStatus>(status);
-    }
-    header.length = in.left;
-    return size - in.left;
-}
-
 size_t encodeMessage(uint8_t* data, size_t capacity, const Message& message)
 {
     const size_t n = writeVi64(data, capacity, static_cast<uint64_t>(message.type));
@@ -940,6 +760,25 @@ ErrorCode MessageDecoder::next(const uint8_t*& data, size_t& size, Message& mess
     partial_.clear();
     return code;
 }
+
+size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header)
+{
+    Writer out{data, capacity};
+    if (!out.number(header.type) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||
+        ((header.type & 4) && !out.number(header.subGroupId)) || (!(header.type & 0x20) && !out.byte(header.priority.value_or(128))))
+        return 0;
+    return capacity - out.left;
+}
+
+size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+{
+    Writer out{data, capacity};
+    if (!out.number(object.objectIdDelta) || ((subgroup.type & 1) && !writeProperties(out, object.properties)) || !out.number(object.payloadLength) ||
+        (!object.payloadLength && (!object.objectStatus || !out.number(static_cast<uint64_t>(*object.objectStatus)))))
+        return 0;
+    return capacity - out.left;
+}
+
 int SubgroupDecoder::parseSubgroupHeader(const uint8_t* buf,
                                          uint64_t bufLen,
                                          SubgroupHeader& subgroupHeader,
@@ -1073,4 +912,165 @@ int SubgroupDecoder::parseObjectStatusAndLength(const uint8_t* buf, uint64_t buf
     return processed;
 }
 
+size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
+{
+    const bool status = header.objectStatus != ObjectStatus::NORMAL;
+    if ((status && (size || header.endOfGroup || !header.properties.empty())) || (size && !payload))
+        return 0;
+    const uint8_t flags = (!header.properties.empty() ? 1 : 0) | (header.endOfGroup ? 2 : 0) | (!header.objectId ? 4 : 0) |
+                          (!header.priority ? 8 : 0) | (status ? 0x20 : 0);
+    Writer out{data, capacity};
+    if (!out.byte(flags) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||
+        (header.objectId && !out.number(header.objectId)) || (header.priority && !out.byte(*header.priority)) ||
+        (!header.properties.empty() && !writeProperties(out, header.properties)) ||
+        (status && !out.number(static_cast<uint64_t>(header.objectStatus))) || size > out.left)
+        return 0;
+    if (size)
+        std::memcpy(out.data, payload, size);
+    return capacity - out.left + size;
+}
+
+size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header)
+{
+    Reader in{data, size};
+    uint64_t flags;
+    if (!in.number(flags) || (flags & ~uint64_t{0x2f}) || (flags & 0x22) == 0x22 || !in.number(header.trackAlias.value) || !in.number(header.groupId))
+        return 0;
+    header.endOfGroup = flags & 2;
+    header.objectId = 0;
+    if (!(flags & 4) && !in.number(header.objectId))
+        return 0;
+    header.priority.reset();
+    if (!(flags & 8)) {
+        uint8_t priority;
+        if (!in.byte(priority))
+            return 0;
+        header.priority = priority;
+    }
+    header.properties.clear();
+    if (flags & 1) {
+        ErrorCode error = ErrorCode::NO_ERROR;
+        auto n = decodeProperties(in.data, in.left, header.properties, error);
+        if (!n || header.properties.empty())
+            return 0;
+        in.data += n;
+        in.left -= n;
+    }
+    header.objectStatus = ObjectStatus::NORMAL;
+    if (flags & 0x20) {
+        uint64_t status;
+        if (!in.number(status) || in.left || (status && (flags & 1)) || (status && status != 3 && status != 4))
+            return 0;
+        header.objectStatus = static_cast<ObjectStatus>(status);
+    }
+    header.length = in.left;
+    return size - in.left;
+}
+
+size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader& previous, ErrorCode& error)
+{
+    Reader in{data, size};
+    error = ErrorCode::PARSE_UNDERFLOW;
+    uint64_t flags;
+    if (!in.number(flags))
+        return 0;
+    auto invalid = [&]() -> size_t {
+        error = ErrorCode::PROTOCOL_VIOLATION;
+        return 0;
+    };
+    const bool marker = flags == 0x8c || flags == 0x10c || flags == 0x20c;
+    const bool datagram = flags & 0x40;
+    const auto subgroup = datagram ? 0 : flags & 3;
+    if ((flags >= 128 && !marker) || (!haveLocation && (flags & 12) != 12) || (!marker && !havePriority && !(flags & 16)) ||
+        (!haveSubgroup && (subgroup == 1 || subgroup == 2)))
+        return invalid();
+
+    FetchObjectHeader next;
+    next.flags = flags;
+    next.groupId = previous.groupId;
+    next.priority = previous.priority;
+    next.subGroupId = previous.subGroupId;
+    if (flags & 8) {
+        uint64_t delta;
+        if (!in.number(delta))
+            return 0;
+        if (!haveLocation)
+            next.groupId = delta;
+        else {
+            if (delta >= (descending ? previous.groupId : UINT64_MAX - previous.groupId))
+                return invalid();
+            next.groupId = descending ? previous.groupId - delta - 1 : previous.groupId + delta + 1;
+        }
+    }
+    if (!marker && !datagram) {
+        if (!subgroup)
+            next.subGroupId = 0;
+        else if (subgroup == 2) {
+            if (next.subGroupId == UINT64_MAX)
+                return invalid();
+            ++next.subGroupId;
+        }
+        else if (subgroup == 3 && !in.number(next.subGroupId))
+            return 0;
+    }
+    uint64_t delta = 1;
+    if ((flags & 4) && !in.number(delta))
+        return 0;
+    const uint64_t base = (flags & 12) == 12 ? 0 : previous.objectId;
+    if (delta > UINT64_MAX - base)
+        return invalid();
+    next.objectId = base + delta;
+    if ((flags & 16) && !in.byte(next.priority))
+        return 0;
+    if (flags & 32) {
+        auto n = decodeProperties(in.data, in.left, next.properties, error);
+        if (!n)
+            return 0;
+        in.left -= n;
+        in.data += n;
+    }
+    if (!marker && !in.number(next.payloadLength))
+        return 0;
+    // Unfiltered FETCH preserves the original wire encoding.
+    next.wireHeader.assign(data, in.data);
+    previous = std::move(next);
+    haveLocation = true;
+    if (!marker) {
+        havePriority = true;
+        haveSubgroup = !datagram;
+    }
+    error = ErrorCode::NO_ERROR;
+    return size - in.left;
+}
+
+// Filtering changes the delta base and can remove a referenced priority or subgroup.
+bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLocation>& previous, bool descending)
+{
+    const bool marker = object.flags >= 128;
+    const bool newGroup = !previous || previous->group != object.groupId;
+    if (marker && !newGroup)
+        return false;
+    uint64_t group = object.groupId;
+    uint64_t id = object.objectId;
+    if (previous && newGroup) {
+        if (descending != (group < previous->group))
+            return false;
+        group = descending ? previous->group - group - 1 : group - previous->group - 1;
+    }
+    else if (previous) {
+        if (id < previous->object)
+            return false;
+        id -= previous->object;
+    }
+    const bool datagram = object.flags & 0x40;
+    const uint64_t flags = marker ? object.flags : (newGroup ? 0x1c : 0x14) | (datagram ? 0x40 : 3) | (object.flags & 0x20);
+    object.wireHeader.resize(object.wireHeader.size() + 48);
+    Writer out{object.wireHeader.data(), object.wireHeader.size()};
+    if (!out.number(flags) || (newGroup && !out.number(group)) || (!marker && !datagram && !out.number(object.subGroupId)) || !out.number(id) ||
+        (!marker && !out.byte(object.priority)) || ((flags & 0x20) && !writeProperties(out, object.properties)) ||
+        (!marker && !out.number(object.payloadLength)))
+        return false;
+    object.wireHeader.resize(object.wireHeader.size() - out.left);
+    return true;
+}
 }  // namespace moq

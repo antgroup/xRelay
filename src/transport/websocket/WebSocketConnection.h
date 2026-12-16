@@ -46,15 +46,23 @@ public:
     {
         return observer_;
     }
-    bool receive(const uint8_t* data, size_t size);
+    bool canCreateNewOutgoingStream(MCStreamType type) override;
     // May be called before the owner processes a queued stream creation. The returned guard
     // accounts for this payload until consumed, rejected, or transferred to wire.
     std::shared_ptr<void> reservePending(StreamId id, size_t bytes);
-    void shutdown();
+    void sendApplicationStream(StreamId stream, const uint8_t* data, size_t size, bool fin);
+    DatagramId sendDataGram(const uint8_t* data, size_t size) override;
+    size_t getDatagramMss() override
+    {
+        return maxMessageBytes_ - 1;
+    }
+
+    bool receive(const uint8_t* data, size_t size);
     void resetStream(StreamId id, uint64_t reason);
     void close() override;
     void close(uint16_t code);
-    void sendApplicationStream(StreamId stream, const uint8_t* data, size_t size, bool fin);
+    void shutdown();
+
     bool isClosed() override
     {
         return closed_.load();
@@ -75,12 +83,6 @@ public:
     {
         return std::to_string(getConnId());
     }
-    DatagramId sendDataGram(const uint8_t* data, size_t size) override;
-    size_t getDatagramMss() override
-    {
-        return maxMessageBytes_ - 1;
-    }
-    bool canCreateNewOutgoingStream(MCStreamType type) override;
 
 protected:
     Stream* doCreateStreamShell(MCStreamType type) override;
@@ -95,12 +97,13 @@ private:
                       size_t size,
                       bool fin,
                       const std::shared_ptr<void>& reservation = {});
-    ssize_t sendBytes(StreamId id, const uint8_t* data, size_t size, bool fin);
+    std::shared_ptr<std::atomic<size_t>> pendingCounter(StreamId id);
     bool sendEnvelope(const WebSocketCodec::Envelope& envelope,
                       const std::shared_ptr<void>& reservation = {},
                       const std::shared_ptr<WebSocketStream>& stream = {},
                       bool firstStream = false);
-    std::shared_ptr<std::atomic<size_t>> pendingCounter(StreamId id);
+    ssize_t sendBytes(StreamId id, const uint8_t* data, size_t size, bool fin);
+
     void maybeFinish(const std::shared_ptr<WebSocketStream>& stream);
     void finish(std::shared_ptr<WebSocketStream> stream);
     bool fail(uint16_t code, const char* reason);

@@ -140,6 +140,15 @@ class Connection : private MediaCallback {
 public:
     explicit Connection(uint64_t connId);
     virtual ~Connection();
+    virtual void close() = 0;
+    virtual void closeWithError(uint16_t)
+    {
+        close();
+    }
+    virtual bool isClosed() = 0;
+
+    virtual void setObserver(TransportConnectionObserver* obs) = 0;
+    virtual TransportConnectionObserver* getObserver() = 0;
     void setIngressObserver(MoqIngressObserver* observer)
     {
         ingressObserver_ = observer;
@@ -149,23 +158,6 @@ public:
     {
         admitted_ = false;
     }
-    bool ingressStreamCreate(StreamId id, MCStreamType type, CreateDir direction, size_t streamLimit);
-    bool ingressStreamClose(StreamId id, std::function<bool()> notifyClose = {});
-    void setFetchDescending(uint64_t request, bool enabled)
-    {
-        if (enabled)
-            descendingFetches_.insert(request);
-        else
-            descendingFetches_.erase(request);
-    }
-    void bindInboundAlias(uint64_t alias, uint64_t publication);
-    void unbindInboundAlias(uint64_t alias, uint64_t publication);
-    void scanIdleStreams(std::chrono::steady_clock::time_point now);
-    bool ingressData(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool beforeSetup);
-    bool ingressDatagram(const uint8_t* bytes, size_t size, bool beforeSetup);
-
-    virtual void setObserver(TransportConnectionObserver* obs) = 0;
-    virtual TransportConnectionObserver* getObserver() = 0;
 
     /**
      * @brief Open an outgoing stream on this connection.
@@ -178,16 +170,59 @@ public:
      */
     StreamId openStream(const MCStreamType stype);
     bool openStreamWithId(StreamId streamId, MCStreamType type);
-
     /**
      * @brief Close a stream by its application stream ID.
      *
      * Calls from outside the Reactor thread are posted for asynchronous execution.
      */
     void closeStream(StreamId streamId, uint64_t reason = 0);
+    /**
+     * @brief Register a stream with the connection.
+     */
+    void registerStream(Stream* stream);
+
+    /**
+     * @brief Unregister a stream from the connection.
+     */
+    void unregisterStream(Stream* stream);
+    void markAllStreamsClosedFromCallback();
+    /**
+     * @brief Set the stream's data observer.
+     *
+     * Calls from outside the Reactor thread are posted for asynchronous execution.
+     */
+    void setStreamObserver(StreamId streamId, QuicStreamObserver* observer);
+    /**
+     * @brief Allocate an application stream ID.
+     */
+    StreamId allocateStreamId()
+    {
+        StreamId sid = nextStreamId_.fetch_add(1);
+        if (sid == 0) {
+            sid = nextStreamId_.fetch_add(1);
+        }
+        return sid;
+    }
+    MCStreamType getStreamType(StreamId streamId);
+    CreateDir getStreamCreateDir(StreamId streamId);
+    virtual bool canCreateNewOutgoingStream(MCStreamType t) = 0;
+
+    bool ingressStreamCreate(StreamId id, MCStreamType type, CreateDir direction, size_t streamLimit);
+    bool ingressStreamClose(StreamId id, std::function<bool()> notifyClose = {});
+    void scanIdleStreams(std::chrono::steady_clock::time_point now);
+    void bindInboundAlias(uint64_t alias, uint64_t publication);
+    void unbindInboundAlias(uint64_t alias, uint64_t publication);
+    void setFetchDescending(uint64_t request, bool enabled)
+    {
+        if (enabled)
+            descendingFetches_.insert(request);
+        else
+            descendingFetches_.erase(request);
+    }
+    bool ingressData(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool beforeSetup);
+    bool ingressDatagram(const uint8_t* bytes, size_t size, bool beforeSetup);
 
     // ---- Stream operations (identified by StreamId) ----
-
     /**
      * @brief Send data on the specified stream.
      *
@@ -195,45 +230,31 @@ public:
      * returning len if queued successfully, or -1 if enqueueing fails.
      * Calls on the Reactor thread execute synchronously and return the actual send result.
      */
+    ssize_t sendStream(StreamId streamId, const uint8_t* data, size_t len, bool end);
+
     void expireSubgroup(const SubgroupHeader& subgroup);
+    uint64_t subgroupCount(uint64_t alias) const;
+    void releaseSubgroups(uint64_t alias);
     ssize_t relaySubgroupBegin(SubgroupHeader header);
     ssize_t relayObjectHeader(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
     ssize_t relayObjectStatus(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
     ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin);
     ssize_t relayEndOfStream(const SubgroupHeader& subgroup);
-    ssize_t relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
+
     ssize_t relayFetchStreamBegin(uint64_t requestId);
     ssize_t relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object);
     ssize_t relayFetchObjectPayload(uint64_t requestId, const uint8_t* data, size_t size, bool fin);
     ssize_t relayFetchStreamEnd(uint64_t requestId);
     void relayFetchAbort(uint64_t requestId, uint64_t reason = 0);
-    uint64_t subgroupCount(uint64_t alias) const;
-    void releaseSubgroups(uint64_t alias);
 
-    ssize_t sendStream(StreamId streamId, const uint8_t* data, size_t len, bool end);
+    virtual DatagramId sendDataGram(const uint8_t* data, size_t size) = 0;
+    virtual size_t getDatagramMss() = 0;
+    ssize_t relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
 
-    /**
-     * @brief Set the stream's data observer.
-     *
-     * Calls from outside the Reactor thread are posted for asynchronous execution.
-     */
-    void setStreamObserver(StreamId streamId, QuicStreamObserver* observer);
-
-    MCStreamType getStreamType(StreamId streamId);
-
-    CreateDir getStreamCreateDir(StreamId streamId);
-
-    virtual void close() = 0;
-    virtual void closeWithError(uint16_t)
-    {
-        close();
-    }
-    virtual bool isClosed() = 0;
     virtual QuicEngineType engineType() = 0;
     virtual QuicConnType transType() = 0;
     virtual std::string transTypeName() = 0;
     virtual std::string getCidString() = 0;
-
     virtual uint64_t getConnId()
     {
         return id_;
@@ -242,6 +263,20 @@ public:
     void setConnId(uint64_t connId)
     {
         id_ = connId;
+    }
+
+    virtual ConnStats getConnStats()
+    {
+        return {};
+    }
+    void setUserData(void* data)
+    {
+        userData_ = data;
+    }
+
+    void* getUserData() const
+    {
+        return userData_;
     }
 
     /**
@@ -258,7 +293,6 @@ public:
     {
         return reactor_;
     }
-
     /**
      * @brief Post a task to the Reactor thread.
      *
@@ -268,52 +302,8 @@ public:
      * Always use the Reactor's cross-thread queue, even when called on the Reactor thread.
      */
     bool runInReactor(std::function<void()> task);
-
-    virtual DatagramId sendDataGram(const uint8_t* data, size_t size) = 0;
-    virtual size_t getDatagramMss() = 0;
-    virtual bool canCreateNewOutgoingStream(MCStreamType t) = 0;
-
-    virtual ConnStats getConnStats()
-    {
-        return {};
-    }
-
-    void setUserData(void* data)
-    {
-        userData_ = data;
-    }
-
-    void* getUserData() const
-    {
-        return userData_;
-    }
-
-    /**
-     * @brief Register a stream with the connection.
-     */
-    void registerStream(Stream* stream);
-
-    /**
-     * @brief Unregister a stream from the connection.
-     */
-    void unregisterStream(Stream* stream);
-
-    void markAllStreamsClosedFromCallback();
-
     // Reactor-thread check; derived from the registered stream queues on enqueue only.
     bool canBufferStreamBytes(size_t bytes);
-
-    /**
-     * @brief Allocate an application stream ID.
-     */
-    StreamId allocateStreamId()
-    {
-        StreamId sid = nextStreamId_.fetch_add(1);
-        if (sid == 0) {
-            sid = nextStreamId_.fetch_add(1);
-        }
-        return sid;
-    }
 
 protected:
     virtual Stream* doCreateStreamShell(MCStreamType stype) = 0;
@@ -323,7 +313,29 @@ protected:
     Stream* getStreamInternal(StreamId streamId);
 
 private:
+    struct NativeIngress;
+    static constexpr size_t kRecvStreamIdleMaxCount = 300;
+    static constexpr auto kRecvStreamIdleTimeout = std::chrono::seconds(30);
+    static constexpr size_t kMaxWaitingSubgroups = 8;
+    static constexpr auto kAliasWait = std::chrono::milliseconds(250);
+    struct InboundStream
+    {
+        std::unique_ptr<MoqMediaStream> parser;
+        std::optional<uint64_t> publication;
+        std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point aliasDeadline{};
+        std::optional<std::function<bool()>> deferredClose;
+        bool beforeSetup = false;
+    };
+
+    bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
+    bool ingressNative(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
+    bool ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
     bool canStartSubgroup(const SubgroupHeader& subgroup) const override;
+    bool ownsInboundSubgroup(const SubgroupHeader& header) const;
+    void expireWaitingSubgroups(std::chrono::steady_clock::time_point now);
+    void discardWaitingSubgroup(StreamId id);
+
     void onSubgroupBegin(const SubgroupHeader& subgroup, const SubgroupOptions& options) override;
     void onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
     void onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
@@ -346,36 +358,7 @@ private:
                               bool fin) override;
     void onFetchStreamEnd(uint64_t request, uint64_t streamId) override;
 
-    struct NativeIngress;
-    std::unique_ptr<NativeIngress> native_;
-    bool ingressNative(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
-    bool ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
-    bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
-    bool ownsInboundSubgroup(const SubgroupHeader& header) const;
-    void expireWaitingSubgroups(std::chrono::steady_clock::time_point now);
-    void discardWaitingSubgroup(StreamId id);
-    static constexpr size_t kRecvStreamIdleMaxCount = 300;
-    static constexpr auto kRecvStreamIdleTimeout = std::chrono::seconds(30);
-    static constexpr size_t kMaxWaitingSubgroups = 8;
-    static constexpr auto kAliasWait = std::chrono::milliseconds(250);
-    struct InboundStream
-    {
-        std::unique_ptr<MoqMediaStream> parser;
-        std::optional<uint64_t> publication;
-        std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
-        std::chrono::steady_clock::time_point aliasDeadline{};
-        std::optional<std::function<bool()>> deferredClose;
-        bool beforeSetup = false;
-    };
-    std::unordered_map<StreamId, InboundStream> incomingMedia_;
-    std::set<uint64_t> descendingFetches_;
-    std::set<StreamId> waitingSubgroups_;
-    std::unordered_map<uint64_t, uint64_t> inboundAliases_;
-    bool ingressDead_ = false;
-    // MoqMediaStream invokes its callbacks synchronously on the transport owner.
-    MediaStreamContext activeMedia_{};
-    MoqIngressObserver* ingressObserver_ = nullptr;
-    bool admitted_ = true;
+    ssize_t relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin);
 
     // Execute CloseStream on the Reactor thread.
     void doCloseStreamInternal(StreamId streamId, uint64_t reason = 0);
@@ -384,18 +367,28 @@ private:
     // Execute SetStreamObserver on the Reactor thread.
     void doSetStreamObserverInternal(StreamId streamId, QuicStreamObserver* observer);
 
-    ssize_t relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin);
+    uint64_t id_;
+    void* userData_ = nullptr;
+    Reactor* reactor_ = nullptr;
+
+    MoqIngressObserver* ingressObserver_ = nullptr;
+    bool admitted_ = true;
+    bool ingressDead_ = false;
+    std::unique_ptr<NativeIngress> native_;
+    // MoqMediaStream invokes its callbacks synchronously on the transport owner.
+    MediaStreamContext activeMedia_{};
+    std::unordered_map<StreamId, InboundStream> incomingMedia_;
+    std::set<uint64_t> descendingFetches_;
+    std::set<StreamId> waitingSubgroups_;
+    std::unordered_map<uint64_t, uint64_t> inboundAliases_;
 
     std::map<uint64_t, StreamId> fetchSendStreams_;  // stream ID 0 records an accepted payload FIN
     std::map<SubgroupKey, StreamId> subgroups_;
     std::map<uint64_t, uint64_t> subgroupCounts_;
-    uint64_t id_;
-    void* userData_ = nullptr;
 
     // Shared with queued tasks so releasing a discarded task never touches a
     // destroyed connection. Charge metadata as well as payload (including FIN).
     std::shared_ptr<std::atomic<size_t>> queuedSendBytes_ = std::make_shared<std::atomic<size_t>>(0);
-    Reactor* reactor_ = nullptr;
     std::atomic<uint64_t> nextStreamId_{1};
     std::mutex streamMtx_;
     std::unordered_map<StreamId, Stream*> streams_;

@@ -24,14 +24,16 @@ public:
         int xquicLevel = 5;
     };
 
+    std::string relayId_ = "standalone";
+    int maxConnections_ = 256;
+    int maxSessionResources_ = 256;
+
     TransportConfig transport_;
     LogConfig log_;
-    std::string relayId_ = "standalone";
+
     std::string buildVersion_;
     std::string buildGitSha_;
     std::string buildGitTime_;
-    int maxConnections_ = 256;
-    int maxSessionResources_ = 256;
 
 private:
     std::string filename_;

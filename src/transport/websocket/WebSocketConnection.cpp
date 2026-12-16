@@ -263,6 +263,15 @@ ssize_t WebSocketConnection::sendBytes(StreamId id, const uint8_t* data, size_t 
     return size ? static_cast<ssize_t>(size) : 1;
 }
 
+DatagramId WebSocketConnection::sendDataGram(const uint8_t* data, size_t size)
+{
+    if (!data || !size || size > getDatagramMss() || isClosed())
+        return static_cast<DatagramId>(-1);
+    if (!sendEnvelope({Type::Datagram, 0, 0, data, size}))
+        return static_cast<DatagramId>(-1);
+    return nextDatagramId_++;
+}
+
 bool WebSocketConnection::receive(const uint8_t* data, size_t size)
 {
     if (isClosed())
@@ -386,15 +395,6 @@ void WebSocketConnection::resetStream(StreamId id, uint64_t reason)
     if (!isClosed() && stream->wireOpened_)
         sendEnvelope({Type::Reset, stream->wireId_, reason, nullptr, 0});
     finish(stream);
-}
-
-DatagramId WebSocketConnection::sendDataGram(const uint8_t* data, size_t size)
-{
-    if (!data || !size || size > getDatagramMss() || isClosed())
-        return static_cast<DatagramId>(-1);
-    if (!sendEnvelope({Type::Datagram, 0, 0, data, size}))
-        return static_cast<DatagramId>(-1);
-    return nextDatagramId_++;
 }
 
 bool WebSocketConnection::fail(uint16_t code, const char* reason)
