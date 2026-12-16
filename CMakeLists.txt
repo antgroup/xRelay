@@ -80,7 +80,7 @@ add_custom_target(generate_version ALL
 
 set(MOQ_SOURCES
     ${PROJECT_SOURCE_DIR}/src/relay/Relay.cpp
-    ${PROJECT_SOURCE_DIR}/src/relay/NamespaceManager.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/NamespaceTree.cpp
     ${PROJECT_SOURCE_DIR}/src/relay/Session.cpp
     ${PROJECT_SOURCE_DIR}/src/relay/RequestManager.cpp
     ${PROJECT_SOURCE_DIR}/src/relay/biz/BizCodec.cpp

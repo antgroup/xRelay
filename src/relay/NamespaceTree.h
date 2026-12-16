@@ -10,10 +10,10 @@
 #include <utility>
 #include <vector>
 
-class NamespaceManager {
+class NamespaceTree {
 public:
-    NamespaceManager();
-    ~NamespaceManager();
+    NamespaceTree();
+    ~NamespaceTree();
 
     bool eraseNode(const NamespacePath& path);
     bool pruneEmptyUpwards(const NamespacePath& path);
@@ -51,12 +51,12 @@ public:
     void removeBizEndpoint(const FullTrackName& name, Session& session, StreamId streamId);
 
 private:
-    class NamespaceNode;
-    NamespaceNode* findNodeUnlocked(const NamespacePath& path) const;
-    NamespaceNode& ensureNodeUnlocked(const NamespacePath& path);
+    class Node;
+    Node* findNodeUnlocked(const NamespacePath& path) const;
+    Node& ensureNodeUnlocked(const NamespacePath& path);
     bool pruneEmptyUpwardsUnlock(const NamespacePath& path);
     void notifyNamespaceUnlocked(const TrackNamespace& name, bool done);
 
-    std::unique_ptr<NamespaceNode> root_;
+    std::unique_ptr<Node> root_;
     mutable std::shared_mutex mu_;
 };

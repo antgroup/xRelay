@@ -604,7 +604,7 @@ protected:
     {
         moq::LocationFilter range{moq::LocationFilter::Kind::AbsoluteRange, {1, 0}, {1, 9}};
         nativeRequest(subscriber, 106, {moq::Type::FETCH, moq::TrackRequest{6, name_, {{moq::ParameterType::LOCATION_FILTER, range}}}});
-        return relay_->namespaceManager_.findTrack(name_);
+        return relay_->namespaceTree_.findTrack(name_);
     }
     FullTrackName name_;
     std::vector<std::unique_ptr<StandaloneTestConnection>> connections_;
@@ -671,11 +671,11 @@ TEST_F(StandaloneRelayTest, DisconnectDuringPublishRemovesRegisteredTrack)
     connections_.back()->closeAfterNextCheck = true;
     publish(session);
     ASSERT_FALSE(session->hasConnection());
-    ASSERT_TRUE(relay_->namespaceManager_.findTrack(name_));
+    ASSERT_TRUE(relay_->namespaceTree_.findTrack(name_));
     EXPECT_TRUE(session->trackMap_.empty());
 
     relay_->onConnectionDestroy(session->getConnId());
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
 }
 
 TEST_F(StandaloneRelayTest, DisconnectDuringPublishNamespaceRemovesPublisher)
@@ -690,7 +690,7 @@ TEST_F(StandaloneRelayTest, DisconnectDuringPublishNamespaceRemovesPublisher)
     EXPECT_EQ(session->getPubNamespace().count(ns.requestId), 1u);
 
     relay_->onConnectionDestroy(session->getConnId());
-    EXPECT_FALSE(relay_->namespaceManager_.removeNamespacePublisher(ns.trackNamespace, session.get(), ns.requestId));
+    EXPECT_FALSE(relay_->namespaceTree_.removeNamespacePublisher(ns.trackNamespace, session.get(), ns.requestId));
 }
 
 TEST_F(StandaloneRelayTest, DisconnectDuringSubscribeNamespaceRemovesSubscriber)
@@ -707,7 +707,7 @@ TEST_F(StandaloneRelayTest, DisconnectDuringSubscribeNamespaceRemovesSubscriber)
     relay_->onConnectionDestroy(session->getConnId());
     const auto filter = SubscriberFilter::byRequest(session.get(), ns.requestId);
     const SubscriberRemoveEvent event(SubscriberRemoveReason::SessionClosed);
-    EXPECT_EQ(relay_->namespaceManager_.removeSubscribers({ns.trackNamespacePrefix, ""}, filter, event), 0u);
+    EXPECT_EQ(relay_->namespaceTree_.removeSubscribers({ns.trackNamespacePrefix, ""}, filter, event), 0u);
 }
 
 TEST_F(StandaloneRelayTest, SubgroupEventsStayOnTheirOriginalPublicationUntilFin)
@@ -1051,7 +1051,7 @@ TEST_F(StandaloneRelayTest, PublicationLimitRejectsBeforeCreatingTrack)
     extra.fullTrackName.trackName = "excess";
     session->onPublish(extra);
     EXPECT_FALSE(session->isSetupOk());
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(extra.fullTrackName));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(extra.fullTrackName));
     EXPECT_EQ(session->getPubTrack().size(), 1u);
 }
 
@@ -1073,7 +1073,7 @@ TEST_F(StandaloneRelayTest, PublicationCapacityIsReusableAfterPublishDone)
         done.statusCode = PublishDoneStatusCode::GOING_AWAY;
         session->onPublishDone(done);
         EXPECT_TRUE(session->getPubTrack().empty());
-        EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+        EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
     }
 }
 
@@ -1188,7 +1188,7 @@ TEST_F(StandaloneRelayTest, LocalPublishSubscribeUnsubscribeAndPublisherDisconne
     auto publisher = connect();
     auto subscriber = connect();
     publish(publisher);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(publisher.get(), track->publisher_.session);
     subscribeTrack(subscriber, subscription());
@@ -1198,7 +1198,7 @@ TEST_F(StandaloneRelayTest, LocalPublishSubscribeUnsubscribeAndPublisherDisconne
     EXPECT_EQ(RequestErrorCode::NO_ERROR, relay_->onUnSubscribe(subscriber.get(), name_, 4));
     EXPECT_TRUE(track->subscribers_.empty());
     relay_->onConnectionDestroy(connections_[0]->getConnId());
-    EXPECT_EQ(nullptr, relay_->namespaceManager_.queryPublisher(name_));
+    EXPECT_EQ(nullptr, relay_->namespaceTree_.queryPublisher(name_));
 }
 
 TEST_F(StandaloneRelayTest, Draft22SetupAndPaddingRespectTransport)
@@ -1227,7 +1227,7 @@ TEST_F(StandaloneRelayTest, MandatoryPropertiesAndMalformedRangesRejectOnlyTheir
     ASSERT_EQ(responses.size(), 2u);
     EXPECT_EQ(std::get<moq::RequestError>(responses[0].content).code, moq::RequestErrorCode::UNSUPPORTED_EXTENSION);
     EXPECT_EQ(std::get<moq::RequestError>(responses[1].content).code, moq::RequestErrorCode::INVALID_FILTER);
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
     EXPECT_TRUE(session->isSetupOk());
 }
 
@@ -1286,7 +1286,7 @@ TEST_F(StandaloneRelayTest, RendezvousExpiresOnlyItsOwnSubscription)
     EXPECT_EQ(moq::RequestErrorCode::TIMEOUT, std::get<moq::RequestError>(replies.front().content).code);
     EXPECT_TRUE(waiting->getSubTrack().empty());
     EXPECT_TRUE(relay_->pendingSubscriptions_.empty());
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
 }
 
 TEST_F(StandaloneRelayTest, LastRendezvousCancellationReleasesSharedUpstream)
@@ -1304,7 +1304,7 @@ TEST_F(StandaloneRelayTest, LastRendezvousCancellationReleasesSharedUpstream)
     second->closeNativeRequest(8);
     EXPECT_FALSE(publisher->requests_.find(1));
     EXPECT_TRUE(relay_->pendingSubscriptions_.empty());
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
     first->onRequestTimeout(0);
     second->onRequestTimeout(0);
     EXPECT_TRUE(outgoingSignals(first).empty());
@@ -1373,7 +1373,7 @@ TEST_F(StandaloneRelayTest, UpdateChangesOnlyOneFilterAndCompletesAnObjectInProg
     moq::LocationFilter range{Kind::AbsoluteRange, {4, 2}, {4, 3}};
     nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::LOCATION_FILTER, range}}}});
     subscribeTrack(other, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(2u, track->subscribers_.size());
     const auto& sub = track->subscribers_[0];
@@ -1495,7 +1495,7 @@ TEST_F(StandaloneRelayTest, NextObjectFreezesLargestWhenAcceptingSubscription)
     moq::LocationFilter next;
     next.kind = moq::LocationFilter::Kind::NextObject;
     nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{moq::ParameterType::LOCATION_FILTER, next}}}});
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
     SubgroupHeader group{};
@@ -1543,7 +1543,7 @@ TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
     wire.alias = publication.trackAlias;
     wire.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
     nativeRequest(publisher, 8, {moq::Type::PUBLISH, wire});
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
 
     auto subscribe = subscription();
@@ -1600,14 +1600,14 @@ TEST_F(StandaloneRelayTest, MissingLocalPublisherFailsWithoutLeavingPendingInter
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
     EXPECT_TRUE(subscriber->getSubTrack().empty());
-    EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
+    EXPECT_EQ(nullptr, relay_->namespaceTree_.findTrack(name_));
     Fetch fetch;
     fetch.requestId = 6;
     fetch.range.fullTrackName = name_;
     fetch.range.startLocation = {1, 0};
     fetch.range.endLocation = {1, 9};
     relay_->onFetch(subscriber.get(), fetch);
-    EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
+    EXPECT_EQ(nullptr, relay_->namespaceTree_.findTrack(name_));
     EXPECT_TRUE(subscriber->fetchContexts().empty());
 }
 
@@ -1619,12 +1619,12 @@ TEST_F(StandaloneRelayTest, PublishedNamespaceRoutesSubscribeToUpstreamPublisher
     publishNamespace.trackNamespace = TrackNamespace({"tenant", "app"});
     publisher->onPublishNamespace(publishNamespace);
 
-    ASSERT_EQ(publisher.get(), relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
+    ASSERT_EQ(publisher.get(), relay_->namespaceTree_.queryNamespacePublisher(name_.trackNamespace));
     ASSERT_EQ(1u, publisher->getPubNamespace().size());
 
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
     EXPECT_EQ(nullptr, track->publisher_.session);
@@ -1646,7 +1646,7 @@ TEST_F(StandaloneRelayTest, PublishedNamespaceRoutesSubscribeToUpstreamPublisher
     EXPECT_TRUE(track->subscribers_[0].haveSentSubOk);
 
     relay_->onConnectionDestroy(connections_[0]->getConnId());
-    EXPECT_EQ(nullptr, relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
+    EXPECT_EQ(nullptr, relay_->namespaceTree_.queryNamespacePublisher(name_.trackNamespace));
 }
 
 TEST_F(StandaloneRelayTest, MultipleNamespacePublishersReceiveUpstreamSubscribe)
@@ -1662,11 +1662,11 @@ TEST_F(StandaloneRelayTest, MultipleNamespacePublishersReceiveUpstreamSubscribe)
     second.trackNamespace = TrackNamespace({"tenant", "app"});
     secondPublisher->onPublishNamespace(second);
 
-    const auto publishers = relay_->namespaceManager_.queryNamespacePublishers(name_.trackNamespace);
+    const auto publishers = relay_->namespaceTree_.queryNamespacePublishers(name_.trackNamespace);
     ASSERT_EQ(2u, publishers.size());
     EXPECT_NE(publishers.end(), std::find(publishers.begin(), publishers.end(), firstPublisher.get()));
     EXPECT_NE(publishers.end(), std::find(publishers.begin(), publishers.end(), secondPublisher.get()));
-    EXPECT_EQ(secondPublisher.get(), relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
+    EXPECT_EQ(secondPublisher.get(), relay_->namespaceTree_.queryNamespacePublisher(name_.trackNamespace));
 
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
@@ -1689,7 +1689,7 @@ TEST_F(StandaloneRelayTest, LateNamespaceResponseCannotReplaceSelectedPublisher)
     ok.trackAlias = TrackAlias(9);
     first->onSubscribeOk(ok);
     second->onSubscribeOk(ok);
-    ASSERT_EQ(first.get(), relay_->namespaceManager_.queryPublisher(name_));
+    ASSERT_EQ(first.get(), relay_->namespaceTree_.queryPublisher(name_));
     EXPECT_TRUE(second->getPubTrack().empty());
 }
 
@@ -1763,7 +1763,7 @@ TEST_F(StandaloneRelayTest, PendingSubscriptionFailsOnceAfterAllUpstreamsFail)
     EXPECT_EQ(100 + subscribe.requestId, signals.front().stream);
     EXPECT_EQ(moq::RequestErrorCode::TIMEOUT, std::get<moq::RequestError>(signals.front().content).code);
     EXPECT_TRUE(subscriber->getSubTrack().empty());
-    EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
+    EXPECT_EQ(nullptr, relay_->namespaceTree_.findTrack(name_));
 }
 
 TEST_F(StandaloneRelayTest, PublishNamespaceDoneWithdrawsOnlySendingPublisher)
@@ -1777,13 +1777,13 @@ TEST_F(StandaloneRelayTest, PublishNamespaceDoneWithdrawsOnlySendingPublisher)
     PublishNamespace second = first;
     second.requestId = 4;
     secondPublisher->onPublishNamespace(second);
-    ASSERT_EQ(2u, relay_->namespaceManager_.queryNamespacePublishers(name_.trackNamespace).size());
+    ASSERT_EQ(2u, relay_->namespaceTree_.queryNamespacePublishers(name_.trackNamespace).size());
 
     PublishNamespaceDone done;
     done.trackNamespace = first.trackNamespace;
     firstPublisher->onPublishNamespaceDone(done);
 
-    const auto publishers = relay_->namespaceManager_.queryNamespacePublishers(name_.trackNamespace);
+    const auto publishers = relay_->namespaceTree_.queryNamespacePublishers(name_.trackNamespace);
     ASSERT_EQ(1u, publishers.size());
     EXPECT_EQ(secondPublisher.get(), publishers.front());
     EXPECT_TRUE(firstPublisher->getPubNamespace().empty());
@@ -1803,7 +1803,7 @@ TEST_F(StandaloneRelayTest, FailedUpstreamSubscribeReturnsErrorAndRemovesDownstr
     subscribeTrack(subscriber, subscription());
 
     EXPECT_TRUE(subscriber->getSubTrack().empty());
-    EXPECT_EQ(nullptr, relay_->namespaceManager_.findTrack(name_));
+    EXPECT_EQ(nullptr, relay_->namespaceTree_.findTrack(name_));
     EXPECT_FALSE(publisher->requests_.find(1).has_value());
 }
 
@@ -1822,7 +1822,7 @@ TEST_F(StandaloneRelayTest, NamespaceSubscriberReceivesLaterLocalPublisher)
     ok.forward = true;
     ok.locType = LocationType::LargestObject;
     subscriber->onPublishOk(ok);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
     EXPECT_EQ(subscriber.get(), track->subscribers_[0].session);
@@ -1872,7 +1872,7 @@ TEST_F(StandaloneRelayTest, PublisherReplacementEndsBothSubscriptionKindsAndAllo
     oldOk.forward = true;
     oldOk.locType = LocationType::LargestObject;
     namespaceSubscriber->onPublishOk(oldOk);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(2u, track->subscribers_.size());
 
@@ -1960,8 +1960,8 @@ TEST_F(StandaloneRelayTest, FetchRoutesToNamespaceWithoutCreatingLivePublication
     subscriber->onFetchSendResult(6, true);
     EXPECT_TRUE(exact->fetchContexts().empty());
     EXPECT_TRUE(subscriber->fetchContexts().empty());
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
-    EXPECT_EQ(exact.get(), relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
+    EXPECT_EQ(exact.get(), relay_->namespaceTree_.queryNamespacePublisher(name_.trackNamespace));
 }
 
 TEST_F(StandaloneRelayTest, NamespaceFetchTimeoutPrunesOnlyTheTemporaryTrack)
@@ -1976,12 +1976,12 @@ TEST_F(StandaloneRelayTest, NamespaceFetchTimeoutPrunesOnlyTheTemporaryTrack)
     };
     nativeRequest(subscriber, 8, {moq::Type::FETCH, moq::TrackRequest{0, name_, {{moq::ParameterType::FILL_TIMEOUT, uint64_t{20}}}}});
     ASSERT_TRUE(expire);
-    ASSERT_TRUE(relay_->namespaceManager_.findTrack(name_));
+    ASSERT_TRUE(relay_->namespaceTree_.findTrack(name_));
     expire();
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
     EXPECT_TRUE(publisher->fetchContexts().empty());
     EXPECT_TRUE(subscriber->fetchContexts().empty());
-    EXPECT_EQ(publisher.get(), relay_->namespaceManager_.queryNamespacePublisher(name_.trackNamespace));
+    EXPECT_EQ(publisher.get(), relay_->namespaceTree_.queryNamespacePublisher(name_.trackNamespace));
     const auto replies = outgoingSignals(subscriber);
     ASSERT_EQ(1u, replies.size());
     ASSERT_EQ(moq::Type::REQUEST_ERROR, replies.front().type);
@@ -2016,7 +2016,7 @@ TEST_F(StandaloneRelayTest, NamespaceFetchKeepsIdenticalUpstreamIdsSeparate)
     EXPECT_TRUE(prefix->fetchContexts().empty());
     EXPECT_EQ(1u, exact->fetchContexts().size());
     second->onFetchCancel({6});
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
 }
 
 TEST_F(StandaloneRelayTest, FetchPriorityUpdateUsesBoundStreamAndCoalescesUntilAck)
@@ -2089,7 +2089,7 @@ TEST_F(StandaloneRelayTest, FetchPriorityBeforeFetchOkPreservesInitialError)
     EXPECT_EQ(moq::RequestErrorCode::INVALID_RANGE, std::get<moq::RequestError>(replies[0].content).code);
     EXPECT_EQ(publisher->requests_.binding(1), nullptr);
     EXPECT_EQ(publisher->requests_.forStream(stream), nullptr);
-    EXPECT_FALSE(relay_->namespaceManager_.findTrack(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.findTrack(name_));
 }
 
 TEST_F(StandaloneRelayTest, NamespacePrefixUpdateReplaysNewSuffixAndStopsOldNotifications)
@@ -2171,7 +2171,7 @@ TEST_F(StandaloneRelayTest, FetchUsesLocalPublisherAndDisconnectClearsIt)
     fetch.range.startLocation = {1, 0};
     fetch.range.endLocation = {1, 9};
     relay_->onFetch(subscriber.get(), fetch);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     EXPECT_EQ(publisher.get(), track->fetchers_[0].publisherSession);
@@ -2304,7 +2304,7 @@ TEST_F(StandaloneRelayTest, UpstreamGoAwaySwapsAliasOnlyAfterReplacementSucceeds
     EXPECT_EQ(next, publisher->trackMap_.at(9).requestId);
     EXPECT_FALSE(publisher->requests_.binding(1));
     publisher->closeNativeRequest(stream);
-    const auto track = relay_->namespaceManager_.findTrack(name_);
+    const auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     EXPECT_EQ(next, track->publisher_.requestId);
     EXPECT_EQ(1u, track->subscribers_.size());
@@ -2418,7 +2418,7 @@ TEST_F(StandaloneRelayTest, ObjectTimeoutResetsOnceAndUpdateRestoresDatagrams)
     auto subscriber = connect();
     publish(publisher);
     nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::OBJECT_DELIVERY_TIMEOUT, uint64_t{5}}}}});
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     auto& sink = *connections_.back();
     SubgroupHeader group{0x34, TrackAlias(3), 2, 1, std::nullopt};
@@ -2456,7 +2456,7 @@ TEST_F(StandaloneRelayTest, SubgroupDeliveryTimerStartsAtFin)
     auto subscriber = connect();
     publish(publisher);
     subscribeTrack(subscriber, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     std::function<void()> expire;
     subscriber->requestScheduler_ = [&](auto delay, auto callback) {
@@ -2494,7 +2494,7 @@ TEST_F(StandaloneRelayTest, FillUsesSubscriptionIdAndDoesNotCloseTheLiveRequest)
     nativeRequest(
         subscriber, 8,
         {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::LOCATION_FILTER, next}, {P::FILL_PARAMETERS, std::string{1, 0x21, 1, 1}}}}});
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     const auto& fill = track->fetchers_.front();
@@ -2527,7 +2527,7 @@ TEST_F(StandaloneRelayTest, PausedFillIsNotStickyAndCancellationStopsAllUpdateFi
     auto publisher = connect();
     auto subscriber = connect();
     publish(publisher);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     track->publisher_.updateLargest({8, 7});
     const moq::Parameter fill{P::FILL_PARAMETERS, std::string{0}};
@@ -2553,7 +2553,7 @@ TEST_F(StandaloneRelayTest, FailedFillResetsOnlyTheFillStream)
     auto publisher = connect();
     auto subscriber = connect();
     publish(publisher);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     track->publisher_.updateLargest({8, 7});
     nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{P::FILL_PARAMETERS, std::string{0}}}}});
@@ -2572,7 +2572,7 @@ TEST_F(StandaloneRelayTest, UpdateFillInheritsTheOriginalNextObjectBoundary)
     auto publisher = connect();
     auto subscriber = connect();
     publish(publisher);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     track->publisher_.updateLargest({5, 2});
     moq::LocationFilter next{moq::LocationFilter::Kind::NextObject, {}, {}};
@@ -2597,7 +2597,7 @@ TEST_F(StandaloneRelayTest, TimeoutUsesFetchOkEndAndExistingStreamBeforeFirstObj
         return true;
     };
     nativeRequest(subscriber, 8, {moq::Type::FETCH, moq::TrackRequest{0, name_, {{P::FILL_TIMEOUT, uint64_t{60}}}}});
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_TRUE(expire);
     ASSERT_EQ(1u, track->fetchers_.size());
@@ -2626,7 +2626,7 @@ TEST_F(StandaloneRelayTest, FillTimeoutDuringPayloadOrFinalGroupOnlyResetsTheFil
     using P = moq::ParameterType;
     auto publisher = connect();
     publish(publisher);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     track->publisher_.updateLargest({5, 4});
     for (bool partial : {true, false}) {
@@ -2671,7 +2671,7 @@ TEST_F(StandaloneRelayTest, DescendingFillTimeoutEndsAtTheTailOfTheLowestGroup)
     auto publisher = connect();
     auto subscriber = connect();
     publish(publisher);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     track->publisher_.updateLargest({9, 2});
     moq::LocationFilter range{moq::LocationFilter::Kind::AbsoluteRange, {4, 3}, {8, 1}};
@@ -2698,7 +2698,7 @@ TEST_F(StandaloneRelayTest, ZeroFillTimeoutReportsGapWithoutUpstreamRequest)
     auto publisher = connect();
     auto subscriber = connect();
     publish(publisher);
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     track->publisher_.updateLargest({5, 2});
     nativeRequest(subscriber, 8, {moq::Type::FETCH, moq::TrackRequest{0, name_, {{P::FILL_TIMEOUT, uint64_t{0}}}}});
@@ -2725,7 +2725,7 @@ TEST_F(StandaloneRelayTest, DescendingFetchFiltersAndRebasesBeforeFetchOk)
     auto subscriber = connect();
     nativeRequest(subscriber, 8,
                   {moq::Type::FETCH, moq::TrackRequest{6, name_, {{P::GROUP_ORDER, uint64_t{2}}, {P::OBJECTID_FILTER, std::string{0, 3}}}}});
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     auto& connection = *connections_[0];
@@ -2768,7 +2768,7 @@ TEST_F(StandaloneRelayTest, SubscriptionFiltersApplyIndependentlyAndCanBeCleared
                   {moq::Type::SUBSCRIBE,
                    moq::TrackRequest{0, name_, {{P::OBJECTID_FILTER, std::string{0, 3, 0}}, {P::PRIORITY_FILTER, std::string{0, 30, 0}}}}});
     subscribeTrack(other, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(2u, track->subscribers_.size());
     SubgroupHeader group{0x34, 0, 2, 1, std::nullopt};
@@ -2915,7 +2915,7 @@ TEST_F(StandaloneRelayTest, DirectDatachannelFragmentsAreForwardedWithoutInspect
     publish(publisher);
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
     auto& channel = subscriber->channelMap_.at(name_.describe());
@@ -3209,7 +3209,7 @@ TEST_F(StandaloneRelayTest, NativeCancellationOnlyDetachesItsRequest)
     pub.alias = 128;
     nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
     nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {}}});
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(track->subscribers_.size(), 1u);
     subscriber->onStreamClose(subscriber->getConnId(), 8, {});
@@ -3444,7 +3444,7 @@ TEST_F(StandaloneRelayTest, PublishDonePreservesLateSubgroupUntilFin)
     ASSERT_TRUE(publisher->getPubTrack().count(2));
     receive(publisher, 6, bytes, 0, true, false);
     EXPECT_FALSE(publisher->getPubTrack().count(2));
-    EXPECT_FALSE(relay_->namespaceManager_.queryPublisher(name_));
+    EXPECT_FALSE(relay_->namespaceTree_.queryPublisher(name_));
 }
 
 TEST_F(StandaloneRelayTest, PublishDoneDeadlineProtectsOpenStreamAndReusedAlias)
@@ -3513,7 +3513,7 @@ TEST_F(StandaloneRelayTest, DatagramUsesApplicationAliasBeforeTheOwnerReceivesTh
     publish(publisher);
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
 
     DatagramObjectHeader sourceHeader;
@@ -3644,7 +3644,7 @@ TEST_F(StandaloneRelayTest, FetchCancellationKeepsSameRequestOnOtherSessionUntil
     EXPECT_TRUE(track->fetchers_.empty());
     EXPECT_TRUE(second->fetchContexts().empty());
     EXPECT_TRUE(publisher->fetchContexts().empty());
-    EXPECT_EQ(track, relay_->namespaceManager_.findTrack(name_));
+    EXPECT_EQ(track, relay_->namespaceTree_.findTrack(name_));
 }
 
 TEST_F(StandaloneRelayTest, FetchOwnerFailureCancelsPendingCompletion)
@@ -3680,7 +3680,7 @@ TEST_F(StandaloneRelayTest, PendingQueueOverflowClosesTruncatedMediaStream)
     publish(publisher);
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
     auto& channel = subscriber->channelMap_.at(name_.describe());
@@ -3722,7 +3722,7 @@ TEST_F(StandaloneRelayTest, TerminalStatusQueueOverflowClosesUnfinishedStream)
     publish(publisher);
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     auto& channel = subscriber->channelMap_.at(name_.describe());
     auto& outgoing = connections_.back()->subgroups_;
@@ -3753,7 +3753,7 @@ TEST_F(StandaloneRelayTest, FailedEmptyFinClosesUnfinishedStreamExactlyOnce)
     publish(publisher);
     auto subscriber = connect();
     subscribeTrack(subscriber, subscription());
-    auto track = relay_->namespaceManager_.findTrack(name_);
+    auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     auto& channel = subscriber->channelMap_.at(name_.describe());
     auto& outgoing = connections_.back()->subgroups_;

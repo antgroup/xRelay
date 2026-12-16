@@ -2,7 +2,7 @@
 #pragma once
 
 #include "RelayConfig.h"
-#include "relay/NamespaceManager.h"
+#include "relay/NamespaceTree.h"
 #include "relay/Session.h"
 #include "transport/Connection.h"
 #include "transport/Transport.h"
@@ -94,7 +94,7 @@ private:
     std::unique_ptr<TaskRunner> worker_;
 
     // Namespaces
-    NamespaceManager namespaceManager_;
+    NamespaceTree namespaceTree_;
     struct PendingSubscribe
     {
         std::set<Session*> upstreams;
