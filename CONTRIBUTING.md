@@ -13,6 +13,8 @@ expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
   information removed.
 - When proposing new behavior, explain the problem it solves and its impact on
   existing protocols, configuration or operating constraints.
+- Follow the [code organization guidelines](docs/SourceStyle.md#code-organization)
+  when naming and arranging methods and fields.
 - Keep each pull request focused on one problem where possible. Describe the
   changes, validation methods and results. Update related documentation when
   changing user-visible behavior.
