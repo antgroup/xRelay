@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "relay/biz/BizTrackNameUtil.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -7,11 +8,9 @@
 #include <string>
 #include <vector>
 
-#include "src/MoqMessage.h"
-#include "src/MoqStream.h"
-#include "src/biz/MoqBizParser.h"
-#include "src/util/moq/MoqUtil.h"
-#include "src/util/moq/QuicUtil.h"
+#include "protocol/MoqStream.h"
+#include "relay/biz/BizCodec.h"
+#include "relay/biz/QuicVarint.h"
 
 namespace {
 
@@ -25,7 +24,7 @@ FullTrackName makeFullTrackName()
 
 struct BizFrame
 {
-    MoqBizMsgType type = MoqBizMsgType::UNKNOWN;
+    BizMsgType type = BizMsgType::UNKNOWN;
     const uint8_t* payload = nullptr;
     size_t payloadLength = 0;
     size_t headerLength = 0;
@@ -34,13 +33,13 @@ struct BizFrame
 bool parseFrame(const uint8_t* data, size_t length, BizFrame& frame)
 {
     uint64_t type = 0;
-    int ret = QuicUtil::readVint(data, data + length, &type);
+    int ret = QuicVarint::readVint(data, data + length, &type);
     if (ret <= 0) {
         return false;
     }
     size_t offset = static_cast<size_t>(ret);
     uint64_t payloadLength = 0;
-    ret = QuicUtil::readVint(data + offset, data + length, &payloadLength);
+    ret = QuicVarint::readVint(data + offset, data + length, &payloadLength);
     if (ret <= 0) {
         return false;
     }
@@ -48,7 +47,7 @@ bool parseFrame(const uint8_t* data, size_t length, BizFrame& frame)
     if (payloadLength != length - offset) {
         return false;
     }
-    frame.type = static_cast<MoqBizMsgType>(type);
+    frame.type = static_cast<BizMsgType>(type);
     frame.payload = data + offset;
     frame.payloadLength = static_cast<size_t>(payloadLength);
     frame.headerLength = offset;
@@ -58,7 +57,7 @@ bool parseFrame(const uint8_t* data, size_t length, BizFrame& frame)
 void appendVarint(std::vector<uint8_t>& output, uint64_t value)
 {
     std::array<uint8_t, 8> encoded{};
-    uint8_t* end = QuicUtil::writeVarint(encoded.data(), value);
+    uint8_t* end = QuicVarint::writeVarint(encoded.data(), value);
     output.insert(output.end(), encoded.data(), end);
 }
 
@@ -90,14 +89,14 @@ TEST(BizCodecTest, OpenRoundTrips)
     const FullTrackName expected = makeFullTrackName();
     std::array<uint8_t, 1024> encoded{};
     ErrorCode code = ErrorCode::NO_ERROR;
-    MoqMsgWriter writer;
+    BizCodec writer;
     const int length = writer.writeBizOpen(encoded.data(), encoded.size(), expected, code);
 
     BizFrame frame;
-    EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) && frame.type == MoqBizMsgType::OPEN)
+    EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) && frame.type == BizMsgType::OPEN)
         << "OPEN uses QUIC-varint Type and Length framing";
-    MoqBizMessage message;
-    MoqBizParser parser;
+    BizMessage message;
+    BizCodec parser;
     EXPECT_TRUE(parser.parseMessage(frame.type, frame.payload, frame.payloadLength, message) == ErrorCode::NO_ERROR &&
                 message.version == BIDI_CHANNEL_VERSION && message.fullTrackName == expected)
         << "OPEN payload round-trips through MoqMessage codec";
@@ -105,7 +104,7 @@ TEST(BizCodecTest, OpenRoundTrips)
 
 TEST(BizCodecTest, ValidatesOpen)
 {
-    MoqMsgWriter writer;
+    BizCodec writer;
     std::array<uint8_t, 1024> encoded{};
     ErrorCode code = ErrorCode::NO_ERROR;
 
@@ -122,22 +121,22 @@ TEST(BizCodecTest, ValidatesOpen)
     appendVarint(payload, BIDI_CHANNEL_VERSION);
     appendString(payload, "tenant//room");
     appendString(payload, "datachannel");
-    MoqBizMessage message;
-    MoqBizParser parser;
-    EXPECT_TRUE(parser.parseMessage(MoqBizMsgType::OPEN, payload.data(), payload.size(), message) == ErrorCode::PROTOCOL_VIOLATION)
+    BizMessage message;
+    BizCodec parser;
+    EXPECT_TRUE(parser.parseMessage(BizMsgType::OPEN, payload.data(), payload.size(), message) == ErrorCode::PROTOCOL_VIOLATION)
         << "OPEN parser rejects a namespace that cannot form a normalized FullTrackName";
 }
 
 TEST(BizCodecTest, EncodesOpenResponses)
 {
-    MoqMsgWriter writer;
-    MoqBizParser parser;
+    BizCodec writer;
+    BizCodec parser;
     std::array<uint8_t, 64> encoded{};
     ErrorCode code = ErrorCode::NO_ERROR;
 
     int length = writer.writeBizOpenOk(encoded.data(), encoded.size(), code);
     BizFrame frame;
-    MoqBizMessage message;
+    BizMessage message;
     EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) && frame.payloadLength == 0 &&
                 parser.parseMessage(frame.type, frame.payload, frame.payloadLength, message) == ErrorCode::NO_ERROR)
         << "OPEN_OK requires an empty payload";
@@ -160,22 +159,22 @@ TEST(BizCodecTest, EncodesOpenResponses)
 
     std::vector<uint8_t> legacyPayload;
     appendVarint(legacyPayload, static_cast<uint64_t>(BidiErrorCode::INTERNAL));
-    EXPECT_TRUE(parser.parseMessage(MoqBizMsgType::OPEN_ERROR, legacyPayload.data(), legacyPayload.size(), message) == ErrorCode::PARSE_UNDERFLOW)
+    EXPECT_TRUE(parser.parseMessage(BizMsgType::OPEN_ERROR, legacyPayload.data(), legacyPayload.size(), message) == ErrorCode::PARSE_UNDERFLOW)
         << "OPEN_ERROR rejects the obsolete error-code-only payload";
 }
 
 TEST(BizCodecTest, CloseRoundTripsAndEnforcesLimits)
 {
-    MoqMsgWriter writer;
-    MoqBizParser parser;
+    BizCodec writer;
+    BizCodec parser;
     std::array<uint8_t, 1024> encoded{};
     ErrorCode code = ErrorCode::NO_ERROR;
     const std::string reason(100, 'r');
     const int length = writer.writeBizClose(encoded.data(), encoded.size(), BidiErrorCode::NO_ERROR, 37, reason, code);
 
     BizFrame frame;
-    MoqBizMessage message;
-    EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) && frame.type == MoqBizMsgType::CLOSE &&
+    BizMessage message;
+    EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) && frame.type == BizMsgType::CLOSE &&
                 frame.headerLength == 4)
         << "CLOSE type and length both use two-byte QUIC varints for values above 63";
     EXPECT_TRUE(parser.parseMessage(frame.type, frame.payload, frame.payloadLength, message) == ErrorCode::NO_ERROR &&
@@ -188,7 +187,7 @@ TEST(BizCodecTest, CloseRoundTripsAndEnforcesLimits)
 
     std::vector<uint8_t> trailing(frame.payload, frame.payload + frame.payloadLength);
     trailing.push_back(0);
-    EXPECT_TRUE(parser.parseMessage(MoqBizMsgType::CLOSE, trailing.data(), trailing.size(), message) == ErrorCode::PROTOCOL_VIOLATION)
+    EXPECT_TRUE(parser.parseMessage(BizMsgType::CLOSE, trailing.data(), trailing.size(), message) == ErrorCode::PROTOCOL_VIOLATION)
         << "CLOSE parser rejects trailing payload bytes";
 
     const int closeOkLength = writer.writeBizCloseOk(encoded.data(), encoded.size(), 19, code);
@@ -200,8 +199,8 @@ TEST(BizCodecTest, CloseRoundTripsAndEnforcesLimits)
 
 TEST(BizCodecTest, DataRoundTripsAndEnforcesLimits)
 {
-    MoqMsgWriter writer;
-    MoqBizParser parser;
+    BizCodec writer;
+    BizCodec parser;
     ErrorCode code = ErrorCode::NO_ERROR;
     const std::string from = "alice";
     const std::string to = "bob";
@@ -210,8 +209,8 @@ TEST(BizCodecTest, DataRoundTripsAndEnforcesLimits)
 
     const int length = writer.writeBizData(encoded.data(), encoded.size(), from, to, payload.data(), payload.size(), code);
     BizFrame frame;
-    MoqBizMessage message;
-    EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) && frame.type == MoqBizMsgType::DATA)
+    BizMessage message;
+    EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) && frame.type == BizMsgType::DATA)
         << "DATA uses the common Type-Length-Payload framing";
     EXPECT_TRUE(parser.parseMessage(frame.type, frame.payload, frame.payloadLength, message) == ErrorCode::NO_ERROR && message.from == from &&
                 message.to == to && message.payloadLength == payload.size() && std::equal(payload.begin(), payload.end(), message.payload.get()))
@@ -227,15 +226,14 @@ TEST(BizCodecTest, DataRoundTripsAndEnforcesLimits)
     std::vector<uint8_t> emptyData;
     appendString(emptyData, from);
     appendString(emptyData, to);
-    EXPECT_TRUE(parser.parseMessage(MoqBizMsgType::DATA, emptyData.data(), emptyData.size(), message) == ErrorCode::PROTOCOL_VIOLATION)
+    EXPECT_TRUE(parser.parseMessage(BizMsgType::DATA, emptyData.data(), emptyData.size(), message) == ErrorCode::PROTOCOL_VIOLATION)
         << "DATA parser rejects an empty business payload";
 
     std::vector<uint8_t> oversizedIdentity;
     appendString(oversizedIdentity, std::string(BIDI_MAX_IDENTITY_LENGTH + 1, 'a'));
     appendString(oversizedIdentity, to);
     oversizedIdentity.push_back(0x01);
-    EXPECT_TRUE(parser.parseMessage(MoqBizMsgType::DATA, oversizedIdentity.data(), oversizedIdentity.size(), message) ==
-                ErrorCode::PROTOCOL_VIOLATION)
+    EXPECT_TRUE(parser.parseMessage(BizMsgType::DATA, oversizedIdentity.data(), oversizedIdentity.size(), message) == ErrorCode::PROTOCOL_VIOLATION)
         << "DATA parser enforces the 128-byte identity limit";
 
     const std::vector<uint8_t> oneByte{0x2a};
@@ -244,7 +242,7 @@ TEST(BizCodecTest, DataRoundTripsAndEnforcesLimits)
     EXPECT_TRUE(emptyIdentityLength > 0 && parseFrame(encoded.data(), static_cast<size_t>(emptyIdentityLength), frame) &&
                 parser.parseMessage(frame.type, frame.payload, frame.payloadLength, message) == ErrorCode::NO_ERROR && message.from.empty() &&
                 message.to.empty())
-        << "DATA codec leaves role-specific empty identity validation to MoqRelay";
+        << "DATA codec leaves role-specific empty identity validation to Relay";
 }
 
 TEST(BizCodecTest, AcceptsMaximumDataPayload)
@@ -254,12 +252,12 @@ TEST(BizCodecTest, AcceptsMaximumDataPayload)
     const std::vector<uint8_t> payload(BIDI_MAX_DATA_LENGTH, 0x5a);
     std::vector<uint8_t> encoded(BIDI_MAX_DATA_PAYLOAD_LENGTH + 16);
     ErrorCode code = ErrorCode::NO_ERROR;
-    MoqMsgWriter writer;
+    BizCodec writer;
     const int length = writer.writeBizData(encoded.data(), encoded.size(), from, to, payload.data(), payload.size(), code);
 
     BizFrame frame;
-    MoqBizMessage message;
-    MoqBizParser parser;
+    BizMessage message;
+    BizCodec parser;
     EXPECT_TRUE(length > 0 && parseFrame(encoded.data(), static_cast<size_t>(length), frame) &&
                 parser.parseMessage(frame.type, frame.payload, frame.payloadLength, message) == ErrorCode::NO_ERROR && message.from == from &&
                 message.to == to && message.payloadLength == BIDI_MAX_DATA_LENGTH && message.payload[0] == 0x5a &&
@@ -270,18 +268,18 @@ TEST(BizCodecTest, AcceptsMaximumDataPayload)
 TEST(BizCodecTest, ExtractsRoomPathFromVariableDepthNamespace)
 {
     const FullTrackName source = makeFullTrackName();
-    EXPECT_EQ(MoqUtil::bizRoomPath(source), std::vector<std::string>({"tenant", "app", "room"}));
+    EXPECT_EQ(bizRoomPath(source), std::vector<std::string>({"tenant", "app", "room"}));
 
     const FullTrackName shortName{TrackNamespace({"room", "alice"}), source.trackName};
-    EXPECT_EQ(MoqUtil::bizRoomPath(shortName), std::vector<std::string>({"room"}));
+    EXPECT_EQ(bizRoomPath(shortName), std::vector<std::string>({"room"}));
 
     const FullTrackName longName{TrackNamespace({"tenant", "app", "region", "room", "alice"}), source.trackName};
-    EXPECT_EQ(MoqUtil::bizRoomPath(longName), std::vector<std::string>({"tenant", "app", "region", "room"}));
+    EXPECT_EQ(bizRoomPath(longName), std::vector<std::string>({"tenant", "app", "region", "room"}));
 
     const FullTrackName noRoom{TrackNamespace({"alice"}), source.trackName};
     const FullTrackName emptySegment{TrackNamespace({"tenant", "", "alice"}), source.trackName};
-    EXPECT_FALSE(MoqUtil::bizRoomPath(noRoom).has_value());
-    EXPECT_FALSE(MoqUtil::bizRoomPath(emptySegment).has_value());
+    EXPECT_FALSE(bizRoomPath(noRoom).has_value());
+    EXPECT_FALSE(bizRoomPath(emptySegment).has_value());
 }
 
 }  // namespace

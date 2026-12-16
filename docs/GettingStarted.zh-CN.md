@@ -118,11 +118,11 @@ ctest --test-dir build -R 'NativeQuicTest|NativeSetupAndIndependentRequestsOverQ
 
 | 接入方式 | 连接地址和启动配置 | 推荐测试客户端与已验证范围 |
 | --- | --- | --- |
-| 原生 QUIC | `moqt://<host>:8800`，使用 UDP，ALPN 为 `moqt-22`。通过 `QServer.listenAddress` 和 `QServer.listenPort` 配置，也可用 `--ip` 和 `--port` 指定。 | 使用 `stress_pubsub_client` 检查音频、视频和 Data 对象的序号和载荷。 |
+| 原生 QUIC | `moqt://<host>:8800`，使用 UDP，ALPN 为 `moqt-22`。通过 `Transport.Quic.listenAddress` 和 `Transport.Quic.listenPort` 配置，也可用 `--ip` 和 `--port` 指定。 | 使用 `stress_pubsub_client` 检查音频、视频和 Data 对象的序号和载荷。 |
 | WebTransport | `https://<host>:8800/moq`，通过 `h3` 使用 HTTP/3 extended CONNECT，与原生 QUIC 共用 UDP 监听及 TLS 配置。`/moq` 是冒烟客户端使用的路径。 | 在 CONNECT 中通过 `WT-Available-Protocols` 提供 `"moqt-22"`。使用 `stress_pubsub_client -w` 检查流和数据报。 |
-| WS/WSS | 通过 `--wsPort 8801` 启用 `wss://127.0.0.1:8801/ws`。本地测试可设置 `WebSocket.tls = false` 使用 `ws://`。 | 使用仓库自带的 [JavaScript 测试客户端](../tests/integration/transport/WebSocketMoqClient.js)，联调脚本使用 Node.js 22。已验证 WS、WSS 各自与原生 QUIC 双向转发媒体、Datagram、Namespace、Fetch 和 BIDI。 |
+| WS/WSS | 通过 `--wsPort 8801` 启用 `wss://127.0.0.1:8801/ws`。本地测试可设置 `Transport.WebSocket.tls = false` 使用 `ws://`。 | 使用仓库自带的 [JavaScript 测试客户端](../tests/integration/transport/WebSocketMoqClient.js)，联调脚本使用 Node.js 22。已验证 WS、WSS 各自与原生 QUIC 双向转发媒体、Datagram、Namespace、Fetch 和 BIDI。 |
 
-WS 和 WSS 要求客户端声明 `xlink-moq22-wss-v1` 子协议。这是 xRelay 的 WebSocket 适配约定。每条 WebSocket 消息携带一个二进制封装，使用逻辑流 ID 承载控制和对象数据，并用独立消息表示 FIN 和重置。MoQ Datagram 也通过同一条可靠 TCP 连接以二进制消息传输。发送对象或 Datagram 前先完成 MOQT SETUP。WS/WSS 客户端需要实现这套映射，具体见 [二进制编解码实现](../src/quic_server/websocket/WebSocketCodec.cpp)。
+WS 和 WSS 要求客户端声明 `xlink-moq22-wss-v1` 子协议。这是 xRelay 的 WebSocket 适配约定。每条 WebSocket 消息携带一个二进制封装，使用逻辑流 ID 承载控制和对象数据，并用独立消息表示 FIN 和重置。MoQ Datagram 也通过同一条可靠 TCP 连接以二进制消息传输。发送对象或 Datagram 前先完成 MOQT SETUP。WS/WSS 客户端需要实现这套映射，具体见 [二进制编解码实现](../src/transport/websocket/WebSocketCodec.cpp)。
 
 使用 [aiomoqt 互通测试](../tests/interop/README.zh-CN.md) 验证原生 QUIC 和 WebTransport。
 
@@ -138,16 +138,23 @@ WS 和 WSS 要求客户端声明 `xlink-moq22-wss-v1` 子协议。这是 xRelay 
 
 | 分组 | 配置项 | 作用 |
 | --- | --- | --- |
-| QServer | listenAddress / listenPort | 原生 QUIC 和 WebTransport 共用的 UDP 监听地址、端口 |
-| QServer | certFile / certKey | TLS 证书和私钥路径 |
-| WebSocket | listenAddress / listenPort / path | TCP 监听地址、端口和 Upgrade 路径。端口为 `0` 时禁用 WS/WSS。示例绑定 `127.0.0.1`，路径为 `/ws`。 |
-| WebSocket | tls | `true`（示例默认值）启用 WSS 并使用 `QServer.certFile` 和 `QServer.certKey`，`false` 启用明文 WS。 |
-| WebSocket | allowedOrigins | 精确匹配的 HTTP Origin 列表，空列表允许任意 Origin。 |
-| Relay | relayId | 本机日志标识 |
-| Relay | logDir / logKeepTime / logMaxCount | 本地日志目录及清理策略 |
-| Relay | logRelayLevel / logXquicLevel | 日志级别 |
+| Relay | id | 本机日志标识 |
 | Relay | maxConnections / maxSessionResources | 连接数 / 每 Session 状态条目上限，默认均为 256 |
+| Transport | certFile / certKey | TLS 证书和私钥路径 |
+| Transport.Quic | listenAddress / listenPort | 原生 QUIC 和 WebTransport 共用的 UDP 监听地址、端口 |
+| Transport.Quic | threads | QUIC 工作线程数，0 为自动选择，最多 16 个 |
+| Transport.WebSocket | listenAddress / listenPort / path | TCP 监听地址、端口和 Upgrade 路径。端口为 `0` 时禁用 WS/WSS。默认绑定 `127.0.0.1`，默认路径为 `/ws`。 |
+| Transport.WebSocket | tls | `true`（示例默认值）启用 WSS 并使用 `Transport.certFile` 和 `Transport.certKey`，`false` 启用明文 WS。 |
+| Transport.WebSocket | allowedOrigins | 精确匹配的 HTTP Origin 列表，空列表允许任意 Origin。 |
+| Transport.WebSocket | threads | WS/WSS 服务线程数，0 为自动选择，最多 32 个 |
+| Transport.WebSocket | maxConnections | WS/WSS 接入上限，默认 1023。连接同时受 Relay 全局上限约束 |
+| Log | dir / keepDays / maxFiles | 日志目录、保留天数（≥ 0）和文件数上限（≥ 1）。`keepDays = 0` 关闭按天清理，文件数上限仍生效。 |
+| Log | relayLevel / xquicLevel | Relay 日志级别为 0–6，xquic 日志级别为 1–5。 |
 
-部署时请显式设置监听地址，并将网络访问限制在可信客户端范围内。启用浏览器接入时，请在 `WebSocket.allowedOrigins` 中列出可信 Origin。服务在启动时读取配置和 TLS 文件，更换证书和私钥后需要重启。
+未知配置项、类型错误或取值越界会导致启动失败，错误信息会标明配置项路径和行号。启动成功后，查看启动摘要即可确认命令行覆盖后的 `Relay.id`、监听地址和实际线程数。
+
+升级时请从示例重新生成配置，再填入原有值。必须提供 `Relay`、`Transport` 和 `Transport.Quic`，旧版顶层 `QServer` 配置无法启动。`Transport.WebSocket` 和 `Log` 可以省略。
+
+部署时请显式设置监听地址，并将网络访问限制在可信客户端范围内。启用浏览器接入时，请在 `Transport.WebSocket.allowedOrigins` 中列出可信 Origin。服务在启动时读取配置和 TLS 文件，更换证书和私钥后需要重启。
 
 使用容器运行服务请参阅 [Docker 指南](build-with-docker.md)。单元测试和 ASan 命令见 [Linux 构建与测试](Build.md#tests)。

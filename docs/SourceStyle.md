@@ -4,8 +4,8 @@ xRelay-owned C and C++ files under `src/` and `tests/` carry
 `// SPDX-License-Identifier: MIT`. The project's copyright and full MIT license
 text are in the root `LICENSE`.
 
-The Bwar/CJsonObject files in `src/util/json/` retain their upstream attribution,
-license, and provenance in `src/util/json/ORIGIN.md`. Dependencies under
+The Bwar/CJsonObject files in `third_party/json/` retain their upstream attribution,
+license, and provenance in `third_party/json/ORIGIN.md`. Dependencies under
 `third_party/` retain their own notices.
 
 ## Format baseline

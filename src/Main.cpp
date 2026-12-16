@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-#include "MoqLogger.h"
-#include "MoqRelay.h"
-#include "QServerDef.h"
-#include "QService.h"
 #include "RelayConfig.h"
-#include "quic_server/util/Logger.h"
+#include "relay/Relay.h"
+#include "transport/Transport.h"
+#include "transport/TransportLog.h"
+#include "transport/TransportTypes.h"
+#include "util/Logger.h"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -19,7 +19,7 @@
 
 static std::atomic<bool> running{false};
 
-void qsLogHandler(int level, const char* fmt, ...)
+void transportLogHandler(int level, const char* fmt, ...)
 {
     char buf[4096];
     va_list args;
@@ -47,6 +47,27 @@ void handleSignal(int signal)
     if (signal == SIGTERM || signal == SIGINT) {
         running.store(false);
     }
+}
+
+static void printStartupConfig(const RelayConfig& cfg)
+{
+    const auto& quic = cfg.transport_;
+    const auto& ws = quic.websocket;
+    const auto& log = cfg.log_;
+    std::cout << "[Relay] id=" << cfg.relayId_ << " maxConnections=" << cfg.maxConnections_ << " maxSessionResources=" << cfg.maxSessionResources_
+              << '\n';
+    if (quic.listenPort)
+        std::cout << "[QUIC] listen=" << quic.listenAddr << ':' << quic.listenPort << " threads=" << quic.quicThreads << '\n';
+    else
+        std::cout << "[QUIC] disabled\n";
+    if (ws.listenPort)
+        std::cout << "[WebSocket] listen=" << (ws.tls ? "wss://" : "ws://") << ws.listenAddr << ':' << ws.listenPort << ws.path
+                  << " threads=" << ws.serviceThreads << " maxConnections=" << ws.maxConnections << " allowedOrigins=" << ws.allowedOrigins.size()
+                  << '\n';
+    else
+        std::cout << "[WebSocket] disabled\n";
+    std::cout << "[Log] dir=" << log.dir << " keepDays=" << log.keepDays << " maxFiles=" << log.maxFiles << " relayLevel=" << log.relayLevel
+              << " xquicLevel=" << log.xquicLevel << std::endl;
 }
 
 int main(int argc, char* argv[])
@@ -86,29 +107,22 @@ int main(int argc, char* argv[])
 
     RelayConfig rconfig(configPath);
     if (!rconfig.parse()) {
-        char dir[PATH_MAX] = {0};
-        getcwd(dir, PATH_MAX);
-        std::string fullpath = configPath;
-        std::cerr << "parse config failed: " << fullpath << std::endl;
+        std::cerr << "Invalid configuration " << configPath << ": " << rconfig.error() << std::endl;
         return -1;
     }
 
     // Override configuration with command-line arguments.
     if (portArg.has_value()) {
-        rconfig.qconfig_.listenPort = *portArg;
-        std::cout << "Override port from CLI: " << *portArg << std::endl;
+        rconfig.transport_.listenPort = *portArg;
     }
     if (!relayIdArg.empty()) {
         rconfig.relayId_ = relayIdArg;
-        std::cout << "Override relayId from CLI: " << relayIdArg << std::endl;
     }
     if (wsPortArg.has_value()) {
-        rconfig.qconfig_.websocket.listenPort = *wsPortArg;
-        std::cout << "Override wsPort from CLI: " << rconfig.qconfig_.websocket.listenPort << std::endl;
+        rconfig.transport_.websocket.listenPort = *wsPortArg;
     }
     if (!ipArg.empty()) {
-        rconfig.qconfig_.listenAddr = ipArg;
-        std::cout << "Override ip from CLI: " << ipArg << std::endl;
+        rconfig.transport_.listenAddr = ipArg;
     }
 
     struct sigaction sa;
@@ -118,41 +132,50 @@ int main(int argc, char* argv[])
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
 
-    MoqLogger::instance().init(rconfig.logRelayLevel_, "", rconfig.logDir_);
-    qsSetLogger(qsLogHandler);
-    auto relay = std::make_shared<MoqRelay>(rconfig);
+    if (!Logger::instance().init(rconfig.log_.relayLevel, "", rconfig.log_.dir)) {
+        std::cerr << "Failed to initialize Log.dir: " << rconfig.log_.dir << std::endl;
+        return 1;
+    }
+    setTransportLogger(transportLogHandler);
+    auto& config = rconfig.transport_;
+    if (config.listenPort)
+        config.quicThreads = config.resolvedQuicThreads();
+    if (config.websocket.listenPort)
+        config.websocket.serviceThreads = config.websocket.resolvedThreads();
+    auto relay = std::make_shared<Relay>(rconfig);
 
-    QServiceConfig qconfig = rconfig.qconfig_;
-    qconfig.obs = relay.get();
-    qconfig.setLogLevel(rconfig.logXquicLevel_);
+    TransportConfig transportConfig = rconfig.transport_;
+    transportConfig.obs = relay.get();
+    transportConfig.setLogLevel(rconfig.log_.xquicLevel);
 
-    QService* service = QService::create(qconfig);
+    Transport* transport = Transport::create(transportConfig);
 
-    relay->setQservice(service);
-    if (!service->start()) {
-        std::cerr << "Failed to start QService" << std::endl;
+    relay->setTransport(transport);
+    if (!transport->start()) {
+        std::cerr << "Failed to start Transport" << std::endl;
         relay->stop();
-        relay->setQservice(nullptr);
-        delete service;
+        relay->setTransport(nullptr);
+        delete transport;
         return -1;
     }
 
+    printStartupConfig(rconfig);
     running.store(true);
     int cleanupCounter = 0;
     while (running) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         if (++cleanupCounter >= 60) {
             cleanupCounter = 0;
-            MoqLogger::instance().cleanupOldLogs(rconfig.logKeepTime_);
-            MoqLogger::instance().cleanupExcessLogs(rconfig.logMaxCount_);
+            Logger::instance().cleanupOldLogs(rconfig.log_.keepDays);
+            Logger::instance().cleanupExcessLogs(rconfig.log_.maxFiles);
         }
     }
 
     // Stop and join transport callbacks while Relay observers remain alive.
     // Engine teardown closes streams before notifying connection destruction.
     relay->stop();
-    relay->setQservice(nullptr);
-    delete service;
+    relay->setTransport(nullptr);
+    delete transport;
 
     relay.reset();
     return 0;

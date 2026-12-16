@@ -77,16 +77,19 @@ def run_mode(args, report, secure, cert, key, environment):
     directory.mkdir()
     udp_port, tcp_port = port(socket.SOCK_DGRAM), port(socket.SOCK_STREAM)
     conf = directory / "relay.conf"
-    conf.write_text('''QServer = {
-  listenAddress = "127.0.0.1"; listenPort = %d; quicThreads = 2;
+    conf.write_text('''Relay = { id = "transport-integration"; };
+Transport = {
   certFile = %s; certKey = %s;
+  Quic = {
+    listenAddress = "127.0.0.1"; listenPort = %d; threads = 2;
+  };
+  WebSocket = {
+    listenAddress = "127.0.0.1"; listenPort = %d; threads = 2;
+    tls = %s; path = "/moq";
+  };
 };
-WebSocket = {
-  listenAddress = "127.0.0.1"; listenPort = %d; serviceThreads = 2;
-  tls = %s; path = "/moq";
-};
-Relay = { relayId = "transport-integration"; logDir = %s; logRelayLevel = 2; };
-''' % (udp_port, json.dumps(str(cert)), json.dumps(str(key)), tcp_port,
+Log = { dir = %s; relayLevel = 2; };
+''' % (json.dumps(str(cert)), json.dumps(str(key)), udp_port, tcp_port,
        "true" if secure else "false", json.dumps(str(directory / "logs"))))
     (directory / "logs").mkdir()
     outcome = {"mode": mode, "udpPort": udp_port, "tcpPort": tcp_port, "runs": []}
@@ -100,7 +103,7 @@ Relay = { relayId = "transport-integration"; logDir = %s; logRelayLevel = 2; };
                 native_log = directory / (name + ".native.log")
                 websocket = {"transport": "websocket", "url": "%s://127.0.0.1:%d/moq" % (mode, tcp_port)}
                 quic = {"transport": "quic", "url": "quic://127.0.0.1:%d" % udp_port,
-                        "nativeCommand": [str(args.build_dir / "src/quic_server/native_moq_client"),
+                        "nativeCommand": [str(args.build_dir / "src/transport/native_moq_client"),
                                           "127.0.0.1", str(udp_port), "localhost"],
                         "nativeLog": str(native_log)}
                 config = {"namespacePrefix": ["integration", "transport", name],
@@ -141,7 +144,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build")
     args = parser.parse_args()
     args.build_dir = args.build_dir.resolve()
-    for executable in (args.build_dir / "relay", args.build_dir / "src/quic_server/native_moq_client"):
+    for executable in (args.build_dir / "relay", args.build_dir / "src/transport/native_moq_client"):
         if not executable.is_file():
             parser.error("build the required executable first: " + str(executable))
     report = args.report_dir.resolve() if args.report_dir else Path(tempfile.mkdtemp(prefix="relay-transport-integration-"))

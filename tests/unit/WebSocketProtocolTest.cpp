@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-#include "quic_server/reactor/Reactor.h"
-#include "quic_server/websocket/WebSocketCodec.h"
-#include "quic_server/websocket/WebSocketConnection.h"
+#include "transport/reactor/Reactor.h"
+#include "transport/websocket/WebSocketCodec.h"
+#include "transport/websocket/WebSocketConnection.h"
 #include <cerrno>
 #include <chrono>
 #include <functional>
@@ -314,8 +314,6 @@ TEST_F(WebSocketProtocol, PendingCancellationDoesNotConsumeWireId)
     sync([&] { EXPECT_EQ(sent.size(), 1u); });
 }
 
-
-
 TEST_F(WebSocketProtocol, EmptyOpenIsCommittedAndUniRejectsPeerData)
 {
     StreamId id = 0;
@@ -480,10 +478,6 @@ TEST_F(WebSocketProtocol, RepeatedLocalEmptyFinPreservesQueuedBytes)
         EXPECT_EQ(discarded, (std::vector<uint64_t>{3}));
     });
 }
-
-
-
-
 
 TEST_F(WebSocketProtocol, LocalResetStaysAfterCommittedOpen)
 {

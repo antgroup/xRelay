@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Public-xquic MoQ draft-22 end-to-end test. Payloads are synthetic, not encoded media.
-#include "MoqMessage.h"
-#include "MoqUtil.h"
-#include "MoqWire.h"
-#include "QServerDef.h"
+#include "protocol/MoqCodec.h"
+#include "transport/TransportTypes.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
@@ -13,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <poll.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 #include <xquic/xqc_webtransport.h>
@@ -72,7 +71,13 @@ struct Client
     bool fetchReset = false;
     std::vector<uint64_t> fetchRequests, fetchCancels, fetchOks;
     std::vector<std::vector<uint8_t>> completedFetches;
-    std::vector<PublishDone> done;
+    struct Done
+    {
+        uint64_t requestId;
+        uint64_t streamCount;
+        PublishDoneStatusCode statusCode;
+    };
+    std::vector<Done> done;
     std::map<uint64_t, std::vector<uint64_t>> objects;
     bool datagramReceived = false;
     std::array<bool, 3> ready{};
@@ -194,11 +199,7 @@ struct Client
             }
             else if (lifecycle && frame.type == Type::PUBLISH_DONE) {
                 const auto& wire = std::get<moq::PublishDone>(frame.body);
-                PublishDone reply{};
-                reply.requestId = *stream->requestId;
-                reply.streamCount = wire.streamCount;
-                reply.statusCode = static_cast<PublishDoneStatusCode>(wire.status);
-                done.push_back(reply);
+                done.push_back({*stream->requestId, wire.streamCount, static_cast<PublishDoneStatusCode>(wire.status)});
             }
             else if ((publisher && frame.type == Type::REQUEST_OK) || (!publisher && frame.type == Type::SUBSCRIBE_OK)) {
                 const auto track = *stream->requestId / 2;
@@ -246,12 +247,12 @@ struct Client
             return;
         }
         offset += typeSize;
-        if (!MoqUtil::isValidSubgroupType(type)) {
+        if (!moq::isValidSubgroupType(type)) {
             fail("unexpected media stream type");
             return;
         }
-        MoqMsgParser mediaParser;
-        auto options = MoqUtil::getSubgroupOptions(static_cast<StreamType>(type));
+        moq::SubgroupDecoder mediaParser;
+        auto options = moq::getSubgroupOptions(static_cast<StreamType>(type));
         ErrorCode code = ErrorCode::NO_ERROR;
         SubgroupHeader header{};
         int count = mediaParser.parseSubgroupHeader(bytes.data() + offset, bytes.size() - offset, header, options, code);
@@ -736,8 +737,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     if (!wait("early subscriber ready", [&] { return early.ready[0]; }))
         return false;
 
-    SubgroupHeader header{static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(SubgroupIDFormat::FirstObject, false, false)), TrackAlias(1), 0, 0,
-                          128};
+    SubgroupHeader header{static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::FirstObject, false, false)), TrackAlias(1), 0, 0, 128};
     uint8_t buf[128];
     auto open = [&] {
         auto* stream = publisher.openStream(false);
@@ -769,7 +769,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     };
     // Wait for the complete first forwarded object before admitting the late subscriber.
     SubgroupHeader explicitHeader = header;
-    explicitHeader.type = static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(SubgroupIDFormat::Present, false, false));
+    explicitHeader.type = static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::Present, false, false));
     explicitHeader.trackAlias = TrackAlias(early.aliases[0]);
     explicitHeader.subGroupId = 11;
     size_t prefix = moq::encodeSubgroup(buf, sizeof(buf), explicitHeader);
@@ -946,8 +946,8 @@ int main(int argc, char** argv)
             sendStart = nextSend = nowUs();
             for (size_t track = 0; track < 3; ++track) {
                 media[track] = publisher.openStream(false);
-                headers[track] = {static_cast<uint64_t>(MoqUtil::getSubgroupStreamType(SubgroupIDFormat::Present, false, false)),
-                                  TrackAlias(track + 1), 0, 0, 128};
+                headers[track] = {static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::Present, false, false)), TrackAlias(track + 1),
+                                  0, 0, 128};
                 uint8_t buffer[128];
                 int length = moq::encodeSubgroup(buffer, sizeof(buffer), headers[track]);
                 media[track]->outgoing.insert(media[track]->outgoing.end(), buffer, buffer + length);

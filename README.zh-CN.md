@@ -21,7 +21,7 @@ xRelay 支持 MoQ Transport draft-22 的部分语义。独立客户端 aiomoqt �
 
 ## 整体架构
 
-传输线程解析 MoQ 信令和媒体对象，QService 将事件交给应用 Reactor。xRelay 在应用 Reactor 上维护 Track 的发布订阅关系，并将对象转发给下游 Session。
+传输线程解析 MoQ 信令和媒体对象，Transport 将事件交给应用 Reactor。xRelay 在应用 Reactor 上维护 Track 的发布订阅关系，并将对象转发给下游 Session。
 
 ![xRelay 整体架构，展示信令和媒体数据在传输线程与 MoQ 层之间的收发路径](docs/xrelay-architecture.drawio.png)
 

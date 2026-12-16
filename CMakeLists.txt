@@ -41,16 +41,9 @@ INCLUDE_DIRECTORIES(
     ${XQUIC_SOURCE_DIR}/include/xquic
     ${PROJECT_SOURCE_DIR}/third_party/spdlog/include
     ${PROJECT_SOURCE_DIR}/third_party/boringssl/include
-    ${PROJECT_SOURCE_DIR}/src/quic_server/
-    ${PROJECT_SOURCE_DIR}/src/quic_server/reactor/
-    ${PROJECT_SOURCE_DIR}/src/common/
     ${PROJECT_SOURCE_DIR}/src
 
-    ${PROJECT_SOURCE_DIR}/src/util/config
-    ${PROJECT_SOURCE_DIR}/src/util/json
-    ${PROJECT_SOURCE_DIR}/src/util/moq
-    ${PROJECT_SOURCE_DIR}/src/util/taskRunner
-    ${PROJECT_SOURCE_DIR}/src/util/logger
+    ${PROJECT_SOURCE_DIR}/third_party/json
 )
 LINK_DIRECTORIES(
     ${PROJECT_SOURCE_DIR}/third_party/boringssl/build
@@ -78,32 +71,32 @@ if(EXISTS ${XQUIC_CMAKE_CACHE})
 endif()
 # Regenerate Version.c on every build to keep the Git SHA and build time current.
 add_custom_target(generate_version ALL
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/version.sh
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/version.sh "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.c"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMENT "Generating Version.c from release and source metadata"
-    BYPRODUCTS ${PROJECT_SOURCE_DIR}/src/Version.c
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.c
 )
 
 set(MOQ_SOURCES
-    ${PROJECT_SOURCE_DIR}/src/MoqRelay.cpp
-    ${PROJECT_SOURCE_DIR}/src/MoqNamespace.cpp
-    ${PROJECT_SOURCE_DIR}/src/MoqSession.cpp
-    ${PROJECT_SOURCE_DIR}/src/MoqSessionRequest.cpp
-    ${PROJECT_SOURCE_DIR}/src/biz/MoqBizParser.cpp
-    ${PROJECT_SOURCE_DIR}/src/biz/MoqBizChannel.cpp
-    ${PROJECT_SOURCE_DIR}/src/biz/MoqBizSession.cpp
-    ${PROJECT_SOURCE_DIR}/src/biz/MoqBizTrack.cpp
-    ${PROJECT_SOURCE_DIR}/src/MoqTrack.cpp
-    ${PROJECT_SOURCE_DIR}/src/MoqTrackFetch.cpp
-    ${PROJECT_SOURCE_DIR}/src/biz/MoqTrackNameUtil.cpp
-    ${PROJECT_SOURCE_DIR}/src/util/config/RelayConfig.cpp
-    ${PROJECT_SOURCE_DIR}/src/Version.c
-    ${PROJECT_SOURCE_DIR}/src/util/json/cJSON.c
-    ${PROJECT_SOURCE_DIR}/src/util/json/CJsonObject.cpp
-    ${PROJECT_SOURCE_DIR}/src/util/taskRunner/TaskRunner.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/Relay.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/NamespaceManager.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/Session.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/RequestManager.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/biz/BizCodec.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/biz/BizChannel.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/biz/BizSession.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/biz/BizTrack.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/Track.cpp
+    ${PROJECT_SOURCE_DIR}/src/relay/biz/BizTrackNameUtil.cpp
+    ${PROJECT_SOURCE_DIR}/src/RelayConfig.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.c
+    ${PROJECT_SOURCE_DIR}/third_party/json/cJSON.c
+    ${PROJECT_SOURCE_DIR}/third_party/json/CJsonObject.cpp
+    ${PROJECT_SOURCE_DIR}/src/util/TaskRunner.cpp
 )
 
-add_subdirectory(src/quic_server)
+add_subdirectory(src/transport)
 
 
 add_executable(relay ${MOQ_SOURCES} ${PROJECT_SOURCE_DIR}/src/Main.cpp)
@@ -125,11 +118,12 @@ if(BUILD_TESTING)
     add_subdirectory(third_party/gtest ${CMAKE_BINARY_DIR}/lifecycle_gtest EXCLUDE_FROM_ALL)
     add_executable(relay_lifecycle_tests EXCLUDE_FROM_ALL
         ${MOQ_SOURCES}
+        ${PROJECT_SOURCE_DIR}/tests/unit/RelayConfigTest.cpp
         ${PROJECT_SOURCE_DIR}/tests/unit/StandaloneRelayTest.cpp
         ${PROJECT_SOURCE_DIR}/tests/unit/ReactorTimerTest.cpp
         ${PROJECT_SOURCE_DIR}/tests/unit/WebSocketTransportTest.cpp
         ${PROJECT_SOURCE_DIR}/tests/unit/WebSocketProtocolTest.cpp
-        ${PROJECT_SOURCE_DIR}/tests/unit/QServiceQueueTest.cpp
+        ${PROJECT_SOURCE_DIR}/tests/unit/TransportQueueTest.cpp
         ${PROJECT_SOURCE_DIR}/tests/unit/WebSocketSmpTest.cpp
     )
     add_dependencies(relay_lifecycle_tests generate_version)

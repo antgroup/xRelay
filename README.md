@@ -21,7 +21,7 @@ xRelay implements a subset of MoQ Transport draft-22. The independent aiomoqt cl
 
 ## Architecture
 
-Transport workers decode MoQ control messages and media objects. QService delivers these events to the application Reactor, where xRelay matches publications with subscribers and forwards objects to downstream sessions.
+Transport workers decode MoQ control messages and media objects. Transport delivers these events to the application Reactor, where xRelay matches publications with subscribers and forwards objects to downstream sessions.
 
 ![xRelay architecture showing how signaling and media move between transport workers and the MoQ relay](docs/xrelay-architecture.drawio.png)
 

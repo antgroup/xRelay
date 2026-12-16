@@ -134,16 +134,16 @@ The table uses the sample UDP port and WebSocket path, with TCP port `8801` as a
 
 | Access path | Endpoint and startup configuration | Recommended test client and verified scope |
 | --- | --- | --- |
-| Native QUIC | `moqt://<host>:8800` over UDP, ALPN `moqt-22`. Set `QServer.listenAddress` and `QServer.listenPort`, or use `--ip` and `--port`. | Use `stress_pubsub_client` to verify sequence numbers and payloads for audio, video and data objects. |
+| Native QUIC | `moqt://<host>:8800` over UDP, ALPN `moqt-22`. Set `Transport.Quic.listenAddress` and `Transport.Quic.listenPort`, or use `--ip` and `--port`. | Use `stress_pubsub_client` to verify sequence numbers and payloads for audio, video and data objects. |
 | WebTransport | `https://<host>:8800/moq` with HTTP/3 extended CONNECT over `h3`. Shares the UDP listener and TLS configuration with native QUIC. `/moq` is the path used by the smoke client. | Offer `"moqt-22"` in `WT-Available-Protocols` during CONNECT. Run `stress_pubsub_client -w` to check streams and datagrams. |
-| WS/WSS | Enable the listener with `--wsPort 8801` for `wss://127.0.0.1:8801/ws`. Set `WebSocket.tls = false` to use `ws://` in local tests. | Use the bundled [JavaScript test client](../tests/integration/transport/WebSocketMoqClient.js) with Node.js 22 in the integration runner. Both directions between native QUIC and each of WS and WSS have been tested for media, datagrams, Namespace, Fetch and BIDI. |
+| WS/WSS | Enable the listener with `--wsPort 8801` for `wss://127.0.0.1:8801/ws`. Set `Transport.WebSocket.tls = false` to use `ws://` in local tests. | Use the bundled [JavaScript test client](../tests/integration/transport/WebSocketMoqClient.js) with Node.js 22 in the integration runner. Both directions between native QUIC and each of WS and WSS have been tested for media, datagrams, Namespace, Fetch and BIDI. |
 
 WS and WSS require the `xlink-moq22-wss-v1` WebSocket subprotocol. This
 xRelay adapter carries one binary envelope per WebSocket message. It uses
 logical stream IDs for control and object data, with explicit FIN and reset
 messages. MoQ datagrams are carried as binary messages over the same reliable
 TCP connection. Complete MOQT SETUP before sending objects or datagrams. A
-client must implement this mapping to use WS/WSS. See the [wire codec](../src/quic_server/websocket/WebSocketCodec.cpp).
+client must implement this mapping to use WS/WSS. See the [wire codec](../src/transport/websocket/WebSocketCodec.cpp).
 
 Run the [aiomoqt interop tests](../tests/interop/README.md) over native QUIC and WebTransport.
 
@@ -164,18 +164,25 @@ Example: [etc/relay_example.cfg](../etc/relay_example.cfg).
 
 | Section | Setting | Purpose |
 | --- | --- | --- |
-| QServer | listenAddress / listenPort | Shared UDP address and port for native QUIC and WebTransport |
-| QServer | certFile / certKey | TLS certificate and private key paths |
-| WebSocket | listenAddress / listenPort / path | TCP listen address, port and upgrade path. Port `0` disables WS/WSS. The sample binds to `127.0.0.1` and uses path `/ws`. |
-| WebSocket | tls | `true` (the sample default) selects WSS using `QServer.certFile` and `QServer.certKey`. `false` selects plain WS. |
-| WebSocket | allowedOrigins | Exact list of allowed HTTP Origins. An empty list allows any Origin. |
-| Relay | relayId | Local log identifier |
-| Relay | logDir / logKeepTime / logMaxCount | Local log directory and retention policy |
-| Relay | logRelayLevel / logXquicLevel | Log levels |
+| Relay | id | Local log identifier |
 | Relay | maxConnections / maxSessionResources | Connection limit / state-entry limit per Session; both default to 256 |
+| Transport | certFile / certKey | TLS certificate and private key paths |
+| Transport.Quic | listenAddress / listenPort | Shared UDP address and port for native QUIC and WebTransport |
+| Transport.Quic | threads | QUIC workers. Set 0 for automatic selection, up to 16. |
+| Transport.WebSocket | listenAddress / listenPort / path | TCP listen address, port and upgrade path. Port `0` disables WS/WSS. The default bind address is `127.0.0.1` and the default path is `/ws`. |
+| Transport.WebSocket | tls | `true` (the sample default) selects WSS using `Transport.certFile` and `Transport.certKey`. `false` selects plain WS. |
+| Transport.WebSocket | allowedOrigins | Exact list of allowed HTTP Origins. An empty list allows any Origin. |
+| Transport.WebSocket | threads | WS/WSS threads. Set 0 for automatic selection, up to 32. |
+| Transport.WebSocket | maxConnections | WS/WSS connection limit, default 1023. The global Relay limit also applies. |
+| Log | dir / keepDays / maxFiles | Log directory, retention in days (≥ 0) and file limit (≥ 1). Setting `keepDays = 0` disables age-based cleanup. The file limit still applies. |
+| Log | relayLevel / xquicLevel | Relay accepts levels 0–6 and xquic accepts 1–5. |
+
+Unknown settings, incorrect types and out-of-range values stop startup. The error identifies the setting and line number. After startup, check the summary for the effective `Relay.id`, listener addresses and thread counts after command-line overrides.
+
+When upgrading, copy your settings into the new example. The relay requires `Relay`, `Transport` and `Transport.Quic`. Configurations using the old top-level `QServer` section will fail to start. `Transport.WebSocket` and `Log` are optional.
 
 Set listener addresses explicitly for deployment and restrict network access to
-trusted clients. Set `WebSocket.allowedOrigins` to the exact trusted origins when
+trusted clients. Set `Transport.WebSocket.allowedOrigins` to the exact trusted origins when
 enabling browser access. Configuration and TLS files are read at startup. Restart
 the relay after replacing the certificate and key.
 

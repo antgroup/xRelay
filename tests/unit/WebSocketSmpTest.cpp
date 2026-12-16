@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
-#include "MoqMessage.h"
-#include "MoqWire.h"
 #include "TestCertificate.h"
-#include "quic_server/QService.h"
-#include "quic_server/util/Util.h"
-#include "quic_server/websocket/WebSocketServer.h"
+#include "protocol/MoqCodec.h"
+#include "transport/Transport.h"
+#include "transport/websocket/WebSocketServer.h"
+#include "util/Util.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
@@ -65,7 +64,7 @@ struct Client
         unsigned char nonce[16];
         if (RAND_bytes(nonce, sizeof(nonce)) != 1)
             return false;
-        const std::string request = "GET /moq HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        const std::string request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                                     "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " +
                                     Util::base64Encode(nonce, sizeof(nonce), false) + "\r\nSec-WebSocket-Protocol: xlink-moq22-wss-v1\r\n\r\n";
         if (write(request.data(), request.size()) != static_cast<ssize_t>(request.size()))
@@ -127,7 +126,7 @@ protected:
     void start()
     {
         WebSocketServer::Observer obs;
-        obs.onCreate = [this](MConnection& conn) {
+        obs.onCreate = [this](Connection& conn) {
             std::lock_guard<std::mutex> lock(mutex);
             peers.emplace(conn.getConnId(), std::this_thread::get_id());
             changed.notify_all();
@@ -146,14 +145,14 @@ protected:
 
 TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackReturns)
 {
-    struct BlockingSetup : QServiceObserver, QConnectionObserver, std::enable_shared_from_this<BlockingSetup>
+    struct BlockingSetup : TransportObserver, ConnectionObserver, std::enable_shared_from_this<BlockingSetup>
     {
         std::promise<void> entered, release;
         size_t moqStreamLimit() const override
         {
             return 16;
         }
-        std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t, ConnectionType) override
+        std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t, ConnectionType) override
         {
             return weak_from_this();
         }
@@ -175,10 +174,10 @@ TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackR
     ASSERT_LT(setupMessage.size(), 126u);
     config.maxMessageBytes = std::max<size_t>(10, setupMessage.size());
     config.maxPendingBytes = config.maxMessageBytes;
-    QServiceConfig serviceConfig;
+    TransportConfig serviceConfig;
     serviceConfig.websocket = config;
     serviceConfig.obs = observer.get();
-    std::unique_ptr<QService> service(QService::create(serviceConfig));
+    std::unique_ptr<Transport> service(Transport::create(serviceConfig));
     ASSERT_TRUE(service->start());
     Client client;
     ASSERT_TRUE(client.connect(config.listenPort));
@@ -202,12 +201,12 @@ TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackR
 
 TEST_F(WebSocketSmpTest, OpenReturnsReservedIdsAndReportsAnOwnerRejection)
 {
-    struct Observer : QServiceObserver, QConnectionObserver, std::enable_shared_from_this<Observer>
+    struct Observer : TransportObserver, ConnectionObserver, std::enable_shared_from_this<Observer>
     {
         std::promise<uint64_t> connected;
         std::promise<StreamId> rejected;
         bool reported = false;
-        std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
+        std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
         {
             connected.set_value(id);
             return weak_from_this();
@@ -226,10 +225,10 @@ TEST_F(WebSocketSmpTest, OpenReturnsReservedIdsAndReportsAnOwnerRejection)
     auto rejected = observer->rejected.get_future();
     config.maxStreams = 1;
     config.maxMessageBytes = 128;
-    QServiceConfig serviceConfig;
+    TransportConfig serviceConfig;
     serviceConfig.websocket = config;
     serviceConfig.obs = observer.get();
-    std::unique_ptr<QService> service(QService::create(serviceConfig));
+    std::unique_ptr<Transport> service(Transport::create(serviceConfig));
     ASSERT_TRUE(service->start());
     Client client;
     ASSERT_TRUE(client.connect(config.listenPort));
@@ -269,11 +268,11 @@ TEST_F(WebSocketSmpTest, CertificateReplacementPreservesLiveConnections)
     ASSERT_TRUE(first.generate(1));
     ASSERT_TRUE(second.generate(2));
     config.tls = true;
-    QServiceConfig serviceConfig;
+    TransportConfig serviceConfig;
     serviceConfig.websocket = config;
     serviceConfig.certFile = first.certPath;
     serviceConfig.certKeyFile = first.keyPath;
-    std::unique_ptr<QService> service(QService::create(serviceConfig));
+    std::unique_ptr<Transport> service(Transport::create(serviceConfig));
     ASSERT_TRUE(service->start());
     std::vector<std::unique_ptr<Client>> clients;
     for (int i = 0; i < 8; ++i) {
@@ -314,14 +313,14 @@ TEST_F(WebSocketSmpTest, CertificateUpdateStopsBeforeWssWhenTheQuicShardFails)
     ASSERT_TRUE(first.generate(1));
     ASSERT_TRUE(second.generate(2));
     config.tls = true;
-    QServiceConfig serviceConfig;
+    TransportConfig serviceConfig;
     serviceConfig.listenAddr = config.listenAddr;
     serviceConfig.listenPort = config.listenPort;
     serviceConfig.quicThreads = 2;
     serviceConfig.websocket = config;
     serviceConfig.certFile = first.certPath;
     serviceConfig.certKeyFile = first.keyPath;
-    std::unique_ptr<QService> service(QService::create(serviceConfig));
+    std::unique_ptr<Transport> service(Transport::create(serviceConfig));
     ASSERT_TRUE(service->start());
 
     // Force the write to fail without changing the certificate already loaded by WSS.

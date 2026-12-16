@@ -5,10 +5,8 @@
 #include <cstdint>
 #include <vector>
 
-#include "src/MoqMessage.h"
-#include "src/MoqStream.h"
-#include "src/MoqWire.h"
-#include "src/util/moq/MoqUtil.h"
+#include "protocol/MoqCodec.h"
+#include "protocol/MoqStream.h"
 
 namespace {
 
@@ -30,11 +28,11 @@ void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, i
     ASSERT_GT(typeLength, 0);
     EXPECT_EQ(expected.type, wireType);
 
-    MoqMsgParser parser;
+    moq::SubgroupDecoder parser;
     SubgroupHeader actual{};
     actual.subGroupId = 99;
     ErrorCode code = ErrorCode::NO_ERROR;
-    const auto options = MoqUtil::getSubgroupOptions(type);
+    const auto options = moq::getSubgroupOptions(type);
     const int processed = parser.parseSubgroupHeader(encoded.data() + typeLength, length - typeLength, actual, options, code);
 
     EXPECT_EQ(length - typeLength, processed);
@@ -136,7 +134,7 @@ TEST(MediaObjectCodecTest, FirstObjectSubgroupIdIsResolvedBeforeCallbacks)
     encoded[length++] = 0xAB;
 
     CapturingMediaCallback callback;
-    // MConnection consumes the stream type before handing the rest to the media parser.
+    // Connection consumes the stream type before handing the rest to the media parser.
     MoqMediaStream stream(1, subgroup.type, &callback, "[test]");
     ASSERT_EQ(encoded[0], subgroup.type);
     EXPECT_EQ(ErrorCode::NO_ERROR, stream.process(encoded.data() + 1, length - 1, 1));

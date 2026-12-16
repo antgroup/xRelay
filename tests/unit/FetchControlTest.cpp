@@ -5,26 +5,26 @@
 #include <type_traits>
 #include <utility>
 
-#include "src/MoqSession.h"
-#include "src/MoqTrack.h"
+#include "relay/Session.h"
+#include "relay/Track.h"
 
 namespace {
 
-using SendFetchSignature = std::optional<uint64_t> (MoqSession::*)(Fetch, std::weak_ptr<Track>);
-using SendFetchOkSignature = bool (MoqSession::*)(const FetchOk&);
-using AddFetcherSignature = bool (Track::*)(MoqSession*, const Fetch&);
-using SetFetchPublisherSignature = void (Track::*)(MoqSession*);
-using NotifyFetchOkSignature = bool (Track::*)(MoqSession*, const FetchOk&);
+using SendFetchSignature = std::optional<uint64_t> (Session::*)(Fetch, std::weak_ptr<Track>);
+using SendFetchOkSignature = bool (Session::*)(const FetchOk&);
+using AddFetcherSignature = bool (Track::*)(Session*, const Fetch&);
+using SetFetchPublisherSignature = void (Track::*)(Session*);
+using NotifyFetchOkSignature = bool (Track::*)(Session*, const FetchOk&);
 using RemoveFetchersSignature = size_t (Track::*)(const FetcherFilter&, const FetcherRemoveEvent&);
-using FetchContextsSignature = const std::map<uint64_t, MoqSession::FetchContext>& (MoqSession::*)() const;
+using FetchContextsSignature = const std::map<uint64_t, Session::FetchContext>& (Session::*)() const;
 
-static_assert(std::is_same_v<decltype(&MoqSession::sendFetch), SendFetchSignature>);
-static_assert(std::is_same_v<decltype(&MoqSession::sendFetchOk), SendFetchOkSignature>);
+static_assert(std::is_same_v<decltype(&Session::sendFetch), SendFetchSignature>);
+static_assert(std::is_same_v<decltype(&Session::sendFetchOk), SendFetchOkSignature>);
 static_assert(std::is_same_v<decltype(&Track::addFetcher), AddFetcherSignature>);
 static_assert(std::is_same_v<decltype(&Track::setFetchPublisher), SetFetchPublisherSignature>);
 static_assert(std::is_same_v<decltype(&Track::notifyFetchOk), NotifyFetchOkSignature>);
 static_assert(std::is_same_v<decltype(&Track::removeFetchers), RemoveFetchersSignature>);
-static_assert(std::is_same_v<decltype(&MoqSession::fetchContexts), FetchContextsSignature>);
+static_assert(std::is_same_v<decltype(&Session::fetchContexts), FetchContextsSignature>);
 
 template <typename T, typename = void>
 struct HasSendFetch : std::false_type
@@ -191,14 +191,14 @@ TEST(FetchControlTest, PublisherLargestLocationIsMonotonic)
 
 TEST(FetchControlTest, SupportsMultipleRangesWithSessionLocalRequestIds)
 {
-    MoqSession::Requests firstSessionRequests;
-    MoqSession::Requests secondSessionRequests;
+    RequestManager firstSessionRequests;
+    RequestManager secondSessionRequests;
     const Fetch firstFetch = makeFetch(2, 10);
     const Fetch secondFetch = makeFetch(4, 20);
 
-    EXPECT_TRUE(firstSessionRequests.addPending(2, MoqSession::FetchRequestContext{firstFetch}) == MoqSession::Requests::AddResult::Added);
-    EXPECT_TRUE(firstSessionRequests.addPending(4, MoqSession::FetchRequestContext{secondFetch}) == MoqSession::Requests::AddResult::Added);
-    EXPECT_TRUE(secondSessionRequests.addPending(2, MoqSession::FetchRequestContext{firstFetch}) == MoqSession::Requests::AddResult::Added);
+    EXPECT_TRUE(firstSessionRequests.addPending(2, RequestManager::FetchRequestContext{firstFetch}) == RequestManager::AddResult::Added);
+    EXPECT_TRUE(firstSessionRequests.addPending(4, RequestManager::FetchRequestContext{secondFetch}) == RequestManager::AddResult::Added);
+    EXPECT_TRUE(secondSessionRequests.addPending(2, RequestManager::FetchRequestContext{firstFetch}) == RequestManager::AddResult::Added);
 
     const auto first = firstSessionRequests.take(2);
     const auto second = firstSessionRequests.take(4);
@@ -206,15 +206,15 @@ TEST(FetchControlTest, SupportsMultipleRangesWithSessionLocalRequestIds)
     EXPECT_TRUE(first.has_value());
     EXPECT_TRUE(second.has_value());
     EXPECT_TRUE(sameRequestIdInSecondSession.has_value());
-    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(first->context).fetch.range.startLocation.group == 10);
-    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(second->context).fetch.range.startLocation.group == 20);
-    EXPECT_TRUE(std::get<MoqSession::FetchRequestContext>(sameRequestIdInSecondSession->context).fetch.range.startLocation.group == 10);
+    EXPECT_TRUE(std::get<RequestManager::FetchRequestContext>(first->context).fetch.range.startLocation.group == 10);
+    EXPECT_TRUE(std::get<RequestManager::FetchRequestContext>(second->context).fetch.range.startLocation.group == 20);
+    EXPECT_TRUE(std::get<RequestManager::FetchRequestContext>(sameRequestIdInSecondSession->context).fetch.range.startLocation.group == 10);
 }
 
 TEST(FetchControlTest, FetcherFilterMatchesBothEndpoints)
 {
-    auto* fetcherSession = reinterpret_cast<MoqSession*>(0x1);
-    auto* publisherSession = reinterpret_cast<MoqSession*>(0x2);
+    auto* fetcherSession = reinterpret_cast<Session*>(0x1);
+    auto* publisherSession = reinterpret_cast<Session*>(0x2);
     TrackFetcher fetcher;
     fetcher.fetcherSession = fetcherSession;
     fetcher.fetcherRequestId = 10;
