@@ -148,8 +148,16 @@ WS 和 WSS 要求客户端声明 `xlink-moq22-wss-v1` 子协议。这是 xRelay 
 | Transport.WebSocket | allowedOrigins | 精确匹配的 HTTP Origin 列表，空列表允许任意 Origin。 |
 | Transport.WebSocket | threads | WS/WSS 服务线程数，0 为自动选择，最多 32 个 |
 | Transport.WebSocket | maxConnections | WS/WSS 接入上限，默认 1023。连接同时受 Relay 全局上限约束 |
+| Transport.WebSocket | maxMessageBytes | 单条完整 WebSocket 消息的大小上限，含封装头。默认 1 MiB，最小 10 字节。 |
+| Transport.WebSocket | maxPendingBytes | 每条连接的待处理字节数上限，发送和接收分别计数。默认 2 MiB，不能小于 `maxMessageBytes`。 |
+| Transport.WebSocket | maxPendingMessages | 每条连接每个方向的待处理消息数上限，包含空消息。默认 128，最小 2。 |
+| Transport.WebSocket | maxStreams | 每条连接的并发流上限，本端与对端创建的流合计。默认 256，最小 1。 |
+| Transport.WebSocket | maxStreamPendingBytes | 每条流每个方向的待处理字节数上限。默认 256 KiB，最小 1 字节。 |
+| Transport.WebSocket | timeoutSecs | 握手、消息接收不完整或写入停滞时的超时时间。默认 30 秒，范围 1–3600 秒。 |
 | Log | dir / keepDays / maxFiles | 日志目录、保留天数（≥ 0）和文件数上限（≥ 1）。`keepDays = 0` 关闭按天清理，文件数上限仍生效。 |
 | Log | relayLevel / xquicLevel | Relay 日志级别为 0–6，xquic 日志级别为 1–5。 |
+
+字节数限制请填写以字节为单位的整数，例如 1 MiB 填 `1048576`。
 
 未知配置项、类型错误或取值越界会导致启动失败，错误信息会标明配置项路径和行号。启动成功后，查看启动摘要即可确认命令行覆盖后的 `Relay.id`、监听地址和实际线程数。
 

@@ -174,8 +174,16 @@ Example: [etc/relay_example.cfg](../etc/relay_example.cfg).
 | Transport.WebSocket | allowedOrigins | Exact list of allowed HTTP Origins. An empty list allows any Origin. |
 | Transport.WebSocket | threads | WS/WSS threads. Set 0 for automatic selection, up to 32. |
 | Transport.WebSocket | maxConnections | WS/WSS connection limit, default 1023. The global Relay limit also applies. |
+| Transport.WebSocket | maxMessageBytes | Maximum size of one complete WebSocket message, including the envelope. Default 1 MiB, minimum 10 bytes. |
+| Transport.WebSocket | maxPendingBytes | Pending bytes per connection, counted separately for send and receive. Default 2 MiB. Must be at least `maxMessageBytes`. |
+| Transport.WebSocket | maxPendingMessages | Pending messages per connection in each direction, including empty messages. Default 128, minimum 2. |
+| Transport.WebSocket | maxStreams | Maximum concurrent streams per connection, counting locally and remotely opened streams together. Default 256, minimum 1. |
+| Transport.WebSocket | maxStreamPendingBytes | Pending bytes per stream in each direction. Default 256 KiB, minimum 1 byte. |
+| Transport.WebSocket | timeoutSecs | Timeout for the handshake, an incomplete incoming message or a stalled write. Default 30 seconds, range 1–3600. |
 | Log | dir / keepDays / maxFiles | Log directory, retention in days (≥ 0) and file limit (≥ 1). Setting `keepDays = 0` disables age-based cleanup. The file limit still applies. |
 | Log | relayLevel / xquicLevel | Relay accepts levels 0–6 and xquic accepts 1–5. |
+
+Enter byte limits as integer byte counts. For example, 1 MiB is `1048576`.
 
 Unknown settings, incorrect types and out-of-range values stop startup. The error identifies the setting and line number. After startup, check the summary for the effective `Relay.id`, listener addresses and thread counts after command-line overrides.
 

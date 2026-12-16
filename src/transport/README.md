@@ -13,7 +13,10 @@ See [Transport.h](Transport.h) for the interface.
 | `QuicServer` / `QuicClient`, `quic/` | QUIC and WebTransport engines, connections, and streams |
 | `websocket/` | WS/WSS listener, protocol codec, and connection state |
 | `reactor/` | Event loop, task queues, and timers |
-| `Connection` / `Stream` | Connection state and shared stream operations on the transport owner thread |
+| `Connection` / `Stream` | Manage connection and stream state on the owner thread. `Connection` selects the parser for incoming data. |
+| [`MoqCodec`](../protocol/MoqCodec.h) | Encode and decode MoQ messages, object headers and datagrams. |
+| `TransportObserver` | `Relay` receives connection lifecycle events and outgoing connection errors. |
+| `ConnectionObserver` | Each `Session` receives its connection's stream, datagram and decoded MoQ events. |
 
 The application Reactor uses a condition-variable queue and manages session, namespace, and track state. Each
 QUIC/WebTransport or WS/WSS connection keeps its state on its transport owner
@@ -31,9 +34,10 @@ streams, and object datagrams on the transport owner. `TransportImpl` queues
 each decoded message with its stream ID and copies borrowed payloads. The
 queue charges each event against its budget.
 
-On the application Reactor, `Session::onMoqMessage` handles SETUP and
-GOAWAY, matches responses to their request streams, and asks `Relay`
-to route requests across sessions.
+On the application Reactor, `Session::onMoqMessage` dispatches SETUP,
+GOAWAY and request messages. `Session` uses `RequestManager` to match
+responses to request streams and calls `Relay` through `SessionSignalObserver`
+for cross-session routing. See the [SUBSCRIBE example](../../docs/TransportThreads.md#from-the-transport-owner-to-the-application-reactor).
 
 `Transport` uses the connection ID to resolve the observer when a queued event
 runs. Subgroup and FETCH callbacks receive a `MediaStreamContext` with the
@@ -73,12 +77,12 @@ corresponding shared pointer. In xRelay, `Relay` owns the sessions.
 
 The connection observer receives stream, datagram and typed MoQ callbacks.
 Transport locks its weak reference when the queued event runs. An empty or
-expired reference skips the event. The service observer still receives
+expired reference skips the event. `TransportObserver` still receives
 `onConnectionDestroy(connId)` before the ID can be reused.
 
 Send calls copy and enqueue the data. A successful call confirms queue
 admission. Handle return values and closure callbacks, and verify delivery at
-the receiver. Keep the service observer alive until `stop()` returns.
+the receiver. Keep the `TransportObserver` alive until `stop()` returns.
 
 WS stream write failure resets that stream. WS datagrams above the admission
 limit are rejected before queueing. A datagram that reaches the owner and

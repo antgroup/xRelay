@@ -9,12 +9,40 @@ callbacks run on the application reactor. Transport owners query
 read immutable or thread-safe state. A successful asynchronous send confirms
 queue admission. Delivery requires confirmation from the peer.
 
+## From the transport owner to the application Reactor
+
+The [architecture diagram](xrelay-architecture.drawio.png) shows two callback
+paths. On the transport owner thread, `Connection` uses the codecs in
+`MoqCodec` to decode MoQ messages and media. `Transport` queues events for
+the application Reactor.
+
+```text
+Application Reactor
+  TransportObserver  → Relay     (connection creation, destruction and connect errors)
+  ConnectionObserver → Session   (messages, stream events and media)
+```
+
 The application Reactor processes connection creation, data, and destruction
 in queue order. `Relay::onConnectionCreate` retains a session and returns a
 weak reference to its `ConnectionObserver` interface. Transport resolves that
 reference when dispatching each event, so queued work cannot keep a session
 alive. It removes the binding before calling `Relay::onConnectionDestroy`
 and releases the connection ID after the callback returns.
+
+For example, an incoming `SUBSCRIBE` follows this path on the application Reactor.
+
+```text
+Session::onMoqMessage → handleNativeRequest → handleTrackRequest
+  → Session::onSubscribe → Relay::onSubscribe → NamespaceTree::addTrackSubscriber
+```
+
+Each `Session` owns a `RequestManager` for request IDs, stream bindings and
+pending requests. It calls `Relay` through `SessionSignalObserver` for routing
+across sessions. `Relay` owns the shared `NamespaceTree`. Once a subgroup is
+bound to a `Track`, `Session` forwards its media events directly to that track.
+`BizSession` handles the peer's Biz streams within the same session.
+
+## Transport workers and listeners
 
 `Transport.Quic.threads` selects 1–16 QUIC workers. Zero selects the available CPU
 count, capped at 16. The shared UDP receiver routes server-issued connection
@@ -30,15 +58,17 @@ The subprotocol is `xlink-moq22-wss-v1`. When enabled, the listener defaults to 
 `allowedOrigins` is an exact allowlist; an empty list disables Origin filtering.
 xRelay does not authenticate clients.
 
+## Queue limits and shutdown
+
 Each QUIC owner queue and the application queue charges payload bytes plus a
 task overhead against a 16 MiB budget. Connection teardown has separately
-reserved capacity. WS additionally bounds each connection's pending bytes,
-message count and stream buffers. Exhaustion rejects admission or closes the
-affected connection; it must not leave truncated application data in service.
+reserved capacity. WS/WSS also applies [per-connection and per-stream limits](GettingStarted.md#configuration-and-deployment).
+A full queue can reject a write or close the connection. Exceeding the
+per-stream receive budget resets the affected stream.
 
 Shutdown first joins delayed-task producers, then stops transport intake and
 owners, drains destruction callbacks, and finally releases the application
-reactor. Keep the service observer alive until `Transport::stop()` returns.
+reactor. Keep the `TransportObserver` alive until `Transport::stop()` returns.
 
 The [integration suite](../tests/integration/README.md) validates native QUIC
 and WebTransport. Its JavaScript client and native QUIC helper cover payload
