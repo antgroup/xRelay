@@ -77,6 +77,11 @@ bool includeProperties(const moq::Parameters& parameters)
                         [](const auto& p) { return p.type == P::INCLUDE_PROPERTIES && std::get<uint64_t>(p.value) == 0; });
 }
 
+bool validLocationFilters(const std::vector<moq::LocationFilter>& filters)
+{
+    return filters.empty() || (filters.size() == 1 && filters.front().validRange());
+}
+
 bool isSessionTrack(const FullTrackName& name)
 {
     const auto& ns = name.trackNamespace.segments;
@@ -89,20 +94,6 @@ bool unsupportedProperties(const moq::Properties& properties)
 }
 
 }  // namespace
-
-struct Session::TrackOptions
-{
-    moq::Filters filters;
-    std::optional<bool> forward;
-    std::optional<uint8_t> priority;
-    GroupOrder order = GroupOrder::Default;
-    std::optional<AbsoluteLocation> largest;
-    std::optional<uint64_t> newGroup;
-    std::optional<moq::Fill> fill;
-    moq::DeliveryTimeouts timeouts;
-    std::optional<uint64_t> fillTimeout;
-    std::optional<moq::LocationFilter> filter;
-};
 
 Session::Session(uint64_t sessionId,
                  size_t maxSessionResources,
@@ -215,16 +206,33 @@ void Session::handleRequest(StreamId stream, const moq::Message& message)
             onSubscribe(stream, *sub, std::move(filters), reject);
         return;
     }
+    if (publish) {
+        if (accept(*publish))
+            handlePublish(stream, *publish, reject);
+        return;
+    }
+    if (const auto* fetch = std::get_if<moq::Fetch>(&message.body)) {
+        if (!accept(*fetch))
+            return;
+        if (isSessionTrack(fetch->fullTrackName))
+            return reject(Error::DOES_NOT_EXIST);
+        if (!validLocationFilters(fetch->locationFilters))
+            return reject(Error::INVALID_FILTER);
+        if (bindRequest(fetch->requestId, stream, fetch->includeProperties))
+            onFetch(*fetch, std::move(filters));
+        return;
+    }
+    if (const auto* status = std::get_if<moq::TrackRequest>(&message.body)) {
+        if (accept(*status))
+            handleTrackStatus(stream, *status, reject);
+        return;
+    }
     if (const auto* ns = std::get_if<moq::NamespaceRequest>(&message.body)) {
         if (accept(*ns))
             handleNamespaceRequest(stream, message.type, *ns, std::move(filters), reject);
         return;
     }
-    const moq::TrackRequest* track = publish ? publish : std::get_if<moq::TrackRequest>(&message.body);
-    if (!track)
-        return closeConnection("protocol_violation");
-    if (accept(*track))
-        handleTrackRequest(stream, message.type, *track, publish, std::move(filters), reject);
+    closeConnection("protocol_violation");
 }
 
 void Session::onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq::Filters filters, const RejectRequest& reject)
@@ -235,8 +243,7 @@ void Session::onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq:
         return reject(Error::DOES_NOT_EXIST);
     if (std::any_of(subTracks_.begin(), subTracks_.end(), [&](const auto& sub) { return sub.second.fullTrackName == name; }))
         return reject(Error::NOT_SUPPORTED);
-    const auto& locations = subscribe.locationFilters;
-    if (locations.size() > 1 || (!locations.empty() && !locations.front().validRange()))
+    if (!validLocationFilters(subscribe.locationFilters))
         return reject(Error::INVALID_FILTER);
 
     SubscribeExtInfo info;
@@ -265,70 +272,37 @@ void Session::onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq:
     }
 }
 
-void Session::handleTrackRequest(StreamId stream,
-                                 Type type,
-                                 const moq::TrackRequest& wire,
-                                 const moq::Publish* publish,
-                                 moq::Filters filters,
-                                 const RejectRequest& reject)
+void Session::handlePublish(StreamId stream, const moq::Publish& publish, const RejectRequest& reject)
 {
-    const auto id = wire.requestId;
-    if (isSessionTrack(wire.name)) {
-        reject(Error::DOES_NOT_EXIST);
-        return;
+    if (isSessionTrack(publish.fullTrackName))
+        return reject(Error::DOES_NOT_EXIST);
+    auto alias = pubByAlias_.find(publish.trackAlias.value);
+    if (alias != pubByAlias_.end()) {
+        auto existing = pubTracks_.find(alias->second.requestId);
+        if (existing != pubTracks_.end() && existing->second.fullTrackName == publish.fullTrackName)
+            return reject(Error::NOT_SUPPORTED);
+        return closeConnection("duplicate_track_alias");
     }
-    if (type == Type::TRACK_STATUS) {
-        auto status = signalObserver_ ? signalObserver_->trackStatus(wire.name) : std::nullopt;
-        if (status && !includeProperties(wire.parameters))
-            status->properties.clear();
-        if (status)
-            sendMessage(stream, {Type::REQUEST_OK, *status}, true);
-        else
-            reject(Error::DOES_NOT_EXIST);
-        return;
-    }
-    if (publish && pubByAlias_.count(publish->alias.value)) {
-        auto existing = pubTracks_.find(pubByAlias_.at(publish->alias.value).requestId);
-        if (existing != pubTracks_.end() && existing->second.fullTrackName == wire.name)
-            reject(Error::NOT_SUPPORTED);
-        else
-            closeConnection("duplicate_track_alias");
-        return;
-    }
-    TrackOptions options;
-    options.filters = std::move(filters);
-    if (!readTrackOptions(type, wire.parameters, options, reject) || !bindRequest(id, stream, includeProperties(wire.parameters)))
-        return;
+    if (publish.expires)
+        return reject(Error::NOT_SUPPORTED);
+    if (publish.filter && !publish.filter->validRange())
+        return reject(Error::INVALID_FILTER);
+    if (publish.filter && publish.filter->kind != moq::LocationFilter::Kind::None)
+        return reject(Error::NOT_SUPPORTED);
+    if (bindRequest(publish.requestId, stream))
+        onPublish(publish);
+}
 
-    if (type == Type::FETCH) {
-        Fetch fetch;
-        fetch.requestId = id;
-        fetch.subscriberPriority = options.priority.value_or(128);
-        fetch.groupOrder = options.order;
-        const auto& filter = options.filter;
-        fetch.range = {wire.name, {0, 0}, {UINT64_MAX, UINT64_MAX}, filter, options.filters, std::nullopt, options.fillTimeout};
-        using Kind = moq::LocationFilter::Kind;
-        if (filter && (filter->kind == Kind::AbsoluteRange || filter->kind == Kind::AbsoluteStart || filter->kind == Kind::GroupEnd)) {
-            fetch.range.startLocation = filter->start;
-            if (filter->kind == Kind::AbsoluteRange)
-                fetch.range.endLocation = filter->end;
-            if (filter->kind == Kind::GroupEnd)
-                fetch.range.endLocation.group = filter->end.group;
-        }
-        onFetch(fetch);
-    }
-    else if (publish) {
-        Publish pub;
-        pub.requestId = id;
-        pub.fullTrackName = wire.name;
-        pub.trackAlias = publish->alias;
-        pub.groupOrder = options.order;
-        pub.forward = options.forward.value_or(true);
-        pub.largest = options.largest;
-        pub.timeouts = options.timeouts;
-        pub.properties = publish->properties;
-        onPublish(pub);
-    }
+void Session::handleTrackStatus(StreamId stream, const moq::TrackRequest& request, const RejectRequest& reject)
+{
+    if (isSessionTrack(request.name))
+        return reject(Error::DOES_NOT_EXIST);
+    auto status = signalObserver_ ? signalObserver_->trackStatus(request.name) : std::nullopt;
+    if (!status)
+        return reject(Error::DOES_NOT_EXIST);
+    if (!includeProperties(request.parameters))
+        status->properties.clear();
+    sendMessage(stream, {Type::REQUEST_OK, std::move(*status)}, true);
 }
 
 void Session::handleNamespaceRequest(StreamId stream,
@@ -386,7 +360,7 @@ void Session::handleFollowup(StreamId stream, const moq::Message& message)
                 transport_->closeStream(connId_, stream);
                 return endRequest(stream);
             }
-            return handlePublisherState(id, std::get<moq::RequestOk>(message.body).parameters, true);
+            return handlePublisherState(id, std::get<moq::RequestOk>(message.body).largest, true);
         case RequestManager::Followup::Signal:
             break;
     }
@@ -403,8 +377,12 @@ void Session::handleFollowup(StreamId stream, const moq::Message& message)
             transport_->closeStream(connId_, stream);
         return;
     }
-    if (message.type == Type::PUBLISH_STATE_NOTIFY)
-        return handlePublisherState(id, std::get<moq::Parameters>(message.body), false);
+    if (message.type == Type::PUBLISH_STATE_NOTIFY) {
+        for (const auto& p : std::get<moq::Parameters>(message.body))
+            if (p.type == P::LARGEST_OBJECT)
+                return handlePublisherState(id, std::get<AbsoluteLocation>(p.value), false);
+        return;
+    }
     handleRequestUpdate(id, stream, std::get<moq::Update>(message.body));
 }
 
@@ -455,42 +433,27 @@ void Session::handleResponse(uint64_t id, const moq::Message& message, const Req
             abortRequest(id);
         return;
     }
-    if (message.type == Type::REQUEST_OK) {
-        PublishOk ok{};
-        ok.requestId = id;
-        ok.forward = std::get<RequestManager::PublishContext>(pending).publish.forward;
-        ok.subscriberPriority = 128;
-        ok.groupOrder = GroupOrder::OldestFirst;
-        ok.locType = LocationType::LargestObject;
-        onPublishOk(ok);
-        return;
-    }
+    if (message.type == Type::REQUEST_OK)
+        return onPublishOk(id, std::get<moq::PublishOk>(message.body));
     if (message.type == Type::FETCH_OK) {
-        const auto& wire = std::get<moq::FetchOk>(message.body);
-        FetchOk ok;
-        ok.requestId = id;
-        ok.endOfTrack = wire.endOfTrack;
-        ok.endLocation = wire.end;
-        ok.properties = wire.properties;
-        const auto& range = std::get<RequestManager::FetchRequestContext>(pending).fetch.range;
-        if (wire.end < range.startLocation) {
+        const auto& ok = std::get<moq::FetchOk>(message.body);
+        const auto& context = std::get<RequestManager::FetchRequestContext>(pending);
+        if (ok.endLocation < context.startLocation) {
             closeConnection("invalid_fetch_end");
             return;
         }
         // FETCH_OK and the last data byte can arrive in either order.
         // Keep the request stream cancellable until Track releases the fetch.
-        onFetchOk(ok);
+        onFetchOk(id, ok);
         return;
     }
 }
 
-void Session::handlePublisherState(uint64_t id, const moq::Parameters& parameters, bool updateAccepted)
+void Session::handlePublisherState(uint64_t id, const std::optional<AbsoluteLocation>& largest, bool updateAccepted)
 {
-    if (auto pub = pubTracks_.find(id); pub != pubTracks_.end() && signalObserver_) {
+    if (auto pub = pubTracks_.find(id); pub != pubTracks_.end() && signalObserver_ && largest) {
         const auto name = pub->second.fullTrackName;
-        for (const auto& p : parameters)
-            if (p.type == P::LARGEST_OBJECT)
-                signalObserver_->onPublisherLocation(this, name, id, std::get<AbsoluteLocation>(p.value));
+        signalObserver_->onPublisherLocation(this, name, id, *largest);
     }
     if (!updateAccepted)
         return;
@@ -500,68 +463,53 @@ void Session::handlePublisherState(uint64_t id, const moq::Parameters& parameter
     // A notification or object may already have satisfied the queued request.
     if (auto pub = pubTracks_.find(id); next->newGroup.value_or(0) && pub != pubTracks_.end() && signalObserver_) {
         const auto status = signalObserver_->trackStatus(pub->second.fullTrackName);
-        if (status && std::any_of(status->parameters.begin(), status->parameters.end(), [&](const auto& p) {
-                return p.type == P::LARGEST_OBJECT && std::get<AbsoluteLocation>(p.value).group >= *next->newGroup;
-            }))
+        if (status && status->largest && status->largest->group >= *next->newGroup)
             next->newGroup.reset();
     }
     if (next->forward || next->newGroup || next->subscriberPriority)
         sendRequestUpdate(std::move(*next));
 }
 
-bool Session::readTrackOptions(Type type, const moq::Parameters& parameters, TrackOptions& options, const RejectRequest& reject)
+bool Session::readSubscriptionUpdate(const moq::Parameters& parameters, SubscribeUpdate& update, const RejectRequest& reject)
 {
-    const bool update = type == Type::REQUEST_UPDATE;
-    auto fail = [&](Error code) {
-        reject(code);
+    if (!moq::applyRangeFilters(parameters, update.filters, true)) {
+        reject(Error::INVALID_FILTER);
         return false;
-    };
+    }
+    update.changeFilters = hasRangeFilter(parameters);
     for (const auto& p : parameters) {
-        if (p.type == P::AUTHORIZATION_TOKEN || (!update && p.type == P::INCLUDE_PROPERTIES) ||
-            (moq::isRangeFilter(p.type) && (!update || p.type != P::TRACK_PROPERTY_FILTER)))
+        if (p.type == P::AUTHORIZATION_TOKEN || (moq::isRangeFilter(p.type) && p.type != P::TRACK_PROPERTY_FILTER))
             continue;
-        if (update && (p.type == P::FILL_TIMEOUT || p.type == P::GROUP_ORDER || p.type == P::LARGEST_OBJECT || p.type == P::RENDEZVOUS_TIMEOUT))
-            return fail(hasRangeFilter(parameters) ? Error::INVALID_FILTER : Error::NOT_SUPPORTED);
         switch (p.type) {
             case P::OBJECT_DELIVERY_TIMEOUT:
-                options.timeouts.object = std::get<uint64_t>(p.value);
+                update.timeouts.object = std::get<uint64_t>(p.value);
                 break;
             case P::SUBGROUP_DELIVERY_TIMEOUT:
-                options.timeouts.subgroup = std::get<uint64_t>(p.value);
-                break;
-            case P::FILL_TIMEOUT:
-                options.fillTimeout = std::get<uint64_t>(p.value);
+                update.timeouts.subgroup = std::get<uint64_t>(p.value);
                 break;
             case P::FILL_PARAMETERS:
-                if (!readFill(std::get<std::string>(p.value), options.filters, options.fill.emplace(), reject))
+                if (!readFill(std::get<std::string>(p.value), update.filters, update.fill.emplace(), reject))
                     return false;
                 break;
             case P::FORWARD:
-                options.forward = std::get<uint64_t>(p.value) != 0;
+                update.forward = std::get<uint64_t>(p.value) != 0;
                 break;
             case P::SUBSCRIBER_PRIORITY:
-                options.priority = std::get<uint64_t>(p.value);
-                break;
-            case P::GROUP_ORDER:
-                options.order = static_cast<GroupOrder>(std::get<uint64_t>(p.value));
-                break;
-            case P::LARGEST_OBJECT:
-                options.largest = std::get<AbsoluteLocation>(p.value);
+                update.subscriberPriority = std::get<uint64_t>(p.value);
                 break;
             case P::NEW_GROUP_REQUEST:
-                options.newGroup = std::get<uint64_t>(p.value);
+                update.newGroup = std::get<uint64_t>(p.value);
                 break;
             case P::LOCATION_FILTER:
-                if (options.filter)
-                    return fail(Error::INVALID_FILTER);
-                options.filter = std::get<moq::LocationFilter>(p.value);
-                if (!options.filter->validRange())
-                    return fail(Error::INVALID_FILTER);
-                if (type == Type::PUBLISH && options.filter->kind != moq::LocationFilter::Kind::None)
-                    return fail(Error::NOT_SUPPORTED);
+                if (update.filter || !std::get<moq::LocationFilter>(p.value).validRange()) {
+                    reject(Error::INVALID_FILTER);
+                    return false;
+                }
+                update.filter = std::get<moq::LocationFilter>(p.value);
                 break;
             default:
-                return fail(update && hasRangeFilter(parameters) ? Error::INVALID_FILTER : Error::NOT_SUPPORTED);
+                reject(update.changeFilters ? Error::INVALID_FILTER : Error::NOT_SUPPORTED);
+                return false;
         }
     }
     return true;
@@ -757,7 +705,7 @@ void Session::handleRequestGoAway(uint64_t id, const moq::GoAway& goAway, std::o
         }
         if (auto* offer = std::get_if<RequestManager::PublishContext>(&*pending)) {
             offer->publish.trackAlias = offer->sourceAlias;
-            sendPublish(std::move(offer->publish));
+            sendPublish(std::move(offer->publish), offer->seqTimestamp);
             return;
         }
     }
@@ -906,7 +854,7 @@ void Session::handleRequestError(const RequestError& error, const RequestManager
     }
     if (const auto* context = std::get_if<RequestManager::FetchRequestContext>(&pending)) {
         if (signalObserver_) {
-            signalObserver_->onFetchError(this, context->fetch.range.fullTrackName, error);
+            signalObserver_->onFetchError(this, context->fetch.fullTrackName, error);
         }
         return;
     }
@@ -1152,11 +1100,11 @@ void Session::sendPublishNamespaceOk(PublishNamespaceOk publishNamespaceOk)
     reply(publishNamespaceOk.requestId, {moq::Type::REQUEST_OK, moq::RequestOk{}});
 }
 
-void Session::onPublish(const Publish& publish)
+void Session::onPublish(const moq::Publish& publish, uint64_t seqTimestamp)
 {
     if (!admitResource(publish.requestId))
         return;
-    MOQ_LOG_INFO("{}[onPublish] ftn:{} alias:{} tiid:{}", logPrefix_, publish.fullTrackName.describe(), publish.trackAlias.value, publish.tiid);
+    MOQ_LOG_INFO("{}[onPublish] ftn:{} alias:{}", logPrefix_, publish.fullTrackName.describe(), publish.trackAlias.value);
     MOQ_LOG_DEBUG("[TRACE][ON_PUBLISH] session={} ftn:{} trackName:{} alias:{} — PUBLISH on session", logPrefix_, publish.fullTrackName.describe(),
                   publish.fullTrackName.trackName, publish.trackAlias.value);
     if (!isSetupOk()) {
@@ -1166,12 +1114,9 @@ void Session::onPublish(const Publish& publish)
     if (!signalObserver_) {
         return;
     }
-    Publish normalizedPublish = publish;
-    if (!relay::extractSeqTimestamp(normalizedPublish.params).has_value()) {
-        relay::upsertSeqTimestamp(normalizedPublish.params, relay::currentTimeMillis());
-    }
-    MOQ_LOG_INFO("{}[onPublish] calling sObs->onPublish", logPrefix_);
-    auto track = signalObserver_->onPublish(this, normalizedPublish);
+    if (!seqTimestamp)
+        seqTimestamp = relay::currentTimeMillis();
+    auto track = signalObserver_->onPublish(this, publish, seqTimestamp);
     if (!track) {
         const auto errorCode = RequestErrorCode::UNINTERESTED;
         if (!isSetupOk() || !hasConnection())
@@ -1186,8 +1131,8 @@ void Session::onPublish(const Publish& publish)
     pubTracks_.insert_or_assign(publish.requestId, PubSubInfo{publish.fullTrackName, true});
     if (!isSetupOk() || !hasConnection())
         return;
-    bindTrackAlias(publish.trackAlias, publish.requestId, publish.tiid, track);
-    reply(publish.requestId, {moq::Type::REQUEST_OK, moq::RequestOk{}});
+    bindTrackAlias(publish.trackAlias, publish.requestId, track);
+    reply(publish.requestId, {moq::Type::REQUEST_OK, moq::PublishOk{}});
     track->sendUpdateToPublisher();
 }
 
@@ -1206,71 +1151,63 @@ void Session::sendPublishSkipped(const FullTrackName& name)
     }
 }
 
-uint64_t Session::sendPublish(Publish publish)
+uint64_t Session::sendPublish(moq::Publish publish, uint64_t seqTimestamp)
 {
     bool withProperties = true;
+    moq::Filters filters;
     for (const auto& [id, sub] : subNamespaces_) {
         if (sub.discoveryOnly || !publish.fullTrackName.trackNamespace.startsWith(sub.fullTrackName.trackNamespace))
             continue;
         if (sub.filters && !sub.filters->matches(publish.properties))
             return 0;
         withProperties = requests_.includeProperties(id);
-        publish.filters = sub.filters;
+        filters = sub.filters;
         publish.forward = sub.forward;
         break;
     }
-    const auto sourceSeqTimestamp = relay::extractSeqTimestamp(publish.params).value_or(relay::currentTimeMillis());
     std::optional<TrackAlias> existingAlias;
     for (const auto& [id, sub] : subTracks_) {
         if (!(sub.fullTrackName == publish.fullTrackName))
             continue;
         if (sub.passive)
             return 0;
-        if (sub.seqTimestamp == sourceSeqTimestamp)
+        if (sub.seqTimestamp == seqTimestamp)
             existingAlias = sub.downstreamAlias;
     }
-    auto skip = [&]() -> uint64_t {
-        sendPublishSkipped(publish.fullTrackName);
+    auto skip = [this, name = publish.fullTrackName]() -> uint64_t {
+        sendPublishSkipped(name);
         return 0;
     };
     if (!admitResource())
         return skip();
     const auto sourceAlias = publish.trackAlias;
     publish.trackAlias = existingAlias.value_or(TrackAlias(nextTrackAlias_));
-    publish.groupOrder = GroupOrder::OldestFirst;
-    const auto id = requests_.beginRequest(RequestManager::PublishContext{publish, sourceAlias, sourceSeqTimestamp});
+    const auto id = requests_.beginRequest(RequestManager::PublishContext{publish, sourceAlias, seqTimestamp, std::move(filters)});
     if (!id)
         return 0;
     if (!existingAlias)
         ++nextTrackAlias_;
-    const auto requestId = *id;
-
-    moq::Publish wire;
-    wire.requestId = requestId;
-    wire.name = publish.fullTrackName;
-    wire.alias = publish.trackAlias;
-    if (withProperties)
-        wire.properties = publish.properties;
-    if (publish.largest)
-        wire.parameters.push_back({moq::ParameterType::LARGEST_OBJECT, *publish.largest});
-    if (!publish.forward)
-        wire.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
-    return openRequest(requestId, {moq::Type::PUBLISH, std::move(wire)}, kPublishResponseTimeout) ? requestId : skip();
+    publish.requestId = *id;
+    if (!withProperties)
+        publish.properties.clear();
+    return openRequest(*id, {moq::Type::PUBLISH, std::move(publish)}, kPublishResponseTimeout) ? *id : skip();
 }
 
-void Session::onPublishOk(const PublishOk& publishOk)
+void Session::onPublishOk(uint64_t requestId, const moq::PublishOk& ok)
 {
-    MOQ_LOG_INFO("{}[onPublishOk] requestId:{}", logPrefix_, publishOk.requestId);
+    MOQ_LOG_INFO("{}[onPublishOk] requestId:{}", logPrefix_, requestId);
     if (!isSetupOk()) {
         return;
     }
-    auto context = requests_.acceptResponse<RequestManager::PublishContext>(publishOk.requestId);
+    if (ok.largest || !ok.properties.empty())
+        return closeConnection("invalid_publish_ok", static_cast<uint16_t>(ErrorCode::PROTOCOL_VIOLATION));
+    auto context = requests_.acceptResponse<RequestManager::PublishContext>(requestId);
     if (!context) {
-        MOQ_LOG_WARN("{}[onPublishOk] requestId:{} not found", logPrefix_, publishOk.requestId);
+        MOQ_LOG_WARN("{}[onPublishOk] requestId:{} not found", logPrefix_, requestId);
         return;
     }
 
-    const Publish& publish = context->publish;
+    const auto& publish = context->publish;
     // A namespace offer may be acknowledged after an explicit SUBSCRIBE for the same track.
     auto existing =
         std::find_if(subTracks_.begin(), subTracks_.end(), [&](const auto& entry) { return entry.second.fullTrackName == publish.fullTrackName; });
@@ -1278,7 +1215,7 @@ void Session::onPublishOk(const PublishOk& publishOk)
         const auto& sub = existing->second;
         if (sub.passive || sub.downstreamAlias != publish.trackAlias) {
             PublishDone done{};
-            done.requestId = publishOk.requestId;
+            done.requestId = requestId;
             done.statusCode = PublishDoneStatusCode::TRACK_ENDED;
             done.reasonPhrase = sub.passive ? "track already subscribed" : "publisher changed before subscriber bind";
             sendPublishDone(publish.fullTrackName, done);
@@ -1287,12 +1224,12 @@ void Session::onPublishOk(const PublishOk& publishOk)
         // A reissued offer takes over the same alias without releasing its streams.
         subTracks_.erase(existing);
     }
-    TrackSubscription sub{publish.fullTrackName, false, publish.filters};
+    TrackSubscription sub{publish.fullTrackName, false, context->filters};
     sub.downstreamAlias = publish.trackAlias;
     sub.seqTimestamp = context->seqTimestamp;
-    subTracks_.insert_or_assign(publishOk.requestId, std::move(sub));
+    subTracks_.insert_or_assign(requestId, std::move(sub));
     if (signalObserver_) {
-        signalObserver_->onPublishOk(this, publish, publishOk);
+        signalObserver_->onPublishOk(this, publish, SubscribeExtInfo{true, context->seqTimestamp, publish.trackAlias, context->filters});
     }
 }
 
@@ -1387,10 +1324,10 @@ bool Session::ownsInboundAlias(uint64_t alias, uint64_t publicationId) const
     return it != pubByAlias_.end() && it->second.publicationId == publicationId;
 }
 
-void Session::bindTrackAlias(TrackAlias alias, uint64_t requestId, const std::string& tiid, std::shared_ptr<Track> track)
+void Session::bindTrackAlias(TrackAlias alias, uint64_t requestId, std::shared_ptr<Track> track)
 {
     const auto publicationId = ++nextInboundPublication_;
-    pubByAlias_[alias.value] = {std::move(track), tiid, requestId, publicationId};
+    pubByAlias_[alias.value] = {std::move(track), requestId, publicationId};
     transport_->bindInboundAlias(connId_, alias.value, publicationId);
 }
 
@@ -1452,7 +1389,7 @@ void Session::onSubscribeOk(uint64_t requestId, const moq::SubscribeOk& subscrib
         MOQ_LOG_WARN("{}[onSubscribeOk] subscribe observer is null", logPrefix_);
         return;
     }
-    bindTrackAlias(subscribeOk.trackAlias, requestId, {}, std::move(obs));
+    bindTrackAlias(subscribeOk.trackAlias, requestId, std::move(obs));
     PubSubInfo binding{ftn, false};
     binding.groupOrder = context->subscribe.groupOrder;
     pubTracks_.insert_or_assign(requestId, std::move(binding));
@@ -1518,7 +1455,7 @@ void Session::sendUnSubscribe(const FullTrackName& fullTrackName, const UnSubscr
     abortRequest(unSubscribe.requestId);
 }
 
-void Session::onFetch(const Fetch& fetch)
+void Session::onFetch(const moq::Fetch& fetch, moq::Filters filters)
 {
     if (!admitResource(fetch.requestId))
         return;
@@ -1531,10 +1468,10 @@ void Session::onFetch(const Fetch& fetch)
         sendRequestError({fetch.requestId, RequestErrorCode::INTERNAL_ERROR, "Fetch observer is unavailable"});
         return;
     }
-    signalObserver_->onFetch(this, fetch);
+    signalObserver_->onFetch(this, fetch, std::move(filters));
 }
 
-std::optional<uint64_t> Session::sendFetch(Fetch fetch, std::weak_ptr<Track> track)
+std::optional<uint64_t> Session::sendFetch(moq::Fetch fetch, AbsoluteLocation startLocation, std::weak_ptr<Track> track)
 {
     if (!admitResource())
         return std::nullopt;
@@ -1542,21 +1479,13 @@ std::optional<uint64_t> Session::sendFetch(Fetch fetch, std::weak_ptr<Track> tra
         return std::nullopt;
     }
 
-    const auto requestId = requests_.beginRequest(RequestManager::FetchRequestContext{fetch});
-    const FullTrackName fullTrackName = fetch.range.fullTrackName;
-    moq::TrackRequest wire{requestId, fullTrackName, {}};
-    if (fetch.range.timeout)
-        wire.parameters.push_back({moq::ParameterType::FILL_TIMEOUT, *fetch.range.timeout});
-    if (fetch.subscriberPriority != 128)
-        wire.parameters.push_back({moq::ParameterType::SUBSCRIBER_PRIORITY, uint64_t{fetch.subscriberPriority}});
-    if (fetch.range.filter)
-        wire.parameters.push_back({moq::ParameterType::LOCATION_FILTER, *fetch.range.filter});
-    if (fetch.groupOrder != GroupOrder::Default)
-        wire.parameters.push_back({moq::ParameterType::GROUP_ORDER, static_cast<uint64_t>(fetch.groupOrder)});
+    const auto requestId = requests_.beginRequest(RequestManager::FetchRequestContext{fetch, startLocation});
+    fetch.requestId = requestId;
+    const auto fullTrackName = fetch.fullTrackName;
     const bool descending = fetch.groupOrder == GroupOrder::NewestFirst;
     if (descending)
         transport_->setFetchDescending(connId_, requestId, true);
-    if (!openRequest(requestId, {moq::Type::FETCH, std::move(wire)}, kSubscribeResponseTimeout)) {
+    if (!openRequest(requestId, {moq::Type::FETCH, std::move(fetch)}, kSubscribeResponseTimeout)) {
         if (descending)
             transport_->setFetchDescending(connId_, requestId, false);
         return std::nullopt;
@@ -1570,27 +1499,26 @@ std::optional<uint64_t> Session::sendFetch(Fetch fetch, std::weak_ptr<Track> tra
     return requestId;
 }
 
-void Session::onFetchOk(const FetchOk& fetchOk)
+void Session::onFetchOk(uint64_t requestId, const moq::FetchOk& fetchOk)
 {
-    if (!isSetupOk() || !findFetchContext(fetchOk.requestId, FetchDirection::Receive)) {
+    if (!isSetupOk() || !findFetchContext(requestId, FetchDirection::Receive)) {
         return;
     }
-    auto context = requests_.acceptResponse<RequestManager::FetchRequestContext>(fetchOk.requestId);
+    auto context = requests_.acceptResponse<RequestManager::FetchRequestContext>(requestId);
     if (!context) {
-        MOQ_LOG_WARN("{}[onFetchOk] requestId:{} not found", logPrefix_, fetchOk.requestId);
+        MOQ_LOG_WARN("{}[onFetchOk] requestId:{} not found", logPrefix_, requestId);
         return;
     }
     if (signalObserver_) {
-        signalObserver_->onFetchOk(this, context->fetch.range.fullTrackName, fetchOk);
+        signalObserver_->onFetchOk(this, context->fetch, fetchOk);
     }
 }
 
-bool Session::sendFetchOk(const FetchOk& fetchOk)
+bool Session::sendFetchOk(uint64_t requestId, moq::FetchOk fetchOk)
 {
-    return reply(fetchOk.requestId,
-                 {moq::Type::FETCH_OK, moq::FetchOk{static_cast<uint8_t>(fetchOk.endOfTrack), fetchOk.endLocation,
-                                                    requests_.includeProperties(fetchOk.requestId) ? fetchOk.properties : moq::Properties{}}},
-                 false);
+    if (!requests_.includeProperties(requestId))
+        fetchOk.properties.clear();
+    return reply(requestId, {moq::Type::FETCH_OK, std::move(fetchOk)}, false);
 }
 
 void Session::onFetchCancel(const FetchCancel& fetchCancel)
@@ -1673,25 +1601,14 @@ void Session::handleRequestUpdate(uint64_t id, StreamId stream, const moq::Updat
 
 void Session::updateSubscription(uint64_t id, const moq::Update& wire, TrackSubscription& state, const RejectRequest& reject)
 {
-    TrackOptions options;
-    options.filters = state.filters;
-    if (!moq::applyRangeFilters(wire.parameters, options.filters, true))
-        return reject(Error::INVALID_FILTER);
-    if (!readTrackOptions(Type::REQUEST_UPDATE, wire.parameters, options, reject))
-        return;
-    if (options.fill && !admitResource())
-        return;
     SubscribeUpdate update;
     update.requestId = wire.requestId;
     update.subscriptionRequestId = id;
-    update.changeFilters = hasRangeFilter(wire.parameters);
-    update.filters = options.filters;
-    update.forward = options.forward;
-    update.newGroup = options.newGroup;
-    update.subscriberPriority = options.priority;
-    update.filter = options.filter;
-    update.fill = std::move(options.fill);
-    update.timeouts = options.timeouts;
+    update.filters = state.filters;
+    if (!readSubscriptionUpdate(wire.parameters, update, reject))
+        return;
+    if (update.fill && !admitResource())
+        return;
     state.filters = update.filters;
     onSubscribeUpdate(update);
     moq::RequestOk ok;
@@ -1699,7 +1616,7 @@ void Session::updateSubscription(uint64_t id, const moq::Update& wire, TrackSubs
         auto current = subTracks_.find(id);
         if (current != subTracks_.end()) {
             if (auto status = signalObserver_->trackStatus(current->second.fullTrackName))
-                ok.parameters = std::move(status->parameters);
+                ok.largest = status->largest;
         }
     }
     reply(id, {Type::REQUEST_OK, std::move(ok)});
@@ -1805,7 +1722,7 @@ void Session::onSubgroupBegin(MediaStreamContext context, const SubgroupHeader& 
     stream->publicationId = publicationId;
     ++binding->startedStreamCount;
     binding->openStreams.insert(context.id);
-    MOQ_LOG_DEBUG("{}[onSubgroupBegin] {} tiid:{}", logPrefix_, subgroup.logString(), binding->tiid);
+    MOQ_LOG_DEBUG("{}[onSubgroupBegin] {}", logPrefix_, subgroup.logString());
     binding->track->onSubgroupBegin(subgroup, options);
     finishPublishIfReady(alias);
 }
@@ -1862,7 +1779,7 @@ void Session::onObjectDatagram(const DatagramObjectHeader& header,
     }
     // A preceding PUBLISH may have bound the alias while this datagram was queued.
     if (auto* binding = findPublication(header.trackAlias.value, publicationId)) {
-        MOQ_LOG_DEBUG("{}[onObjectDatagram] {} sz:{} tiid:{}", logPrefix_, header.logString(), size, binding->tiid);
+        MOQ_LOG_DEBUG("{}[onObjectDatagram] {} sz:{}", logPrefix_, header.logString(), size);
         binding->track->onDatagram(header, data, size);
     }
 }

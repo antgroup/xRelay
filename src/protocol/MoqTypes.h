@@ -280,14 +280,6 @@ struct AbsoluteLocation
     }
 };
 
-enum class LocationType : uint8_t {
-    NextGroupStart = 1,
-    LargestObject = 2,
-    AbsoluteStart = 3,
-    AbsoluteRange = 4,
-    LargestGroup = 250,
-};
-
 // Relay metadata (including 0xA3) stays separate from draft-22 message parameters.
 using RelayParameters = std::vector<std::pair<uint64_t, std::string>>;
 
@@ -423,6 +415,50 @@ struct SubscribeOk
     std::optional<AbsoluteLocation> largest;
     Properties properties;
     std::optional<uint64_t> expires;
+};
+
+struct Publish
+{
+    uint64_t requestId = 0;
+    FullTrackName fullTrackName;
+    TrackAlias trackAlias{0};
+    uint8_t priority = 128;
+    GroupOrder groupOrder = GroupOrder::Default;
+    bool forward = true;
+    std::optional<uint64_t> expires;
+    std::optional<AbsoluteLocation> largest;
+    std::optional<LocationFilter> filter;
+    DeliveryTimeouts timeouts;
+    Parameters parameters;
+    Properties properties;
+};
+
+// The request stream identifies which request a REQUEST_OK acknowledges.
+struct RequestOk
+{
+    std::optional<uint64_t> expires;
+    std::optional<AbsoluteLocation> largest;
+    Properties properties;
+};
+using PublishOk = RequestOk;
+
+struct Fetch
+{
+    uint64_t requestId = 0;
+    FullTrackName fullTrackName;
+    uint8_t priority = 128;
+    GroupOrder groupOrder = GroupOrder::Default;
+    bool includeProperties = true;
+    std::optional<uint64_t> fillTimeout;
+    std::vector<LocationFilter> locationFilters;
+    Parameters parameters;
+};
+
+struct FetchOk
+{
+    uint8_t endOfTrack = 0;
+    AbsoluteLocation endLocation;
+    Properties properties;
 };
 }  // namespace moq
 

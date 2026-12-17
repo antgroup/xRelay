@@ -375,6 +375,7 @@ namespace {
         static constexpr bool reading = std::is_same_v<IO, Reader>;
         Parameters items;
         size_t next = 0;
+        size_t extraCount = 0;
 
         bool at(P key) const
         {
@@ -423,14 +424,16 @@ namespace {
             }
             else {
                 for (const auto& field : fields)
-                    if (matches(field.type))
+                    if (matches(field.type)) {
                         items.push_back(field);
+                        ++extraCount;
+                    }
             }
         }
     };
 
     template <class IO, class Map>
-    bool mapParameters(IO& io, Type type, Map map)
+    bool mapParameters(IO& io, Type type, size_t extraCount, Map map)
     {
         ParameterFields<IO> fields;
         if constexpr (fields.reading) {
@@ -441,23 +444,22 @@ namespace {
         if constexpr (fields.reading)
             return fields.next == fields.items.size();
         else
-            return parameters(io, type, fields.items);
+            // Reject extra keys that would bypass or duplicate a typed field.
+            return fields.extraCount == extraCount && parameters(io, type, fields.items);
+    }
+
+    bool isToken(ParameterType key)
+    {
+        return key == ParameterType::AUTHORIZATION_TOKEN;
     }
 
     template <class IO, class Sub>
     bool subscribeParameters(IO& io, Sub& sub)
     {
         using P = ParameterType;
-        auto token = [](P key) { return key == P::AUTHORIZATION_TOKEN; };
-        // Other keys must come from the typed fields, even when their values are omitted.
-        if constexpr (std::is_same_v<IO, Writer>) {
-            for (const auto& p : sub.parameters)
-                if (!token(p.type) && !isRangeFilter(p.type))
-                    return false;
-        }
-        return mapParameters(io, Type::SUBSCRIBE, [&](auto& fields) {
+        return mapParameters(io, Type::SUBSCRIBE, sub.parameters.size(), [&](auto& fields) {
             fields.optional(P::OBJECT_DELIVERY_TIMEOUT, sub.timeouts.object);
-            fields.extra(sub.parameters, token);
+            fields.extra(sub.parameters, isToken);
             fields.value(P::RENDEZVOUS_TIMEOUT, sub.rendezvousTimeoutMs, 0);
             fields.optional(P::SUBGROUP_DELIVERY_TIMEOUT, sub.timeouts.subgroup);
             fields.value(P::FORWARD, sub.forward, true);
@@ -471,10 +473,42 @@ namespace {
         });
     }
 
-    template <class IO, class Response>
-    bool subscribeOkParameters(IO& io, Response& ok)
+    template <class IO, class Pub>
+    bool publishParameters(IO& io, Pub& pub)
     {
-        return mapParameters(io, Type::SUBSCRIBE_OK, [&](auto& fields) {
+        using P = ParameterType;
+        return mapParameters(io, Type::PUBLISH, pub.parameters.size(), [&](auto& fields) {
+            fields.optional(P::OBJECT_DELIVERY_TIMEOUT, pub.timeouts.object);
+            fields.extra(pub.parameters, isToken);
+            fields.optional(P::SUBGROUP_DELIVERY_TIMEOUT, pub.timeouts.subgroup);
+            fields.optional(P::EXPIRES, pub.expires);
+            fields.optional(P::LARGEST_OBJECT, pub.largest);
+            fields.value(P::FORWARD, pub.forward, true);
+            fields.value(P::SUBSCRIBER_PRIORITY, pub.priority, 128);
+            fields.optional(P::LOCATION_FILTER, pub.filter);
+            fields.value(P::GROUP_ORDER, pub.groupOrder, GroupOrder::Default);
+        });
+    }
+
+    template <class IO, class Request>
+    bool fetchParameters(IO& io, Request& fetch)
+    {
+        using P = ParameterType;
+        return mapParameters(io, Type::FETCH, fetch.parameters.size(), [&](auto& fields) {
+            fields.extra(fetch.parameters, isToken);
+            fields.optional(P::FILL_TIMEOUT, fetch.fillTimeout);
+            fields.value(P::SUBSCRIBER_PRIORITY, fetch.priority, 128);
+            fields.repeated(P::LOCATION_FILTER, fetch.locationFilters);
+            fields.value(P::GROUP_ORDER, fetch.groupOrder, GroupOrder::Default);
+            fields.extra(fetch.parameters, isRangeFilter);
+            fields.value(P::INCLUDE_PROPERTIES, fetch.includeProperties, true);
+        });
+    }
+
+    template <class IO, class Response>
+    bool responseParameters(IO& io, Type type, Response& ok)
+    {
+        return mapParameters(io, type, 0, [&](auto& fields) {
             fields.optional(ParameterType::EXPIRES, ok.expires);
             fields.optional(ParameterType::LARGEST_OBJECT, ok.largest);
         });
@@ -502,14 +536,17 @@ namespace {
             }
             case Type::PUBLISH: {
                 auto* m = io.template field<Publish>(body);
-                return m && io.number(m->requestId) && trackName(io, m->name) && io.number(m->alias.value) && parameters(io, type, m->parameters) &&
-                       trackProperties(io, m->properties);
+                return m && io.number(m->requestId) && trackName(io, m->fullTrackName) && io.number(m->trackAlias.value) &&
+                       publishParameters(io, *m) && trackProperties(io, m->properties);
             }
             case Type::SUBSCRIBE: {
                 auto* m = io.template field<Subscribe>(body);
                 return m && io.number(m->requestId) && trackName(io, m->fullTrackName) && subscribeParameters(io, *m);
             }
-            case Type::FETCH:
+            case Type::FETCH: {
+                auto* m = io.template field<Fetch>(body);
+                return m && io.number(m->requestId) && trackName(io, m->fullTrackName) && fetchParameters(io, *m);
+            }
             case Type::TRACK_STATUS: {
                 auto* m = io.template field<TrackRequest>(body);
                 return m && io.number(m->requestId) && trackName(io, m->name) && parameters(io, type, m->parameters);
@@ -531,16 +568,16 @@ namespace {
             }
             case Type::SUBSCRIBE_OK: {
                 auto* m = io.template field<SubscribeOk>(body);
-                return m && io.number(m->trackAlias.value) && subscribeOkParameters(io, *m) && trackProperties(io, m->properties);
+                return m && io.number(m->trackAlias.value) && responseParameters(io, type, *m) && trackProperties(io, m->properties);
             }
             case Type::REQUEST_OK: {
                 auto* m = io.template field<RequestOk>(body);
-                return m && parameters(io, type, m->parameters) && trackProperties(io, m->properties);
+                return m && responseParameters(io, type, *m) && trackProperties(io, m->properties);
             }
             case Type::FETCH_OK: {
                 auto* m = io.template field<FetchOk>(body);
                 uint64_t count = 0;
-                return m && io.byte(m->endOfTrack) && m->endOfTrack <= 1 && location(io, m->end) && io.number(count) && count == 0 &&
+                return m && io.byte(m->endOfTrack) && m->endOfTrack <= 1 && location(io, m->endLocation) && io.number(count) && count == 0 &&
                        trackProperties(io, m->properties);
             }
             case Type::REQUEST_UPDATE: {

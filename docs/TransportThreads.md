@@ -36,11 +36,18 @@ Session::onMoqMessage → handleRequest → onSubscribe
   → Relay::onSubscribe → NamespaceTree::addTrackSubscriber → Track::addSubscriber
 ```
 
-The codec and relay share `moq::Subscribe` and `moq::SubscribeOk`. When a
-namespace publisher is needed, the relay creates a separate upstream request
-with the track name, priority, group order and new group request. Authorization,
-filters and delivery settings stay on the downstream hop. The request stream
-identifies which subscription a `SUBSCRIBE_OK` answers.
+The codec and relay share `moq::Subscribe`, `moq::Publish`, `moq::Fetch` and
+their responses. Each response is matched by its request stream. A
+`moq::PublishOk` uses the `REQUEST_OK` frame. The pending publication supplies
+the alias, forwarding state and priority. The publisher timestamp and namespace
+filters stay in the relay.
+
+When a namespace publisher is needed, the relay creates an upstream `SUBSCRIBE`
+with the track name, priority, group order and new group request. For `FETCH`,
+it forwards the track name, priority, group order, location filter and fill
+timeout. The relay evaluates authorization and range filters on the downstream
+hop. It resolves a relative start once when opening the fetch, so later objects
+cannot change the lower bound used to validate `FETCH_OK`.
 
 Each `Session` owns one `RequestManager` on the application Reactor. The
 manager assigns request IDs, checks duplicates, binds streams, matches responses

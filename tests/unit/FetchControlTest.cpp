@@ -10,11 +10,11 @@
 
 namespace {
 
-using SendFetchSignature = std::optional<uint64_t> (Session::*)(Fetch, std::weak_ptr<Track>);
-using SendFetchOkSignature = bool (Session::*)(const FetchOk&);
-using AddFetcherSignature = bool (Track::*)(Session*, const Fetch&);
+using SendFetchSignature = std::optional<uint64_t> (Session::*)(moq::Fetch, AbsoluteLocation, std::weak_ptr<Track>);
+using SendFetchOkSignature = bool (Session::*)(uint64_t, moq::FetchOk);
+using AddFetcherSignature = bool (Track::*)(Session*, const moq::Fetch&, moq::Filters, std::optional<uint64_t>);
 using StartPendingFetchesSignature = void (Track::*)(Session*);
-using NotifyFetchOkSignature = bool (Track::*)(Session*, const FetchOk&);
+using NotifyFetchOkSignature = bool (Track::*)(Session*, uint64_t, const moq::FetchOk&);
 using RemoveFetchersSignature = size_t (Track::*)(const FetcherFilter&, const FetcherRemoveEvent&);
 using FetchContextsSignature = const std::map<uint64_t, Session::FetchContext>& (Session::*)() const;
 
@@ -155,11 +155,12 @@ FullTrackName makeFullTrackName()
     return fullTrackName;
 }
 
-Fetch makeFetch(uint64_t requestId, uint64_t group)
+moq::Fetch makeFetch(uint64_t requestId, uint64_t group)
 {
-    Fetch fetch;
+    moq::Fetch fetch;
     fetch.requestId = requestId;
-    fetch.range = {makeFullTrackName(), {group, 0}, {group, 9}};
+    fetch.fullTrackName = makeFullTrackName();
+    fetch.locationFilters.push_back({moq::LocationFilter::Kind::AbsoluteRange, {group, 0}, {group, 9}});
     return fetch;
 }
 
@@ -169,7 +170,7 @@ TEST(FetchControlTest, TrackFetcherUsesSafeDefaults)
     EXPECT_TRUE(fetcher.publisherSession == nullptr);
     EXPECT_TRUE(!fetcher.publisherRequestId.has_value());
     EXPECT_TRUE(fetcher.fetcherSession == nullptr);
-    EXPECT_TRUE(fetcher.fetcherRequestId == 0);
+    EXPECT_TRUE(fetcher.fetch.requestId == 0);
     EXPECT_TRUE(fetcher.state == TrackFetcherState::WaitingPublisher);
 
     TrackPublisher publisher;
@@ -206,9 +207,9 @@ TEST(FetchControlTest, SupportsMultipleRangesWithSessionLocalRequestIds)
     ASSERT_TRUE(first);
     ASSERT_TRUE(second);
     ASSERT_TRUE(other);
-    EXPECT_EQ(10u, first->fetch.range.startLocation.group);
-    EXPECT_EQ(20u, second->fetch.range.startLocation.group);
-    EXPECT_EQ(10u, other->fetch.range.startLocation.group);
+    EXPECT_EQ(10u, first->fetch.locationFilters.at(0).start.group);
+    EXPECT_EQ(20u, second->fetch.locationFilters.at(0).start.group);
+    EXPECT_EQ(10u, other->fetch.locationFilters.at(0).start.group);
 }
 
 TEST(FetchControlTest, FetcherFilterMatchesBothEndpoints)
@@ -217,7 +218,7 @@ TEST(FetchControlTest, FetcherFilterMatchesBothEndpoints)
     auto* publisherSession = reinterpret_cast<Session*>(0x2);
     TrackFetcher fetcher;
     fetcher.fetcherSession = fetcherSession;
-    fetcher.fetcherRequestId = 10;
+    fetcher.fetch.requestId = 10;
     fetcher.publisherSession = publisherSession;
     fetcher.publisherRequestId = 20;
     fetcher.state = TrackFetcherState::WaitingFetchOk;

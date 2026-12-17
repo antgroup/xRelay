@@ -43,8 +43,8 @@ public:
     virtual RequestErrorCode
     onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) = 0;
 
-    virtual std::shared_ptr<Track> onPublish(Session* session, const Publish& publish) = 0;
-    virtual void onPublishOk(Session* session, const Publish& publish, const PublishOk& publishOk) = 0;
+    virtual std::shared_ptr<Track> onPublish(Session* session, const moq::Publish& publish, uint64_t seqTimestamp) = 0;
+    virtual void onPublishOk(Session* session, const moq::Publish& publish, const SubscribeExtInfo& info) = 0;
     virtual void onPublishDraining(Session* session, const FullTrackName& name, const PublishDone& done) = 0;
     virtual RequestErrorCode onPublishDone(Session* session, const FullTrackName& fullTrackName, const PublishDone& publishDone) = 0;
 
@@ -57,10 +57,10 @@ public:
     virtual RequestErrorCode onUnsubscribe(Session* session, const FullTrackName& fullTrackName, uint64_t requestId) = 0;
     virtual std::optional<moq::RequestOk> trackStatus(const FullTrackName& name) = 0;
 
-    virtual void onFetch(Session* session, const Fetch& fetch) = 0;
+    virtual void onFetch(Session* session, const moq::Fetch& fetch, moq::Filters filters) = 0;
     virtual void onTrackEmpty(const std::shared_ptr<Track>& track) = 0;
     virtual bool onFetchPriority(Session* session, const FullTrackName& name, uint64_t id, uint8_t priority) = 0;
-    virtual void onFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk) = 0;
+    virtual void onFetchOk(Session* session, const moq::Fetch& fetch, const moq::FetchOk& fetchOk) = 0;
     virtual void onFetchError(Session* session, const FullTrackName& fullTrackName, const RequestError& error) = 0;
     virtual void onFetchCancel(Session* session, const FullTrackName& fullTrackName, const FetchCancel& fetchCancel) = 0;
 
@@ -99,7 +99,6 @@ public:
     struct PublishAliasInstance
     {
         std::shared_ptr<Track> track;
-        std::string tiid;
         uint64_t requestId = 0;
         uint64_t publicationId = 0;
         uint64_t startedStreamCount = 0;
@@ -172,10 +171,10 @@ public:
     void sendSubscribeNamespaceOk(SubscribeNamespaceOk subscribeNamespaceOk);
     void sendPublishNamespaceOk(PublishNamespaceOk publishNamespaceOk);
 
-    void onPublish(const Publish& publish);
+    void onPublish(const moq::Publish& publish, uint64_t seqTimestamp = 0);
     void sendPublishSkipped(const FullTrackName& name);
-    uint64_t sendPublish(Publish publish);
-    void onPublishOk(const PublishOk& publishOk);
+    uint64_t sendPublish(moq::Publish publish, uint64_t seqTimestamp);
+    void onPublishOk(uint64_t requestId, const moq::PublishOk& ok);
     void onPublishDone(PublishDone publishDone);
     virtual void sendPublishDone(const FullTrackName& fullTrackName, PublishDone publishDone);
     std::optional<TrackAlias> bindDownstreamAlias(uint64_t requestId, uint64_t seqTimestamp);
@@ -191,10 +190,10 @@ public:
     void onUnsubscribe(const UnSubscribe& unSubscribe);
     void sendUnSubscribe(const FullTrackName& fullTrackName, const UnSubscribe& unSubscribe);
 
-    void onFetch(const Fetch& fetch);
-    std::optional<uint64_t> sendFetch(Fetch fetch, std::weak_ptr<Track> track);
-    void onFetchOk(const FetchOk& fetchOk);
-    bool sendFetchOk(const FetchOk& fetchOk);
+    void onFetch(const moq::Fetch& fetch, moq::Filters filters);
+    std::optional<uint64_t> sendFetch(moq::Fetch fetch, AbsoluteLocation startLocation, std::weak_ptr<Track> track);
+    void onFetchOk(uint64_t requestId, const moq::FetchOk& fetchOk);
+    bool sendFetchOk(uint64_t requestId, moq::FetchOk fetchOk);
     void onFetchCancel(const FetchCancel& fetchCancel);
     void cancelFetch(const FetchCancel& fetchCancel);
 
@@ -313,22 +312,17 @@ public:
 
 private:
     using RejectRequest = std::function<void(moq::RequestErrorCode)>;
-    struct TrackOptions;
 
     void handleRequest(StreamId stream, const moq::Message& message);
     void onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq::Filters filters, const RejectRequest& reject);
-    void handleTrackRequest(StreamId stream,
-                            moq::Type type,
-                            const moq::TrackRequest& request,
-                            const moq::Publish* publish,
-                            moq::Filters filters,
-                            const RejectRequest& reject);
+    void handlePublish(StreamId stream, const moq::Publish& publish, const RejectRequest& reject);
+    void handleTrackStatus(StreamId stream, const moq::TrackRequest& request, const RejectRequest& reject);
     void
     handleNamespaceRequest(StreamId stream, moq::Type type, const moq::NamespaceRequest& request, moq::Filters filters, const RejectRequest& reject);
     void handleFollowup(StreamId stream, const moq::Message& message);
     void handleResponse(uint64_t id, const moq::Message& message, const RequestManager::RequestContext& pending);
-    void handlePublisherState(uint64_t id, const moq::Parameters& parameters, bool updateAccepted);
-    bool readTrackOptions(moq::Type type, const moq::Parameters& parameters, TrackOptions& options, const RejectRequest& reject);
+    void handlePublisherState(uint64_t id, const std::optional<AbsoluteLocation>& largest, bool updateAccepted);
+    bool readSubscriptionUpdate(const moq::Parameters& parameters, SubscribeUpdate& update, const RejectRequest& reject);
     bool readFill(const std::string& bytes, const moq::Filters& filters, moq::Fill& fill, const RejectRequest& reject);
     bool checkTokens(const moq::Parameters& parameters, const RejectRequest& reject);
 
@@ -351,7 +345,7 @@ private:
 
     void registerNamespaceSubscription(const SubscribeNamespace& subscribeNamespace);
     bool overlapsNamespace(const TrackNamespace& prefix, bool discovery, uint64_t id) const;
-    void bindTrackAlias(TrackAlias alias, uint64_t requestId, const std::string& tiid, std::shared_ptr<Track> track);
+    void bindTrackAlias(TrackAlias alias, uint64_t requestId, std::shared_ptr<Track> track);
 
     void handleRequestUpdate(uint64_t id, StreamId stream, const moq::Update& update);
     void updateSubscription(uint64_t id, const moq::Update& wire, TrackSubscription& state, const RejectRequest& reject);

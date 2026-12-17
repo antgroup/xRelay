@@ -22,13 +22,16 @@ public:
     };
     struct PublishContext
     {
-        Publish publish;
+        moq::Publish publish;
         TrackAlias sourceAlias;
-        uint64_t seqTimestamp;
+        uint64_t seqTimestamp = 0;
+        moq::Filters filters;
     };
     struct FetchRequestContext
     {
-        Fetch fetch;
+        moq::Fetch fetch;
+        // A relative start is resolved against the publisher when the FETCH is opened.
+        AbsoluteLocation startLocation;
     };
     using RequestContext = std::variant<SubscribeContext, PublishContext, FetchRequestContext>;
 

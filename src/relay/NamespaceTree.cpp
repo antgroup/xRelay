@@ -248,7 +248,7 @@ bool NamespaceTree::eraseTrackAndPrune(const NamespacePath& leafPath, std::strin
     return pruneEmptyPath(leafPath);
 }
 
-std::shared_ptr<Track> NamespaceTree::setTrackPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo)
+std::shared_ptr<Track> NamespaceTree::setTrackPublisher(const moq::Publish& publish, Session* pub, uint64_t seqTimestamp)
 {
     const FullTrackName& fullTrackName = publish.fullTrackName;
     std::shared_ptr<Track> track;
@@ -257,11 +257,11 @@ std::shared_ptr<Track> NamespaceTree::setTrackPublisher(const Publish& publish, 
         const NamespacePath& leafPath = fullTrackName.trackNamespace.segments;
         auto& node = ensureNodeUnlocked(leafPath);
         track = node.getOrCreateTrack(fullTrackName);
-        if (!track->setPublisher(publish, pub, publisherExtInfo)) {
+        if (!track->setPublisher(publish, pub, seqTimestamp)) {
             return nullptr;
         }
 
-        publishNewTrack(track, publish);
+        publishNewTrack(track);
     }
     MOQ_LOG_INFO("[Namespace][set_track_publisher] ftn:{}", fullTrackName.describe());
     return track;
@@ -555,12 +555,12 @@ bool NamespaceTree::addNamespaceSubscriber(const SubscribeNamespace& subscribeNa
     return true;
 }
 
-std::shared_ptr<Track> NamespaceTree::addTrackFetcher(const Fetch& fetch, Session* session, Session* publisher)
+std::shared_ptr<Track> NamespaceTree::addTrackFetcher(const moq::Fetch& fetch, Session* session, Session* publisher, moq::Filters filters)
 {
-    const FullTrackName& fullTrackName = fetch.range.fullTrackName;
+    const FullTrackName& fullTrackName = fetch.fullTrackName;
 
     auto track = ensureTrack(fullTrackName);
-    if (!track->addFetcher(session, fetch)) {
+    if (!track->addFetcher(session, fetch, std::move(filters))) {
         pruneTrackIfEmpty(fullTrackName, track);
         return nullptr;
     }
@@ -570,14 +570,15 @@ std::shared_ptr<Track> NamespaceTree::addTrackFetcher(const Fetch& fetch, Sessio
     return track;
 }
 
-bool NamespaceTree::notifyFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk)
+bool NamespaceTree::notifyFetchOk(Session* session, const moq::Fetch& fetch, const moq::FetchOk& fetchOk)
 {
+    const auto& fullTrackName = fetch.fullTrackName;
     auto track = findTrack(fullTrackName);
     if (!track) {
         return false;
     }
 
-    const bool notified = track->notifyFetchOk(session, fetchOk);
+    const bool notified = track->notifyFetchOk(session, fetch.requestId, fetchOk);
     pruneTrackIfEmpty(fullTrackName, track);
     return notified;
 }
@@ -606,28 +607,14 @@ void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, 
             if (!track->publisher().session || track->publisher().session == session) {
                 continue;
             }
-            FullTrackName fullTrackName;
-            fullTrackName.trackNamespace = track->trackNamespace_;
-            fullTrackName.trackName = track->trackName_;
             auto subscriberIt = std::find_if(track->subscribers().begin(), track->subscribers().end(),
                                              [session](const TrackSubscriber& subscriber) { return subscriber.session == session; });
             if (subscriberIt != track->subscribers().end()) {
                 MOQ_LOG_INFO("[Namespace][publish_existing_tracks_to_subscriber] skip existing subscriber, ftn:{}, session:{}",
-                             fullTrackName.describe(), session->logPrefix_);
+                             FullTrackName{track->trackNamespace_, track->trackName_}.describe(), session->logPrefix_);
                 continue;
             }
-            Publish publish;
-            publish.fullTrackName = fullTrackName;
-            publish.trackAlias = track->sourceAlias_;  // sendPublish assigns the downstream alias.
-            publish.groupOrder = GroupOrder::OldestFirst;
-            publish.forward = forward;
-            publish.properties = track->publisher().properties;
-            publish.largest = track->publisher().largest;
-            RelayParameters publishParams;
-            if (track->getPublishParamsCache(publishParams)) {
-                publish.params = publishParams;
-            }
-            session->sendPublish(publish);
+            session->sendPublish(track->makePublish(forward), track->publisher().seqTimestamp);
         }
         for (auto& [childName, child] : cur->children()) {
             visit(child.get());
@@ -655,28 +642,17 @@ void NamespaceTree::sendExistingNamespaces(const TrackNamespace& prefix, Session
     visit(node);
 }
 
-void NamespaceTree::publishNewTrack(const std::shared_ptr<Track>& track, const Publish& sourcePublish)
+void NamespaceTree::publishNewTrack(const std::shared_ptr<Track>& track)
 {
     Node* cur = root_.get();
-    const auto& path = sourcePublish.fullTrackName.trackNamespace.segments;
+    const auto& path = track->trackNamespace_.segments;
     for (size_t depth = 0; cur; ++depth) {
         for (auto& subscriber : cur->namespaceSubscribers_) {
             if (subscriber.discoveryOnly || !subscriber.session || subscriber.session == track->publisher().session ||
                 subscriber.subscribeErrorSent || !subscriber.subscribeOkSent) {
                 continue;
             }
-            Publish publish;
-            publish.fullTrackName = sourcePublish.fullTrackName;
-            publish.trackAlias = track->sourceAlias_;
-            publish.groupOrder = GroupOrder::OldestFirst;
-            publish.forward = subscriber.forward;
-            publish.properties = track->publisher().properties;
-            publish.largest = track->publisher().largest;
-            RelayParameters publishParams;
-            if (track->getPublishParamsCache(publishParams)) {
-                publish.params = publishParams;
-            }
-            subscriber.session->sendPublish(publish);
+            subscriber.session->sendPublish(track->makePublish(subscriber.forward), track->publisher().seqTimestamp);
         }
         if (depth == path.size())
             break;

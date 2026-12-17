@@ -122,7 +122,7 @@ namespace {
         req.priority = 255;
         req.locationFilters.push_back({LocationFilter::Kind::AbsoluteRange, {12, 3}, {16, 2}});
         expectFrame({Type::SUBSCRIBE, req}, {3, 0, 21, 0x80, 0x80, 2, 2, 'a', 'b', 1, 0, 1, 't', 3, 0x10, 0, 0x10, 0xff, 1, 4, 12, 3, 4, 2});
-        expectFrame({Type::FETCH, TrackRequest{}}, {0x16, 0, 4, 0, 0, 0, 0});
+        expectFrame({Type::FETCH, Fetch{}}, {0x16, 0, 4, 0, 0, 0, 0});
         expectFrame({Type::TRACK_STATUS, TrackRequest{}}, {0xd, 0, 4, 0, 0, 0, 0});
     }
 
@@ -175,7 +175,7 @@ namespace {
         const Properties properties{{0xe, uint64_t{128}}, {0x79, std::string("X")}};
         Publish publish;
         publish.requestId = 2;
-        publish.alias = 3;
+        publish.trackAlias = 3;
         publish.properties = properties;
         expectFrame({Type::PUBLISH, publish}, {0x1d, 0, 11, 2, 0, 0, 3, 0, 0xe, 0x80, 0x80, 0x6b, 1, 'X'});
         expectFrame({Type::SUBSCRIBE_OK, SubscribeOk{3, AbsoluteLocation{5, 7}, properties}},
@@ -191,10 +191,51 @@ namespace {
     {
         Publish publish;
         publish.requestId = 2;
-        publish.alias = 3;
+        publish.trackAlias = 3;
         expectFrame({Type::PUBLISH, publish}, {0x1d, 0, 5, 2, 0, 0, 3, 0});
-        publish.parameters.push_back({P::LARGEST_OBJECT, AbsoluteLocation{64, 257}});
+        publish.largest = AbsoluteLocation{64, 257};
         expectFrame({Type::PUBLISH, publish}, {0x1d, 0, 9, 2, 0, 0, 3, 1, 9, 64, 0x81, 1});
+    }
+
+    TEST(MoqCodec, PublishAndRequestOkUseTypedParametersInWireOrder)
+    {
+        Publish pub;
+        pub.trackAlias = 7;
+        pub.timeouts = {0, 4};
+        pub.parameters = {{P::AUTHORIZATION_TOKEN, std::string("a")}, {P::AUTHORIZATION_TOKEN, std::string("b")}};
+        pub.expires = 0;
+        pub.largest = AbsoluteLocation{5, 7};
+        pub.forward = false;
+        pub.priority = 255;
+        pub.filter = LocationFilter{};
+        pub.groupOrder = GroupOrder::OldestFirst;
+        pub.properties = {{14, uint64_t{30}}};
+        expectFrame({Type::PUBLISH, pub},
+                    {0x1d, 0, 30, 0, 0, 0, 7, 10, 2, 0, 1, 1, 'a', 0, 1, 'b', 3, 4, 2, 0, 1, 5, 7, 7, 0, 16, 255, 1, 0, 1, 1, 14, 30});
+        expectFrame({Type::REQUEST_OK, PublishOk{0, {}, {}}}, {7, 0, 3, 1, 8, 0});
+        expectFrame({Type::REQUEST_OK, RequestOk{12, AbsoluteLocation{5, 7}, {}}}, {7, 0, 6, 2, 8, 12, 1, 5, 7});
+
+        Bytes out(128);
+        pub.parameters = {{P::OBJECTID_FILTER, std::string{0, 3}}};
+        EXPECT_EQ(encodeMessage(out.data(), out.size(), {Type::PUBLISH, pub}), 0u);
+    }
+
+    TEST(MoqCodec, FetchAndFetchOkUseTypedParametersInWireOrder)
+    {
+        Fetch fetch;
+        fetch.fillTimeout = 0;
+        fetch.priority = 0;
+        fetch.groupOrder = GroupOrder::NewestFirst;
+        fetch.includeProperties = false;
+        fetch.locationFilters = {{LocationFilter::Kind::NextObject}};
+        fetch.parameters = {{P::AUTHORIZATION_TOKEN, std::string("a")}, {P::OBJECTID_FILTER, std::string{0, 3}}};
+        expectFrame({Type::FETCH, fetch}, {0x16, 0, 21, 0, 0, 0, 7, 3, 1, 'a', 7, 0, 22, 0, 1, 5, 1, 2, 4, 2, 0, 3, 15, 0});
+        expectFrame({Type::FETCH_OK, FetchOk{1, {4, 2}, {{14, uint64_t{30}}}}}, {0x18, 0, 6, 1, 4, 2, 0, 14, 30});
+        expectInvalid({0x18, 0, 4, 2, 4, 2, 0});
+        expectInvalid({0x18, 0, 4, 0, 4, 2, 1});
+        Bytes out(128);
+        fetch.parameters = {{P::SUBSCRIBER_PRIORITY, uint64_t{12}}};
+        EXPECT_EQ(encodeMessage(out.data(), out.size(), {Type::FETCH, fetch}), 0u);
     }
 
     TEST(MoqCodec, DatagramFlagsAndProperties)

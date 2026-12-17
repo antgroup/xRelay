@@ -24,7 +24,7 @@ public:
     bool eraseTrack(const NamespacePath& leafPath, std::string_view trackId);
     bool eraseTrackAndPrune(const NamespacePath& leafPath, std::string_view trackId);
 
-    std::shared_ptr<Track> setTrackPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo);
+    std::shared_ptr<Track> setTrackPublisher(const moq::Publish& publish, Session* pub, uint64_t seqTimestamp);
     size_t removePublishers(const FullTrackName& fullTrackName, const PublisherFilter& filter, const PublisherRemoveEvent& event);
     Session* findTrackPublisher(const FullTrackName& fullTrackName, const PublisherFilter& filter = {});
     RequestErrorCode addNamespacePublisher(const PublishNamespace& publishNamespace, Session* publisher);
@@ -39,13 +39,13 @@ public:
     bool isNamespaceSubscriber(const FullTrackName& fullTrackName, Session* sub) const;
     bool addNamespaceSubscriber(const SubscribeNamespace& subscribeNamespace, Session* sub, const SubscribeExtInfo& subscribeExtInfo);
 
-    std::shared_ptr<Track> addTrackFetcher(const Fetch& fetch, Session* session, Session* publisher);
-    bool notifyFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk);
+    std::shared_ptr<Track> addTrackFetcher(const moq::Fetch& fetch, Session* session, Session* publisher, moq::Filters filters);
+    bool notifyFetchOk(Session* session, const moq::Fetch& fetch, const moq::FetchOk& fetchOk);
     size_t removeFetchers(const FullTrackName& fullTrackName, const FetcherFilter& filter, const FetcherRemoveEvent& event);
 
     void publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, bool forward = true);
     void sendExistingNamespaces(const TrackNamespace& prefix, Session* session, uint64_t requestId);
-    void publishNewTrack(const std::shared_ptr<Track>& track, const Publish& publish);
+    void publishNewTrack(const std::shared_ptr<Track>& track);
 
     std::shared_ptr<BizTrack> addBizEndpoint(const FullTrackName& name, Session& session, StreamId streamId);
     void removeBizEndpoint(const FullTrackName& name, Session& session, StreamId streamId);

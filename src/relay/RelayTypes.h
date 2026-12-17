@@ -32,32 +32,6 @@ enum class RequestErrorCode : uint32_t {
     CANCELLED = std::numeric_limits<uint32_t>::max(),
 };
 
-struct Publish
-{
-    uint64_t requestId{0};
-    FullTrackName fullTrackName;
-    TrackAlias trackAlias{0};
-    GroupOrder groupOrder{GroupOrder::Default};
-    std::optional<AbsoluteLocation> largest;
-    bool forward{true};
-    RelayParameters params;
-    std::string tiid;
-    moq::Properties properties;
-    moq::Filters filters;
-    moq::DeliveryTimeouts timeouts;
-};
-
-struct PublishOk
-{
-    uint64_t requestId;
-    bool forward;
-    uint8_t subscriberPriority;
-    GroupOrder groupOrder;
-    LocationType locType;
-    std::optional<AbsoluteLocation> start;
-    std::optional<uint64_t> endGroup;
-};
-
 struct PublishDone
 {
     uint64_t requestId;
@@ -72,34 +46,6 @@ struct PublishDone
 struct UnSubscribe
 {
     uint64_t requestId;
-};
-
-struct FetchRange
-{
-    FullTrackName fullTrackName;
-    AbsoluteLocation startLocation;
-    AbsoluteLocation endLocation;
-    std::optional<moq::LocationFilter> filter;
-    moq::Filters filters;
-    std::optional<uint64_t> fillSubscription;
-    std::optional<uint64_t> timeout;
-};
-
-struct Fetch
-{
-    uint64_t requestId{0};
-    uint8_t subscriberPriority{128};
-    GroupOrder groupOrder{GroupOrder::Default};
-    FetchRange range;
-};
-
-struct FetchOk
-{
-    uint64_t requestId{0};
-    GroupOrder groupOrder{GroupOrder::OldestFirst};
-    bool endOfTrack{false};
-    AbsoluteLocation endLocation;
-    moq::Properties properties;
 };
 
 struct FetchCancel
@@ -174,9 +120,6 @@ struct GoAway
     uint64_t timeoutMs = 0;
 };
 
-constexpr uint64_t kEightByteLimit = (UINT64_C(1) << (7 * 8)) - 1;
-constexpr AbsoluteLocation kLocationMin;
-constexpr AbsoluteLocation kLocationMax{kEightByteLimit, kEightByteLimit};
 constexpr uint64_t PARAM_KEY_SEQ_TIMESTAMP = 0xA3;
 
 namespace relay {
@@ -239,33 +182,6 @@ inline std::optional<uint64_t> extractSeqTimestamp(const RelayParameters& params
         return seqTimestamp;
     }
     return std::nullopt;
-}
-
-inline void upsertSeqTimestamp(RelayParameters& params, uint64_t seqTimestamp)
-{
-    for (auto& [key, value] : params) {
-        if (key != PARAM_KEY_SEQ_TIMESTAMP) {
-            continue;
-        }
-
-        neb::CJsonObject obj;
-        if (!value.empty()) {
-            obj.Parse(value);
-        }
-        uint64_t oldSeqTimestamp = 0;
-        if (obj.Get("seqTimestamp", oldSeqTimestamp)) {
-            obj.Replace("seqTimestamp", static_cast<uint64>(seqTimestamp));
-        }
-        else {
-            obj.Add("seqTimestamp", static_cast<uint64>(seqTimestamp));
-        }
-        value = obj.ToString();
-        return;
-    }
-
-    neb::CJsonObject obj;
-    obj.Add("seqTimestamp", static_cast<uint64>(seqTimestamp));
-    params.emplace_back(PARAM_KEY_SEQ_TIMESTAMP, obj.ToString());
 }
 
 }  // namespace relay

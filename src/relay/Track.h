@@ -53,9 +53,6 @@ struct TrackPublisher
     moq::DeliveryTimeouts timeouts;
     uint8_t defaultPriority = 128;
     moq::Properties properties;
-    std::optional<RelayParameters> cachedParams;
-    std::optional<AbsoluteLocation> start;
-    std::optional<uint64_t> endGroup;
     uint8_t priority = 128;
     bool forward = true;
 
@@ -77,22 +74,9 @@ struct TrackPublisher
         outstandingGroup.reset();
         largest.reset();
         properties.clear();
-        cachedParams.reset();
-        start.reset();
-        endGroup.reset();
         priority = 128;
         forward = true;
     }
-};
-
-struct PublisherExtInfo
-{
-    std::string pubNamespace;
-    uint64_t seqTimestamp = 0;
-    std::optional<AbsoluteLocation> start;
-    std::optional<uint64_t> endGroup;
-    uint8_t priority = 128;
-    bool forward = true;
 };
 
 struct SubscribeExtInfo
@@ -146,10 +130,11 @@ struct TrackFetcher
     Session* publisherSession = nullptr;
     std::optional<uint64_t> publisherRequestId;
     Session* fetcherSession = nullptr;
-    uint64_t fetcherRequestId = 0;
-    FetchRange range;
-    uint8_t subscriberPriority = 128;
-    GroupOrder groupOrder = GroupOrder::Default;
+    moq::Fetch fetch;
+    moq::Filters filters;
+    std::optional<uint64_t> fillSubscription;
+    AbsoluteLocation startLocation;
+    AbsoluteLocation endLocation{UINT64_MAX, UINT64_MAX};
     TrackFetcherState state = TrackFetcherState::WaitingPublisher;
     std::optional<uint64_t> publisherStreamId;
     bool fetcherStreamStarted = false;
@@ -216,7 +201,7 @@ struct FetcherFilter
     {
         const bool sessionMatches = !session || fetcher.fetcherSession == session || fetcher.publisherSession == session;
         return sessionMatches && (!fetcherSession || fetcher.fetcherSession == fetcherSession) &&
-               (!fetcherRequestId || fetcher.fetcherRequestId == *fetcherRequestId) &&
+               (!fetcherRequestId || fetcher.fetch.requestId == *fetcherRequestId) &&
                (!publisherSession || fetcher.publisherSession == publisherSession) &&
                (!publisherRequestId || fetcher.publisherRequestId == publisherRequestId) && (!state || fetcher.state == *state);
     }
@@ -298,8 +283,9 @@ public:
     Track();
     virtual ~Track();
 
-    bool setPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo);
+    bool setPublisher(const moq::Publish& publish, Session* pub, uint64_t seqTimestamp);
     void rebindPublisher(const moq::Subscribe& subscribe, const moq::SubscribeOk& ok);
+    moq::Publish makePublish(bool forward = true) const;
     void updateLargest(const AbsoluteLocation& location)
     {
         publisher_.updateLargest(location);
@@ -311,20 +297,6 @@ public:
     // Notify waiting subscribers and start pending fetches.
     void onPublisherReady();
     void removePublisher(const PublisherRemoveEvent& event);
-    void setPublishParamsCache(const RelayParameters& params)
-    {
-        publisher_.cachedParams = params;
-    }
-
-    bool getPublishParamsCache(RelayParameters& params) const
-    {
-        if (publisher_.cachedParams.has_value()) {
-            params = *publisher_.cachedParams;
-            return true;
-        }
-        return false;
-    }
-
     bool addSubscriber(Session* s, const moq::Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
     bool updateSubscriber(Session* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
     void notifySubscribeOk(TrackSubscriber& subscriber);
@@ -348,11 +320,11 @@ public:
     virtual void onEndOfStream(const SubgroupHeader& subGroupHeader) override;
     virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
 
-    bool addFetcher(Session* session, const Fetch& fetch);
+    bool addFetcher(Session* session, const moq::Fetch& fetch, moq::Filters filters, std::optional<uint64_t> fillSubscription = std::nullopt);
     void startPendingFetches(Session* session);
     bool updateFetchPriority(Session* session, uint64_t id, uint8_t priority);
     void migrateFetch(Session* session, uint64_t requestId, uint64_t timeoutMs);
-    bool notifyFetchOk(Session* session, const FetchOk& fetchOk);
+    bool notifyFetchOk(Session* session, uint64_t requestId, const moq::FetchOk& fetchOk);
     void onFetchStreamBegin(Session* source, uint64_t requestId, uint64_t streamId);
     void onFetchObjectHeader(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
     void onFetchObjectStatus(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);

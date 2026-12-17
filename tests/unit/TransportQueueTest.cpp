@@ -598,7 +598,7 @@ TEST_F(NativeQuicTest, NativePublishSubscribeAndForwardOverQuic)
         auto processed = std::make_shared<std::promise<bool>>();
         ASSERT_TRUE(server->runInReactor([relay = relay, processed] {
             const auto status = relay->trackStatus({TrackNamespace({"a"}), "v"});
-            processed->set_value(status && !status->parameters.empty());
+            processed->set_value(status && status->largest);
         }));
         auto result = processed->get_future();
         ASSERT_EQ(result.wait_until(deadline), std::future_status::ready);

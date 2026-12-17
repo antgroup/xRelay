@@ -146,11 +146,6 @@ struct TrackRequest
     FullTrackName name;
     Parameters parameters;
 };
-struct Publish : TrackRequest
-{
-    TrackAlias alias;
-    Properties properties;
-};
 struct NamespaceRequest
 {
     uint64_t requestId = 0;
@@ -161,17 +156,6 @@ struct Update
 {
     uint64_t requestId = 0;
     Parameters parameters;
-};
-struct RequestOk
-{
-    Parameters parameters;
-    Properties properties;
-};
-struct FetchOk
-{
-    uint8_t endOfTrack = 0;
-    AbsoluteLocation end;
-    Properties properties;
 };
 struct Redirect
 {
@@ -200,6 +184,7 @@ struct Message
                  Subscribe,
                  TrackRequest,
                  Publish,
+                 Fetch,
                  NamespaceRequest,
                  Update,
                  SubscribeOk,

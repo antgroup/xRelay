@@ -186,7 +186,7 @@ struct Client
                 setup = true;
             }
             else if (fetching && publisher && frame.type == Type::FETCH) {
-                const auto id = std::get<moq::TrackRequest>(frame.body).requestId;
+                const auto id = std::get<moq::Fetch>(frame.body).requestId;
                 stream->requestId = id;
                 requests[id] = stream;
                 fetchRequests.push_back(id);
@@ -635,8 +635,8 @@ struct Client
             if (publisher) {
                 moq::Publish message;
                 message.requestId = id;
-                message.name = name;
-                message.alias = TrackAlias(track + 1);
+                message.fullTrackName = name;
+                message.trackAlias = TrackAlias(track + 1);
                 startRequest(id, {moq::Type::PUBLISH, message});
             }
             else
@@ -670,7 +670,8 @@ bool checkFetchCancel(const char* address, int port, const std::string& ns)
         return false;
     auto request = [&](uint64_t id) {
         moq::LocationFilter filter{moq::LocationFilter::Kind::AbsoluteRange, {1, 0}, {1, 9}};
-        moq::TrackRequest message{id, {TrackNamespace({ns}), "fetch_audio"}, {{moq::ParameterType::LOCATION_FILTER, filter}}};
+        moq::Fetch message{id, {TrackNamespace({ns}), "fetch_audio"}};
+        message.locationFilters.push_back(filter);
         sub.startRequest(id, {moq::Type::FETCH, message});
     };
     auto accept = [&](uint64_t id) { pub.sendFrame(pub.requests.at(id), {moq::Type::FETCH_OK, moq::FetchOk{0, {1, 1}, {}}}, true); };
