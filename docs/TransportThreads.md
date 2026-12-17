@@ -2,7 +2,11 @@
 
 xRelay keeps session, namespace and track state on one application reactor.
 QUIC connections and WebSocket connections stay on their transport owner threads.
-Transport commands use connection IDs and copy payloads before enqueueing them.
+Transport commands use connection IDs. After checking the inbound publication,
+`Connection` copies each subgroup object fragment out of the parser buffer once.
+The application event and downstream writes share that immutable payload.
+Each queued write still counts the full fragment size against its own budget.
+Pending transport writes and WebSocket framing can make additional copies.
 Application code must not retain transport pointers. Connection and lifecycle
 callbacks run on the application reactor. Transport owners query
 `TransportObserver::moqStreamLimit()` synchronously, so the implementation must

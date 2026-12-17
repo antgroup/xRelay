@@ -92,8 +92,7 @@ public:
     virtual void onObjectPayload(MediaStreamContext stream,
                                  const SubgroupHeader& subgroup,
                                  const SubgroupObjectHeader& object,
-                                 const uint8_t* data,
-                                 size_t size,
+                                 const SharedPayload& payload,
                                  bool complete,
                                  bool fin)
     {

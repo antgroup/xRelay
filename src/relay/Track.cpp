@@ -584,11 +584,11 @@ void Track::onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupO
 
 void Track::onObjectPayload(const SubgroupHeader& subGroupHeader,
                             const SubgroupObjectHeader& header,
-                            const uint8_t* payload,
-                            size_t size,
+                            const SharedPayload& payload,
                             bool objectComplete,
                             bool streamEof)
 {
+    const auto size = payload->size();
     MOQ_LOG_DEBUG("[Track][onObjectPayload] ns:{} track:{} alias:{} gid:{} sgid:{} oid:{} sz:{} eof:{} subs:{}", trackNamespace_.describe(),
                   trackName_, subGroupHeader.trackAlias.value, subGroupHeader.groupId, subGroupHeader.subgroupId, header.objectId, size, streamEof,
                   subscribers_.size());
@@ -605,7 +605,7 @@ void Track::onObjectPayload(const SubgroupHeader& subGroupHeader,
             subscriber.activeSubgroups.erase(current);
         auto outgoing = subGroupHeader;
         outgoing.trackAlias = *subscriber.downstreamAlias;
-        const int sent = subscriber.session->relayObjectPayload(outgoing, payload, size, streamEof);
+        const int sent = subscriber.session->relayObjectPayload(outgoing, payload, streamEof);
         if (sent > 0) {
             subscriber.payloadBytes->fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
         }

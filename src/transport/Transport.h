@@ -230,7 +230,7 @@ public:
     virtual ssize_t relaySubgroupBegin(uint64_t conn, const SubgroupHeader& subgroup) = 0;
     virtual ssize_t relayObjectHeader(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) = 0;
     virtual ssize_t relayObjectStatus(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) = 0;
-    virtual ssize_t relayObjectPayload(uint64_t conn, const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin) = 0;
+    virtual ssize_t relayObjectPayload(uint64_t conn, const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin) = 0;
     virtual ssize_t relayEndOfStream(uint64_t conn, const SubgroupHeader& subgroup) = 0;
 
     virtual void setFetchDescending(uint64_t connId, uint64_t request, bool enabled) = 0;

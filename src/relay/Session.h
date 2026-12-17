@@ -213,8 +213,7 @@ public:
     void onObjectPayload(MediaStreamContext stream,
                          const SubgroupHeader& subgroup,
                          const SubgroupObjectHeader& object,
-                         const uint8_t* data,
-                         size_t size,
+                         const SharedPayload& payload,
                          bool complete,
                          bool fin) override;
     void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) override;
@@ -227,7 +226,7 @@ public:
     int relaySubgroupBegin(const SubgroupHeader& header);
     int relayObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
     int relayObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
-    int relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* payload, size_t size, bool fin);
+    int relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin);
     int relayEndOfStream(const SubgroupHeader& subgroup);
     int relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
 

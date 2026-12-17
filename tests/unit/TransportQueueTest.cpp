@@ -101,23 +101,18 @@ public:
                 gate->gate.wait_for(12s);
             }
         }
-        void onObjectPayload(MediaStreamContext stream,
-                             const SubgroupHeader&,
-                             const SubgroupObjectHeader&,
-                             const uint8_t* data,
-                             size_t size,
-                             bool,
-                             bool) override
+        void onObjectPayload(MediaStreamContext stream, const SubgroupHeader&, const SubgroupObjectHeader&, const SharedPayload& payload, bool, bool)
+            override
         {
             auto* gate = peer.mediaGate.load();
-            if (size && !gate->sawPayload.exchange(true)) {
+            if (!payload->empty() && !gate->sawPayload.exchange(true)) {
                 // The owner has already closed the saturated peer before the application resumes.
                 EXPECT_EQ(connection, gate->connectionId);
                 ASSERT_TRUE(subgroup);
                 EXPECT_EQ(stream.id, subgroup->id);
                 EXPECT_EQ(stream.beforeSetup, subgroup->beforeSetup);
-                ASSERT_EQ(size, 1u);
-                EXPECT_EQ(data[0], 42u);
+                ASSERT_EQ(payload->size(), 1u);
+                EXPECT_EQ(payload->front(), 42u);
             }
         }
         void onStreamData(uint64_t id, StreamId stream, const uint8_t* data, size_t size, bool end, bool) override

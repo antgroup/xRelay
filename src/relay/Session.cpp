@@ -1939,14 +1939,13 @@ void Session::onObjectStatus(MediaStreamContext context, const SubgroupHeader& s
 void Session::onObjectPayload(MediaStreamContext context,
                               const SubgroupHeader& subgroup,
                               const SubgroupObjectHeader& object,
-                              const uint8_t* data,
-                              size_t size,
+                              const SharedPayload& payload,
                               bool complete,
                               bool fin)
 {
     const auto* stream = acceptMediaStream(context);
     if (auto track = findTrackByAlias(subgroup.trackAlias, stream))
-        track->onObjectPayload(subgroup, object, data, size, complete, fin);
+        track->onObjectPayload(subgroup, object, payload, complete, fin);
 }
 
 void Session::onEndOfStream(MediaStreamContext context, const SubgroupHeader& subgroup)
@@ -2027,9 +2026,9 @@ int Session::relayObjectStatus(const SubgroupHeader& subgroup, const SubgroupObj
     return isAttached() ? std::max<ssize_t>(0, transport_->relayObjectStatus(connId_, subgroup, object)) : 0;
 }
 
-int Session::relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* bytes, size_t size, bool fin)
+int Session::relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin)
 {
-    return isAttached() ? std::max<ssize_t>(0, transport_->relayObjectPayload(connId_, subgroup, bytes, size, fin)) : 0;
+    return isAttached() ? std::max<ssize_t>(0, transport_->relayObjectPayload(connId_, subgroup, payload, fin)) : 0;
 }
 
 int Session::relayEndOfStream(const SubgroupHeader& subgroup)

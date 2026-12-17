@@ -199,6 +199,67 @@ TEST_F(WebSocketSmpTest, TypedSetupKeepsWsReceiveBudgetUntilApplicationCallbackR
     EXPECT_EQ((closeHeader[2] << 8) | closeHeader[3], 4003);
 }
 
+TEST_F(WebSocketSmpTest, SharedSubgroupWritesRetainPayloadAndChargeEachTask)
+{
+    struct Observer : TransportObserver, ConnectionObserver, std::enable_shared_from_this<Observer>
+    {
+        std::promise<uint64_t> connected;
+        mutable std::promise<void> entered, release;
+        mutable std::atomic<bool> blocked{false};
+        std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
+        {
+            connected.set_value(id);
+            return weak_from_this();
+        }
+        void onConnectionDestroy(uint64_t) override {}
+        size_t moqStreamLimit() const override
+        {
+            if (!blocked.exchange(true)) {
+                entered.set_value();
+                release.get_future().wait_for(6s);
+            }
+            return 16;
+        }
+    };
+    auto observer = std::make_shared<Observer>();
+    auto connected = observer->connected.get_future();
+    config.maxMessageBytes = config.maxPendingBytes = 1024;
+    TransportConfig cfg;
+    cfg.websocket = config;
+    cfg.obs = observer.get();
+    std::unique_ptr<Transport> service(Transport::create(cfg));
+    ASSERT_TRUE(service->start());
+    Client client;
+    ASSERT_TRUE(client.connect(config.listenPort));
+    ASSERT_EQ(connected.wait_for(3s), std::future_status::ready);
+    const auto id = connected.get();
+
+    // Hold the transport owner in the incoming stream callback while writes queue.
+    const uint8_t setup[] = {0xaf, 0, 0, 0};
+    std::vector<uint8_t> message;
+    ASSERT_EQ(WebSocketCodec::encode({WebSocketCodec::Type::Stream, 2, 0, setup, sizeof(setup)}, message), WebSocketCodec::Error::None);
+    std::vector<uint8_t> frame{0x82, static_cast<uint8_t>(0x80 | message.size()), 1, 2, 3, 4};
+    for (size_t i = 0; i < message.size(); ++i)
+        frame.push_back(message[i] ^ frame[2 + i % 4]);
+    ASSERT_EQ(client.write(frame.data(), frame.size()), static_cast<ssize_t>(frame.size()));
+    ASSERT_EQ(observer->entered.get_future().wait_for(3s), std::future_status::ready);
+
+    SubgroupHeader group{};
+    const auto empty = copyObjectPayload(nullptr, 0);
+    EXPECT_EQ(0, service->relayObjectPayload(id, group, empty, false));
+    EXPECT_GT(service->relayObjectPayload(id, group, empty, true), 0);
+    auto fragment = std::make_shared<const std::vector<uint8_t>>(400, 42);
+    std::weak_ptr<const std::vector<uint8_t>> lifetime = fragment;
+    // 768 bytes remain for ordinary writes after the control reserve.
+    EXPECT_EQ(400, service->relayObjectPayload(id, group, fragment, false));
+    EXPECT_LT(service->relayObjectPayload(id, group, fragment, false), 0);
+    fragment.reset();
+    EXPECT_FALSE(lifetime.expired());
+    observer->release.set_value();
+    service->stop();
+    EXPECT_TRUE(lifetime.expired());
+}
+
 TEST_F(WebSocketSmpTest, OpenReturnsReservedIdsAndReportsAnOwnerRejection)
 {
     struct Observer : TransportObserver, ConnectionObserver, std::enable_shared_from_this<Observer>

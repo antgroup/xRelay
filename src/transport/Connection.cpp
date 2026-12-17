@@ -552,7 +552,7 @@ void Connection::onObjectPayload(const SubgroupHeader& subgroup,
     if (!ownsInboundSubgroup(subgroup))
         return;
     if (ingressAccepted_)
-        ingressObserver_->onObjectPayload(activeMedia_, subgroup, object, data, size, complete, fin);
+        ingressObserver_->onObjectPayload(activeMedia_, subgroup, object, copyObjectPayload(data, size), complete, fin);
 }
 
 void Connection::onEndOfStream(const SubgroupHeader& subgroup)

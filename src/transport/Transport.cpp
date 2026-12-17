@@ -495,33 +495,36 @@ public:
     }
     ssize_t relaySubgroupBegin(uint64_t id, const SubgroupHeader& subgroup) override
     {
-        return writeSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relaySubgroupBegin(subgroup); });
+        return writeSubgroup(id, [subgroup](Connection& conn) { return conn.relaySubgroupBegin(subgroup); });
     }
     ssize_t relayObjectHeader(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
         return writeSubgroup(
-            id, nullptr, 0, [subgroup, object](Connection& conn, const auto&) { return conn.relayObjectHeader(subgroup, object); },
-            propertyBytes(object.properties));
+            id, [subgroup, object](Connection& conn) { return conn.relayObjectHeader(subgroup, object); }, propertyBytes(object.properties));
     }
     ssize_t relayObjectStatus(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
         return writeSubgroup(
-            id, nullptr, 0, [subgroup, object](Connection& conn, const auto&) { return conn.relayObjectStatus(subgroup, object); },
-            propertyBytes(object.properties));
+            id, [subgroup, object](Connection& conn) { return conn.relayObjectStatus(subgroup, object); }, propertyBytes(object.properties));
     }
-    ssize_t relayObjectPayload(uint64_t id, const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin) override
+    ssize_t relayObjectPayload(uint64_t id, const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin) override
     {
+        if (!payload)
+            return -1;
+        const auto size = payload->size();
         if (!size && !fin)
             return 0;
         if (size > static_cast<size_t>(config_.websocket.maxPendingBytes) && webSocket(id))
             return -1;
-        return writeSubgroup(id, data, size, [subgroup, fin](Connection& conn, const auto& bytes) {
-            return conn.relayObjectPayload(subgroup, bytes.data(), bytes.size(), fin);
-        });
+        // Charge every subscriber for the full fragment even though the task only captures a reference.
+        const auto admitted = writeSubgroup(
+            id, [subgroup, payload, fin](Connection& conn) { return conn.relayObjectPayload(subgroup, payload->data(), payload->size(), fin); },
+            size);
+        return admitted > 0 && size ? static_cast<ssize_t>(size) : admitted;
     }
     ssize_t relayEndOfStream(uint64_t id, const SubgroupHeader& subgroup) override
     {
-        return writeSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relayEndOfStream(subgroup); });
+        return writeSubgroup(id, [subgroup](Connection& conn) { return conn.relayEndOfStream(subgroup); });
     }
 
     void setFetchDescending(uint64_t id, uint64_t request, bool enabled) override
@@ -581,12 +584,12 @@ public:
     }
 
     template <class Write>
-    ssize_t writeSubgroup(uint64_t id, const uint8_t* data, size_t size, Write write, size_t extra = 0)
+    ssize_t writeSubgroup(uint64_t id, Write write, size_t extra = 0)
     {
         const auto ret = postWrite(
-            id, 0, data, size,
-            [write = std::move(write)](Connection& conn, const auto& bytes) {
-                if (write(conn, bytes) == -ENOSPC) {
+            id, 0, nullptr, 0,
+            [write = std::move(write)](Connection& conn, const auto&) {
+                if (write(conn) == -ENOSPC) {
                     if (conn.transType() == QuicConnTypeWebSocket)
                         static_cast<WebSocketConnection&>(conn).close(4003);
                     else
@@ -880,19 +883,12 @@ public:
     void onObjectPayload(MediaStreamContext stream,
                          const SubgroupHeader& subgroup,
                          const SubgroupObjectHeader& object,
-                         const uint8_t* data,
-                         size_t size,
+                         const SharedPayload& payload,
                          bool complete,
                          bool fin) override
     {
-        std::vector<uint8_t> bytes;
-        if (size)
-            bytes.assign(data, data + size);
-        postIngress(
-            [=, bytes = std::move(bytes)](ConnectionObserver& observer) {
-                observer.onObjectPayload(stream, subgroup, object, bytes.data(), bytes.size(), complete, fin);
-            },
-            sizeof(object) + propertyBytes(object.properties) + size);
+        postIngress([=](ConnectionObserver& observer) { observer.onObjectPayload(stream, subgroup, object, payload, complete, fin); },
+                    sizeof(object) + propertyBytes(object.properties) + payload->size());
     }
     void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) override
     {
