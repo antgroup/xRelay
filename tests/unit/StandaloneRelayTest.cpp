@@ -770,7 +770,8 @@ TEST_F(StandaloneRelayTest, SubgroupEventsStayOnTheirOriginalPublicationUntilFin
     publisher->onEndOfStream(first, group);
     EXPECT_EQ(original->events, (std::vector<std::string>{"begin", "header", "payload", "status", "fin"}));
     EXPECT_EQ(publisher->pubByAlias_.at(3).startedStreamCount, 1u);
-    EXPECT_TRUE(publisher->pubByAlias_.at(3).openStreams.empty());
+    EXPECT_EQ(0u, publisher->pubByAlias_.at(3).openStreamCount);
+    EXPECT_EQ(Session::ReceivedMedia::State::Finished, publisher->mediaStreams_.at(first.id).state);
 
     publisher->onSubgroupBegin(second, group, {}, publication);
     auto replacement = std::make_shared<RecordingTrack>();
@@ -801,6 +802,9 @@ TEST_F(StandaloneRelayTest, SelfFetchCompletesWithBothDirectionsOnOneSession)
     session->onFetchOk(request, {0, {1, 9}, {}});
     session->onFetchStreamBegin({9, false}, request);
     session->onFetchStreamEnd({9, false}, request);
+    EXPECT_EQ(Session::ReceivedMedia::State::Finished, session->mediaStreams_.at(9).state);
+    session->onStreamClose(session->connId(), 9, {});
+    EXPECT_EQ(0u, session->pubByAlias_.at(3).openStreamCount);
     ASSERT_EQ(track->fetchers_.size(), 1u);
     ASSERT_TRUE(track->fetchers_.front().publisherStreamEnded);
     session->onFetchSendResult(6, true);
@@ -3691,7 +3695,9 @@ TEST_F(StandaloneRelayTest, QueuedSubgroupCannotAttachToReplacementWithSameAlias
     ASSERT_NE(publisher->pubByAlias_.at(3).publicationId, firstPublication);
     ASSERT_EQ(publisher->pubByAlias_.at(3).requestId, replacement.requestId);
     queued.events.front()(*publisher);
-    EXPECT_TRUE(publisher->mediaStreams_.at(6).ignored);
+    EXPECT_EQ(Session::ReceivedMedia::State::Ignored, publisher->mediaStreams_.at(6).state);
+    publisher->onStreamClose(publisher->connId(), 6, {});
+    EXPECT_EQ(0u, publisher->pubByAlias_.at(3).openStreamCount);
     EXPECT_EQ(publisher->pubByAlias_.at(3).startedStreamCount, 0u);
 }
 
@@ -3754,6 +3760,67 @@ TEST_F(StandaloneRelayTest, PublishDonePreservesLateSubgroupUntilFin)
     receive(publisher, 6, bytes, 0, true, false);
     EXPECT_FALSE(publisher->pubTracks().count(2));
     EXPECT_FALSE(relay_->namespaceTree_.findTrackPublisher(name_));
+}
+
+TEST_F(StandaloneRelayTest, PublishDoneCountsFinAndCloseOnceAndWaitsForTheLastStream)
+{
+    auto publisher = connect();
+    publish(publisher);
+    const auto publication = publisher->pubByAlias_.at(3).publicationId;
+    SubgroupHeader group{};
+    group.trackAlias = TrackAlias(3);
+    publisher->onSubgroupBegin({6, false}, group, {}, publication);
+    group.groupId = 1;
+    publisher->onSubgroupBegin({10, false}, group, {}, publication);
+    publisher->requestScheduler_ = [](auto, auto) {
+        ADD_FAILURE() << "Both advertised streams have already started";
+        return false;
+    };
+    PublishDone done{};
+    done.requestId = 2;
+    done.streamCount = 2;
+    done.statusCode = PublishDoneStatusCode::TRACK_ENDED;
+    publisher->onPublishDone(done);
+    ASSERT_TRUE(publisher->pubByAlias_.at(3).draining);
+
+    group.groupId = 0;
+    publisher->onEndOfStream({6, false}, group);
+    publisher->onStreamClose(publisher->connId(), 6, {});
+    ASSERT_TRUE(publisher->pubTracks().count(2));
+    EXPECT_EQ(1u, publisher->pubByAlias_.at(3).openStreamCount);
+    publisher->onStreamClose(publisher->connId(), 10, {});
+    EXPECT_FALSE(publisher->pubTracks().count(2));
+    EXPECT_TRUE(publisher->pubByAlias_.empty());
+}
+
+TEST_F(StandaloneRelayTest, PublishDoneTimerFailureKeepsOpenStreamUntilFin)
+{
+    auto publisher = connect();
+    publish(publisher);
+    const auto publication = publisher->pubByAlias_.at(3).publicationId;
+    SubgroupHeader group{};
+    group.trackAlias = TrackAlias(3);
+    publisher->onSubgroupBegin({6, false}, group, {}, publication);
+    int attempts = 0;
+    publisher->requestScheduler_ = [&](auto delay, auto) {
+        EXPECT_EQ(delay, std::chrono::seconds(2));
+        ++attempts;
+        return false;
+    };
+    PublishDone done{};
+    done.requestId = 2;
+    done.streamCount = 2;
+    done.statusCode = PublishDoneStatusCode::TRACK_ENDED;
+    publisher->onPublishDone(done);
+    publisher->onPublishDone(done);
+    EXPECT_EQ(1, attempts);
+    ASSERT_TRUE(publisher->pubByAlias_.at(3).draining);
+    publisher->onSubgroupBegin({10, false}, group, {}, publication);
+    publisher->onStreamClose(publisher->connId(), 10, {});
+    ASSERT_TRUE(publisher->pubTracks().count(2));
+    EXPECT_EQ(1u, publisher->pubByAlias_.at(3).openStreamCount);
+    publisher->onEndOfStream({6, false}, group);
+    EXPECT_FALSE(publisher->pubTracks().count(2));
 }
 
 TEST_F(StandaloneRelayTest, PublishDoneDeadlineProtectsOpenStreamAndReusedAlias)

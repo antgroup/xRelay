@@ -15,7 +15,6 @@
 #include <mutex>
 #include <optional>
 #include <queue>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -102,9 +101,19 @@ public:
         uint64_t requestId = 0;
         uint64_t publicationId = 0;
         uint64_t startedStreamCount = 0;
-        std::set<StreamId> openStreams;
+        uint64_t openStreamCount = 0;
         std::optional<PublishDone> publishDone;
         bool draining = false;
+
+        bool hasStartedAllStreams() const
+        {
+            return publishDone && startedStreamCount >= publishDone->streamCount;
+        }
+
+        bool canFinish() const
+        {
+            return draining && openStreamCount == 0;
+        }
     };
     using RequestScheduler = std::function<bool(std::chrono::milliseconds, std::function<void()>)>;
     using RequestExecutor = std::function<bool(std::function<void()>)>;
@@ -125,11 +134,11 @@ public:
     // Forwarding information
     struct ReceivedMedia
     {
+        enum class State { Receiving, Ignored, Finished };
+
         std::optional<uint64_t> publicationId;
         uint64_t alias = 0;
-        StreamId id;
-        bool ignored = false;
-        bool finished = false;
+        State state = State::Receiving;
     };
 
     Session(uint64_t sessionId,
@@ -178,7 +187,6 @@ public:
     void onPublishDone(PublishDone publishDone);
     virtual void sendPublishDone(const FullTrackName& fullTrackName, PublishDone publishDone);
     std::optional<TrackAlias> bindDownstreamAlias(uint64_t requestId, uint64_t seqTimestamp);
-    bool ownsInboundAlias(uint64_t alias, uint64_t publicationId) const;
     void unbindTrackAlias(TrackAlias alias, uint64_t requestId);
 
     void rejectSubscribe(uint64_t requestId, RequestErrorCode errorCode);
@@ -356,7 +364,7 @@ private:
     PublishAliasInstance* findPublication(uint64_t alias, std::optional<uint64_t> publicationId);
     std::shared_ptr<Track> findTrackByAlias(TrackAlias alias, const ReceivedMedia* stream);
     void retireMediaStream(const ReceivedMedia& stream);
-    void finishPublishIfReady(uint64_t alias, bool expire = false);
+    void finishPublishIfReady(uint64_t alias, uint64_t publicationId);
 
     const FetchContext* findFetchContext(uint64_t requestId, FetchDirection direction) const;
     std::shared_ptr<Track> findTrackByFetchRequestId(uint64_t requestId, FetchDirection direction);

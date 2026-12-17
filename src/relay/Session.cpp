@@ -563,7 +563,9 @@ void Session::onStreamClose(uint64_t, StreamId streamId, const StreamCloseStats&
     }
     auto it = mediaStreams_.find(streamId);
     if (it != mediaStreams_.end()) {
-        retireMediaStream(it->second);
+        // A normal FIN already retired the stream. A reset can arrive without FIN.
+        if (it->second.state == ReceivedMedia::State::Receiving)
+            retireMediaStream(it->second);
         mediaStreams_.erase(it);
     }
     else {
@@ -1255,19 +1257,10 @@ void Session::onPublishDone(PublishDone publishDone)
             continue;
         if (binding.publishDone)
             return;
-        binding.publishDone = publishDone;
-        bool timerArmed = false;
-        if (binding.startedStreamCount < publishDone.streamCount && requestScheduler_ && requestExecutor_) {
-            auto weak = weak_from_this();
-            timerArmed = requestScheduler_(std::chrono::seconds(2), [weak, alias, publicationId = binding.publicationId] {
-                if (auto session = weak.lock())
-                    session->requestExecutor_([weak, alias, publicationId] {
-                        if (auto session = weak.lock(); session && session->ownsInboundAlias(alias, publicationId))
-                            session->finishPublishIfReady(alias, true);
-                    });
-            });
-        }
-        finishPublishIfReady(alias, !timerArmed);
+        binding.publishDone = std::move(publishDone);
+        auto drain = [alias = alias, publicationId = binding.publicationId](Session& session) { session.finishPublishIfReady(alias, publicationId); };
+        if (binding.hasStartedAllStreams() || !scheduleOnReactor(std::chrono::seconds(2), drain))
+            drain(*this);
         return;
     }
     RequestErrorCode code = signalObserver_->onPublishDone(this, it->second.fullTrackName, publishDone);
@@ -1316,12 +1309,6 @@ std::optional<TrackAlias> Session::bindDownstreamAlias(uint64_t requestId, uint6
     if (!sub.downstreamAlias)
         sub.downstreamAlias = TrackAlias(nextTrackAlias_++);
     return sub.downstreamAlias;
-}
-
-bool Session::ownsInboundAlias(uint64_t alias, uint64_t publicationId) const
-{
-    auto it = pubByAlias_.find(alias);
-    return it != pubByAlias_.end() && it->second.publicationId == publicationId;
 }
 
 void Session::bindTrackAlias(TrackAlias alias, uint64_t requestId, std::shared_ptr<Track> track)
@@ -1686,8 +1673,7 @@ Session::ReceivedMedia* Session::acceptMediaStream(MediaStreamContext context)
     if (!acceptInput(context.id, context.beforeSetup))
         return nullptr;
     auto& stream = mediaStreams_[context.id];
-    stream.id = context.id;
-    return stream.ignored || stream.finished ? nullptr : &stream;
+    return stream.state == ReceivedMedia::State::Receiving ? &stream : nullptr;
 }
 
 Session::PublishAliasInstance* Session::findPublication(uint64_t alias, std::optional<uint64_t> publicationId)
@@ -1714,17 +1700,19 @@ void Session::onSubgroupBegin(MediaStreamContext context, const SubgroupHeader& 
     const auto alias = subgroup.trackAlias.value;
     auto* binding = findPublication(alias, publicationId);
     if (!binding || binding->draining) {
-        stream->ignored = true;
+        stream->state = ReceivedMedia::State::Ignored;
         return;
     }
 
     stream->alias = alias;
     stream->publicationId = publicationId;
     ++binding->startedStreamCount;
-    binding->openStreams.insert(context.id);
+    ++binding->openStreamCount;
     MOQ_LOG_DEBUG("{}[onSubgroupBegin] {}", logPrefix_, subgroup.logString());
+    const bool allStarted = binding->hasStartedAllStreams();
     binding->track->onSubgroupBegin(subgroup, options);
-    finishPublishIfReady(alias);
+    if (allStarted)
+        finishPublishIfReady(alias, publicationId);
 }
 
 void Session::onObjectHeader(MediaStreamContext context, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
@@ -1758,7 +1746,7 @@ void Session::onEndOfStream(MediaStreamContext context, const SubgroupHeader& su
 {
     auto* stream = acceptMediaStream(context);
     if (auto track = findTrackByAlias(subgroup.trackAlias, stream)) {
-        stream->finished = true;
+        stream->state = ReceivedMedia::State::Finished;
         const auto ended = *stream;
         track->onEndOfStream(subgroup);
         retireMediaStream(ended);
@@ -1788,32 +1776,30 @@ void Session::retireMediaStream(const ReceivedMedia& stream)
 {
     if (!stream.publicationId)
         return;
-    const auto alias = stream.alias;
-    auto it = pubByAlias_.find(alias);
-    if (it == pubByAlias_.end() || it->second.publicationId != *stream.publicationId)
+    auto* binding = findPublication(stream.alias, stream.publicationId);
+    if (!binding)
         return;
-    it->second.openStreams.erase(stream.id);
-    finishPublishIfReady(alias);
+    --binding->openStreamCount;
+    if (binding->canFinish())
+        finishPublishIfReady(stream.alias, *stream.publicationId);
 }
 
-void Session::finishPublishIfReady(uint64_t alias, bool expire)
+void Session::finishPublishIfReady(uint64_t alias, uint64_t publicationId)
 {
-    auto it = pubByAlias_.find(alias);
-    if (!signalObserver_ || it == pubByAlias_.end() || !it->second.publishDone)
+    auto* binding = findPublication(alias, publicationId);
+    if (!signalObserver_ || !binding || !binding->publishDone)
         return;
-    auto& binding = it->second;
-    auto pub = pubTracks_.find(binding.requestId);
+    auto pub = pubTracks_.find(binding->requestId);
     if (pub == pubTracks_.end())
         return;
-    if (!binding.draining && !expire && binding.startedStreamCount < binding.publishDone->streamCount)
-        return;
-    const auto done = *binding.publishDone;
+    const auto done = *binding->publishDone;
     const auto name = pub->second.fullTrackName;
-    if (!binding.draining) {
-        binding.draining = true;
+    if (!binding->draining) {
+        binding->draining = true;
         signalObserver_->onPublishDraining(this, name, done);
+        binding = findPublication(alias, publicationId);
     }
-    if (binding.openStreams.empty() && signalObserver_->onPublishDone(this, name, done) == RequestErrorCode::NO_ERROR)
+    if (binding && binding->canFinish() && signalObserver_->onPublishDone(this, name, done) == RequestErrorCode::NO_ERROR)
         pubTracks_.erase(done.requestId);
 }
 
@@ -1950,7 +1936,7 @@ void Session::onFetchStreamEnd(MediaStreamContext context, uint64_t requestId)
     auto* stream = acceptFetchStream(context);
     if (!stream)
         return;
-    stream->finished = true;
+    stream->state = ReceivedMedia::State::Finished;
     if (auto track = findTrackByFetchRequestId(requestId, FetchDirection::Receive))
         track->onFetchStreamEnd(this, requestId, context.id);
 }
