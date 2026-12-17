@@ -409,7 +409,7 @@ std::vector<Session*> NamespaceTree::findNamespacePublishers(const TrackNamespac
     return publishers;
 }
 
-bool NamespaceTree::addTrackSubscriber(const Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo)
+bool NamespaceTree::addTrackSubscriber(const moq::Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo)
 {
     const NamespacePath& leafPath = subscribe.fullTrackName.trackNamespace.segments;
     std::shared_ptr<Track> track;

@@ -366,6 +366,112 @@ namespace {
         return true;
     }
 
+    bool subscribeParameters(Reader& io, Subscribe& sub)
+    {
+        using P = ParameterType;
+        Parameters values;
+        if (!parameters(io, Type::SUBSCRIBE, values))
+            return false;
+        for (auto& p : values) {
+            switch (p.type) {
+                case P::OBJECT_DELIVERY_TIMEOUT:
+                    sub.timeouts.object = std::get<uint64_t>(p.value);
+                    break;
+                case P::RENDEZVOUS_TIMEOUT:
+                    sub.rendezvousTimeoutMs = std::get<uint64_t>(p.value);
+                    break;
+                case P::SUBGROUP_DELIVERY_TIMEOUT:
+                    sub.timeouts.subgroup = std::get<uint64_t>(p.value);
+                    break;
+                case P::FORWARD:
+                    sub.forward = std::get<uint64_t>(p.value) != 0;
+                    break;
+                case P::SUBSCRIBER_PRIORITY:
+                    sub.priority = std::get<uint64_t>(p.value);
+                    break;
+                case P::LOCATION_FILTER:
+                    sub.locationFilters.push_back(std::get<LocationFilter>(p.value));
+                    break;
+                case P::GROUP_ORDER:
+                    sub.groupOrder = static_cast<GroupOrder>(std::get<uint64_t>(p.value));
+                    break;
+                case P::FILL_PARAMETERS:
+                    sub.fillParameters = std::move(std::get<std::string>(p.value));
+                    break;
+                case P::NEW_GROUP_REQUEST:
+                    sub.newGroup = std::get<uint64_t>(p.value);
+                    break;
+                case P::INCLUDE_PROPERTIES:
+                    sub.includeProperties = std::get<uint64_t>(p.value) != 0;
+                    break;
+                default:
+                    sub.parameters.push_back(std::move(p));
+                    break;
+            }
+        }
+        return true;
+    }
+
+    bool subscribeParameters(Writer& io, const Subscribe& sub)
+    {
+        using P = ParameterType;
+        Parameters values;
+        if (sub.timeouts.object)
+            values.push_back({P::OBJECT_DELIVERY_TIMEOUT, *sub.timeouts.object});
+        for (const auto& p : sub.parameters) {
+            if (p.type == P::AUTHORIZATION_TOKEN)
+                values.push_back(p);
+            else if (!isRangeFilter(p.type))
+                return false;
+        }
+        if (sub.rendezvousTimeoutMs)
+            values.push_back({P::RENDEZVOUS_TIMEOUT, sub.rendezvousTimeoutMs});
+        if (sub.timeouts.subgroup)
+            values.push_back({P::SUBGROUP_DELIVERY_TIMEOUT, *sub.timeouts.subgroup});
+        if (!sub.forward)
+            values.push_back({P::FORWARD, uint64_t{0}});
+        if (sub.priority != 128)
+            values.push_back({P::SUBSCRIBER_PRIORITY, uint64_t{sub.priority}});
+        for (const auto& filter : sub.locationFilters)
+            values.push_back({P::LOCATION_FILTER, filter});
+        if (sub.groupOrder != GroupOrder::Default)
+            values.push_back({P::GROUP_ORDER, static_cast<uint64_t>(sub.groupOrder)});
+        if (sub.fillParameters)
+            values.push_back({P::FILL_PARAMETERS, *sub.fillParameters});
+        for (const auto& p : sub.parameters)
+            if (isRangeFilter(p.type))
+                values.push_back(p);
+        if (sub.newGroup)
+            values.push_back({P::NEW_GROUP_REQUEST, *sub.newGroup});
+        if (!sub.includeProperties)
+            values.push_back({P::INCLUDE_PROPERTIES, uint64_t{0}});
+        return parameters(io, Type::SUBSCRIBE, values);
+    }
+
+    bool subscribeOkParameters(Reader& io, SubscribeOk& ok)
+    {
+        Parameters values;
+        if (!parameters(io, Type::SUBSCRIBE_OK, values))
+            return false;
+        for (const auto& p : values) {
+            if (p.type == ParameterType::EXPIRES)
+                ok.expires = std::get<uint64_t>(p.value);
+            else if (p.type == ParameterType::LARGEST_OBJECT)
+                ok.largest = std::get<AbsoluteLocation>(p.value);
+        }
+        return true;
+    }
+
+    bool subscribeOkParameters(Writer& io, const SubscribeOk& ok)
+    {
+        Parameters values;
+        if (ok.expires)
+            values.push_back({ParameterType::EXPIRES, *ok.expires});
+        if (ok.largest)
+            values.push_back({ParameterType::LARGEST_OBJECT, *ok.largest});
+        return parameters(io, Type::SUBSCRIBE_OK, values);
+    }
+
     template <class IO, class Body>
     bool messageBody(IO& io, Type type, Body& body)
     {
@@ -391,7 +497,10 @@ namespace {
                 return m && io.number(m->requestId) && trackName(io, m->name) && io.number(m->alias.value) && parameters(io, type, m->parameters) &&
                        trackProperties(io, m->properties);
             }
-            case Type::SUBSCRIBE:
+            case Type::SUBSCRIBE: {
+                auto* m = io.template field<Subscribe>(body);
+                return m && io.number(m->requestId) && trackName(io, m->fullTrackName) && subscribeParameters(io, *m);
+            }
             case Type::FETCH:
             case Type::TRACK_STATUS: {
                 auto* m = io.template field<TrackRequest>(body);
@@ -414,7 +523,7 @@ namespace {
             }
             case Type::SUBSCRIBE_OK: {
                 auto* m = io.template field<SubscribeOk>(body);
-                return m && io.number(m->alias.value) && parameters(io, type, m->parameters) && trackProperties(io, m->properties);
+                return m && io.number(m->trackAlias.value) && subscribeOkParameters(io, *m) && trackProperties(io, m->properties);
             }
             case Type::REQUEST_OK: {
                 auto* m = io.template field<RequestOk>(body);
@@ -643,7 +752,7 @@ FillResult decodeFill(const std::string& bytes, Filters inherited, Fill& fill)
                 if (fill.location)
                     return FillResult::InvalidFilter;
                 fill.location = std::get<LocationFilter>(p.value);
-                if (fill.location->kind == LocationFilter::Kind::AbsoluteRange && fill.location->end < fill.location->start)
+                if (!fill.location->validRange())
                     return FillResult::InvalidFilter;
                 break;
             default:

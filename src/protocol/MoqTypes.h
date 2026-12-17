@@ -308,6 +308,11 @@ struct LocationFilter
     AbsoluteLocation start;
     AbsoluteLocation end;
 
+    bool validRange() const
+    {
+        return kind != Kind::AbsoluteRange || start <= end;
+    }
+
     void resolveRelativeStart(const std::optional<AbsoluteLocation>& largest)
     {
         if (kind != Kind::RelativeStart)
@@ -362,6 +367,62 @@ struct Fill
     std::optional<GroupOrder> order;
     std::optional<uint64_t> timeout;
     Filters filters;
+};
+
+enum class ParameterType : uint64_t {
+    OBJECT_DELIVERY_TIMEOUT = 0x02,
+    AUTHORIZATION_TOKEN = 0x03,
+    RENDEZVOUS_TIMEOUT = 0x04,
+    SUBGROUP_DELIVERY_TIMEOUT = 0x06,
+    EXPIRES = 0x08,
+    LARGEST_OBJECT = 0x09,
+    FILL_TIMEOUT = 0x0a,
+    FORWARD = 0x10,
+    SUBSCRIBER_PRIORITY = 0x20,
+    LOCATION_FILTER = 0x21,
+    GROUP_ORDER = 0x22,
+    FILL_PARAMETERS = 0x23,
+    SUBGROUP_FILTER = 0x25,
+    OBJECTID_FILTER = 0x26,
+    PRIORITY_FILTER = 0x27,
+    OBJECT_PROPERTY_FILTER = 0x28,
+    TRACK_PROPERTY_FILTER = 0x29,
+    NEW_GROUP_REQUEST = 0x32,
+    TRACK_NAMESPACE_PREFIX = 0x34,
+    INCLUDE_PROPERTIES = 0x35,
+};
+
+struct Parameter
+{
+    ParameterType type;
+    std::variant<uint64_t, std::string, AbsoluteLocation, LocationFilter, TrackNamespace> value;
+};
+using Parameters = std::vector<Parameter>;
+
+struct Subscribe
+{
+    uint64_t requestId = 0;
+    FullTrackName fullTrackName;
+    uint8_t priority = 128;
+    GroupOrder groupOrder = GroupOrder::Default;
+    bool forward = true;
+    bool includeProperties = true;
+    uint64_t rendezvousTimeoutMs = 0;
+    std::optional<uint64_t> newGroup;
+    DeliveryTimeouts timeouts;
+    // A repeated location filter is a request error, so preserve it until admission.
+    std::vector<LocationFilter> locationFilters;
+    std::optional<std::string> fillParameters;
+    // Repeated authorization tokens and range filters are evaluated per request.
+    Parameters parameters;
+};
+
+struct SubscribeOk
+{
+    TrackAlias trackAlias{0};
+    std::optional<AbsoluteLocation> largest;
+    Properties properties;
+    std::optional<uint64_t> expires;
 };
 }  // namespace moq
 

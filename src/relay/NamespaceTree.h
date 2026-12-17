@@ -32,7 +32,7 @@ public:
     Session* findNamespacePublisher(const TrackNamespace& trackNamespace) const;
     std::vector<Session*> findNamespacePublishers(const TrackNamespace& trackNamespace) const;
 
-    bool addTrackSubscriber(const Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo);
+    bool addTrackSubscriber(const moq::Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo);
     bool updateTrackSubscriber(const FullTrackName& fullTrackName, Session* sub, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
     size_t removeSubscribers(const FullTrackName& fullTrackName, const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
     void rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error);

@@ -100,6 +100,8 @@ struct SubscribeExtInfo
     bool viaNamespace = false;
     uint64_t seqTimestamp = 0;
     std::optional<TrackAlias> downstreamAlias;
+    moq::Filters filters;
+    std::optional<moq::Fill> fill;
 };
 
 struct TrackSubscriber
@@ -297,7 +299,7 @@ public:
     virtual ~Track();
 
     bool setPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo);
-    void rebindPublisher(const SubscribeOk& ok, bool forward);
+    void rebindPublisher(const moq::Subscribe& subscribe, const moq::SubscribeOk& ok);
     void updateLargest(const AbsoluteLocation& location)
     {
         publisher_.updateLargest(location);
@@ -323,7 +325,7 @@ public:
         return false;
     }
 
-    bool addSubscriber(Session* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
+    bool addSubscriber(Session* s, const moq::Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo);
     bool updateSubscriber(Session* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
     void notifySubscribeOk(TrackSubscriber& subscriber);
     void notifyPublishDone(const PublisherRemoveEvent& event);

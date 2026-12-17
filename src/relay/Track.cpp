@@ -228,13 +228,13 @@ bool Track::setPublisher(const Publish& publish, Session* pub, const PublisherEx
     return true;
 }
 
-void Track::rebindPublisher(const SubscribeOk& ok, bool forward)
+void Track::rebindPublisher(const moq::Subscribe& subscribe, const moq::SubscribeOk& ok)
 {
     sourceAlias_ = ok.trackAlias;
-    publisher_.requestId = ok.requestId;
+    publisher_.requestId = subscribe.requestId;
     if (ok.largest)
         publisher_.updateLargest(*ok.largest);
-    publisher_.forward = forward;
+    publisher_.forward = subscribe.forward;
     sendUpdateToPublisher();
 }
 
@@ -270,7 +270,7 @@ void Track::removePublisher(const PublisherRemoveEvent& event)
     publisher_.clear();
 }
 
-bool Track::addSubscriber(Session* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo)
+bool Track::addSubscriber(Session* s, const moq::Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo)
 {
     if (!s || publisher_.publishDoneSent)
         return false;
@@ -289,11 +289,12 @@ bool Track::addSubscriber(Session* s, const Subscribe& subscribe, const Subscrib
     subscriber.downstreamAlias = subscribeExtInfo.downstreamAlias;
     subscriber.viaNamespace = subscribeExtInfo.viaNamespace;
     subscriber.seqTimestamp = subscribeExtInfo.seqTimestamp;
-    subscriber.rangeFilters = subscribe.filters;
+    subscriber.rangeFilters = subscribeExtInfo.filters;
     subscriber.groupOrder = subscribe.groupOrder;
     subscriber.timeouts = subscribe.timeouts;
-    subscriber.initialFill = subscribe.fill;
-    subscriber.locationFilter = subscribe.filter;
+    subscriber.initialFill = subscribeExtInfo.fill;
+    if (!subscribe.locationFilters.empty())
+        subscriber.locationFilter = subscribe.locationFilters.front();
     subscriber.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
     subscriber.newGroup = subscribe.newGroup;
     subscriber.priority = subscribe.priority;
@@ -373,40 +374,22 @@ bool Track::updateSubscriber(Session* session, uint64_t requestId, const Subscri
 
 void Track::notifySubscribeOk(TrackSubscriber& subscriber)
 {
-    if (subscriber.subscribeOkSent || subscriber.subscribeErrorSent) {
+    if (subscriber.subscribeOkSent || subscriber.subscribeErrorSent || subscriber.viaNamespace)
         return;
-    }
-    // Do not send SubscribeOk for a track established through a Namespace subscription.
-    if (subscriber.viaNamespace) {
-        return;
-    }
-    if (!publisher_.session)
+    if (!publisher_.session || !subscriber.session)
         return;
     subscriber.downstreamAlias = subscriber.session->bindDownstreamAlias(subscriber.requestId, publisher_.seqTimestamp);
     if (!subscriber.downstreamAlias)
         return;
 
-    SubscribeOk subscribeOk;
-    subscribeOk.requestId = subscriber.requestId;
-    subscribeOk.trackAlias = *subscriber.downstreamAlias;
-    subscribeOk.expires = std::chrono::milliseconds(0);
-    subscribeOk.groupOrder = GroupOrder::NewestFirst;
-    subscribeOk.properties = publisher_.properties;
-    subscribeOk.largest = publisher_.largest;
-
-    RelayParameters publishParams;
-    if (getPublishParamsCache(publishParams)) {
-        subscribeOk.params = publishParams;
-    }
-    if (subscriber.session) {
-        subscriber.resolveFilter(subscribeOk.largest);
-        subscriber.waitingForPublisher = false;
-        subscriber.session->sendSubscribeOk(subscribeOk);
-        subscriber.subscribeOkSent = true;
-        if (subscriber.initialFill) {
-            startFill(subscriber, subscriber.requestId, *subscriber.initialFill);
-            subscriber.initialFill.reset();
-        }
+    moq::SubscribeOk ok{*subscriber.downstreamAlias, publisher_.largest, publisher_.properties};
+    subscriber.resolveFilter(ok.largest);
+    subscriber.waitingForPublisher = false;
+    subscriber.session->sendSubscribeOk(subscriber.requestId, std::move(ok));
+    subscriber.subscribeOkSent = true;
+    if (subscriber.initialFill) {
+        startFill(subscriber, subscriber.requestId, *subscriber.initialFill);
+        subscriber.initialFill.reset();
     }
 }
 

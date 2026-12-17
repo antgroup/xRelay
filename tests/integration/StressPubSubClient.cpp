@@ -209,7 +209,7 @@ struct Client
                 }
                 ready[track] = true;
                 if (!publisher)
-                    aliases[track] = std::get<moq::SubscribeOk>(frame.body).alias.value;
+                    aliases[track] = std::get<moq::SubscribeOk>(frame.body).trackAlias.value;
             }
             else
                 fail("unexpected control response");
@@ -640,7 +640,7 @@ struct Client
                 startRequest(id, {moq::Type::PUBLISH, message});
             }
             else
-                startRequest(id, {moq::Type::SUBSCRIBE, moq::TrackRequest{id, name, {}}});
+                startRequest(id, {moq::Type::SUBSCRIBE, moq::Subscribe{id, name}});
         }
     }
 };

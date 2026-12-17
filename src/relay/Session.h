@@ -25,6 +25,7 @@
 
 class Session;
 struct TrackStat;
+struct SubscribeExtInfo;
 
 class Track;  // Forward declaration.
 
@@ -47,9 +48,9 @@ public:
     virtual void onPublishDraining(Session* session, const FullTrackName& name, const PublishDone& done) = 0;
     virtual RequestErrorCode onPublishDone(Session* session, const FullTrackName& fullTrackName, const PublishDone& publishDone) = 0;
 
-    virtual RequestErrorCode onSubscribe(Session* session, const Subscribe& subscribe) = 0;
+    virtual RequestErrorCode onSubscribe(Session* session, const moq::Subscribe& subscribe, const SubscribeExtInfo& info) = 0;
     virtual std::shared_ptr<Track>
-    onSubscribeOk(Session* session, const SubscribeOk& ok, const Subscribe& subscribe, std::optional<uint64_t> replacedRequestId) = 0;
+    onSubscribeOk(Session* session, const moq::SubscribeOk& ok, const moq::Subscribe& subscribe, std::optional<uint64_t> replacedRequestId) = 0;
     virtual void onSubscribeError(Session* session, const FullTrackName& fullTrackName, RequestErrorCode error) = 0;
     virtual void onPublisherLocation(Session*, const FullTrackName&, uint64_t, AbsoluteLocation) = 0;
     virtual void onSubscribeUpdate(Session* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) = 0;
@@ -181,11 +182,10 @@ public:
     bool ownsInboundAlias(uint64_t alias, uint64_t publicationId) const;
     void unbindTrackAlias(TrackAlias alias, uint64_t requestId);
 
-    void onSubscribe(const Subscribe& subscribe);
     void rejectSubscribe(uint64_t requestId, RequestErrorCode errorCode);
-    bool sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replacedRequestId = std::nullopt);
-    void onSubscribeOk(const SubscribeOk& subscribeOk);
-    void sendSubscribeOk(SubscribeOk subscribeOk);
+    bool sendSubscribe(moq::Subscribe subscribe, std::optional<uint64_t> replacedRequestId = std::nullopt);
+    void onSubscribeOk(uint64_t requestId, const moq::SubscribeOk& subscribeOk);
+    void sendSubscribeOk(uint64_t requestId, moq::SubscribeOk subscribeOk);
     void onSubscribeUpdate(const SubscribeUpdate& subscribeUpdate);
     void cancelPendingSubscribe(const FullTrackName& name);
     void onUnsubscribe(const UnSubscribe& unSubscribe);
@@ -316,21 +316,20 @@ private:
     struct TrackOptions;
 
     void handleRequest(StreamId stream, const moq::Message& message);
+    void onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq::Filters filters, const RejectRequest& reject);
     void handleTrackRequest(StreamId stream,
                             moq::Type type,
                             const moq::TrackRequest& request,
                             const moq::Publish* publish,
-                            TrackOptions& options,
+                            moq::Filters filters,
                             const RejectRequest& reject);
-    void handleNamespaceRequest(StreamId stream,
-                                moq::Type type,
-                                const moq::NamespaceRequest& request,
-                                const TrackOptions& options,
-                                const RejectRequest& reject);
+    void
+    handleNamespaceRequest(StreamId stream, moq::Type type, const moq::NamespaceRequest& request, moq::Filters filters, const RejectRequest& reject);
     void handleFollowup(StreamId stream, const moq::Message& message);
     void handleResponse(uint64_t id, const moq::Message& message, const RequestManager::RequestContext& pending);
     void handlePublisherState(uint64_t id, const moq::Parameters& parameters, bool updateAccepted);
     bool readTrackOptions(moq::Type type, const moq::Parameters& parameters, TrackOptions& options, const RejectRequest& reject);
+    bool readFill(const std::string& bytes, const moq::Filters& filters, moq::Fill& fill, const RejectRequest& reject);
     bool checkTokens(const moq::Parameters& parameters, const RejectRequest& reject);
 
     void handleSetup(StreamId stream, const moq::Setup& setup);

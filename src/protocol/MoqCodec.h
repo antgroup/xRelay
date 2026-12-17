@@ -71,29 +71,6 @@ enum class Type : uint64_t {
     REQUEST_ERROR = 0x05,
 };
 
-enum class ParameterType : uint64_t {
-    OBJECT_DELIVERY_TIMEOUT = 0x02,
-    AUTHORIZATION_TOKEN = 0x03,
-    RENDEZVOUS_TIMEOUT = 0x04,
-    SUBGROUP_DELIVERY_TIMEOUT = 0x06,
-    EXPIRES = 0x08,
-    LARGEST_OBJECT = 0x09,
-    FILL_TIMEOUT = 0x0a,
-    FORWARD = 0x10,
-    SUBSCRIBER_PRIORITY = 0x20,
-    LOCATION_FILTER = 0x21,
-    GROUP_ORDER = 0x22,
-    FILL_PARAMETERS = 0x23,
-    SUBGROUP_FILTER = 0x25,
-    OBJECTID_FILTER = 0x26,
-    PRIORITY_FILTER = 0x27,
-    OBJECT_PROPERTY_FILTER = 0x28,
-    TRACK_PROPERTY_FILTER = 0x29,
-    NEW_GROUP_REQUEST = 0x32,
-    TRACK_NAMESPACE_PREFIX = 0x34,
-    INCLUDE_PROPERTIES = 0x35,
-};
-
 enum class RequestErrorCode : uint64_t {
     INTERNAL_ERROR = 0,
     UNAUTHORIZED = 1,
@@ -114,13 +91,6 @@ enum class RequestErrorCode : uint64_t {
     CONFLICTING_FILTERS = 0x35,
     INVALID_FILTER = 0x36,
 };
-
-struct Parameter
-{
-    ParameterType type;
-    std::variant<uint64_t, std::string, AbsoluteLocation, LocationFilter, TrackNamespace> value;
-};
-using Parameters = std::vector<Parameter>;
 
 class AuthTokenCache {
 public:
@@ -192,12 +162,6 @@ struct Update
     uint64_t requestId = 0;
     Parameters parameters;
 };
-struct SubscribeOk
-{
-    TrackAlias alias;
-    Parameters parameters;
-    Properties properties;
-};
 struct RequestOk
 {
     Parameters parameters;
@@ -233,6 +197,7 @@ struct Message
     Type type = Type::SETUP;
     std::variant<Setup,
                  GoAway,
+                 Subscribe,
                  TrackRequest,
                  Publish,
                  NamespaceRequest,

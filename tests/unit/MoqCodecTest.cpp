@@ -117,14 +117,33 @@ namespace {
 
     TEST(MoqCodec, TrackRequestHasBinaryNamesAndTypedParameters)
     {
-        TrackRequest req{128,
-                         {TrackNamespace({"ab", std::string(1, '\0')}), "t"},
-                         {{P::FORWARD, uint64_t{0}},
-                          {P::SUBSCRIBER_PRIORITY, uint64_t{255}},
-                          {P::LOCATION_FILTER, LocationFilter{LocationFilter::Kind::AbsoluteRange, {12, 3}, {16, 2}}}}};
+        Subscribe req{128, {TrackNamespace({"ab", std::string(1, '\0')}), "t"}};
+        req.forward = false;
+        req.priority = 255;
+        req.locationFilters.push_back({LocationFilter::Kind::AbsoluteRange, {12, 3}, {16, 2}});
         expectFrame({Type::SUBSCRIBE, req}, {3, 0, 21, 0x80, 0x80, 2, 2, 'a', 'b', 1, 0, 1, 't', 3, 0x10, 0, 0x10, 0xff, 1, 4, 12, 3, 4, 2});
         expectFrame({Type::FETCH, TrackRequest{}}, {0x16, 0, 4, 0, 0, 0, 0});
         expectFrame({Type::TRACK_STATUS, TrackRequest{}}, {0xd, 0, 4, 0, 0, 0, 0});
+    }
+
+    TEST(MoqCodec, SubscribeParametersUseWireOrderAndPreserveExplicitZeroes)
+    {
+        Subscribe sub;
+        expectFrame({Type::SUBSCRIBE, sub}, {3, 0, 4, 0, 0, 0, 0});
+        sub.timeouts = {0, 6};
+        sub.rendezvousTimeoutMs = 5;
+        sub.forward = false;
+        sub.priority = 7;
+        sub.locationFilters = {{LocationFilter::Kind::NextObject}};
+        sub.groupOrder = GroupOrder::NewestFirst;
+        sub.fillParameters = std::string{0};
+        sub.parameters = {
+            {P::AUTHORIZATION_TOKEN, std::string("a")}, {P::AUTHORIZATION_TOKEN, std::string("b")}, {P::OBJECTID_FILTER, std::string{0, 3}}};
+        sub.newGroup = 0;
+        sub.includeProperties = false;
+        expectFrame({Type::SUBSCRIBE, sub},
+                    {3, 0, 35, 0, 0, 0, 13, 2, 0, 1, 1, 'a', 0, 1, 'b', 1, 5, 2, 6, 10, 0, 16, 7, 1, 5, 1, 2, 1, 1, 0, 3, 2, 0, 3, 12, 0, 3, 0});
+        expectFrame({Type::SUBSCRIBE_OK, SubscribeOk{7, AbsoluteLocation{5, 7}, {}, 0}}, {4, 0, 7, 7, 2, 8, 0, 1, 5, 7});
     }
 
     TEST(MoqCodec, ResponsesOmitRequestIdAndResetPropertyDeltas)
@@ -135,7 +154,7 @@ namespace {
         publish.alias = 3;
         publish.properties = properties;
         expectFrame({Type::PUBLISH, publish}, {0x1d, 0, 11, 2, 0, 0, 3, 0, 0xe, 0x80, 0x80, 0x6b, 1, 'X'});
-        expectFrame({Type::SUBSCRIBE_OK, SubscribeOk{3, {{P::LARGEST_OBJECT, AbsoluteLocation{5, 7}}}, properties}},
+        expectFrame({Type::SUBSCRIBE_OK, SubscribeOk{3, AbsoluteLocation{5, 7}, properties}},
                     {4, 0, 11, 3, 1, 9, 5, 7, 0xe, 0x80, 0x80, 0x6b, 1, 'X'});
         expectFrame({Type::REQUEST_OK, RequestOk{}}, {7, 0, 1, 0});
         expectFrame({Type::FETCH_OK, FetchOk{1, {4, 2}, {}}}, {0x18, 0, 4, 1, 4, 2, 0});
@@ -365,8 +384,12 @@ namespace {
         expectInvalid({0x22, 0, 3, 1, 0x20, 1});
         expectInvalid({0x16, 0, 6, 2, 0, 0, 1, 0x22, 0});
         expectInvalid({3, 0, 6, 2, 0, 0, 1, 0x35, 2});
-        expectFrame({Type::SUBSCRIBE, TrackRequest{0, {}, {{P::SUBGROUP_FILTER, std::string("ab")}, {P::SUBGROUP_FILTER, std::string("c")}}}},
-                    {3, 0, 11, 0, 0, 0, 2, 0x25, 2, 'a', 'b', 0, 1, 'c'});
+        Subscribe sub;
+        Bytes out(32);
+        sub.parameters = {{P::FORWARD, uint64_t{0}}};
+        EXPECT_EQ(encodeMessage(out.data(), out.size(), {Type::SUBSCRIBE, sub}), 0u);
+        sub.parameters = {{P::SUBGROUP_FILTER, std::string("ab")}, {P::SUBGROUP_FILTER, std::string("c")}};
+        expectFrame({Type::SUBSCRIBE, sub}, {3, 0, 11, 0, 0, 0, 2, 0x25, 2, 'a', 'b', 0, 1, 'c'});
     }
 
     TEST(MoqCodec, PerStreamFragmentationAndCoalescing)
@@ -447,9 +470,9 @@ namespace {
     TEST(MoqCodec, EnforcesNameAndMessageLimits)
     {
         Bytes buf(70000);
-        TrackRequest req{0, {TrackNamespace({std::string(4095, 'x')}), "a"}, {}};
+        Subscribe req{0, {TrackNamespace({std::string(4095, 'x')}), "a"}};
         EXPECT_GT(encodeMessage(buf.data(), buf.size(), {Type::SUBSCRIBE, req}), 0u);
-        req.name.trackName += "b";
+        req.fullTrackName.trackName += "b";
         EXPECT_EQ(encodeMessage(buf.data(), buf.size(), {Type::SUBSCRIBE, req}), 0u);
         moq::Setup setup{{{7, std::string(65531, 'a')}}};
         const auto size = encodeMessage(buf.data(), buf.size(), {Type::SETUP, setup});

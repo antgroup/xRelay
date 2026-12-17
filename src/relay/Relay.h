@@ -61,9 +61,9 @@ public:
     void onPublishDraining(Session* session, const FullTrackName& name, const PublishDone& done) override;
     virtual RequestErrorCode onPublishDone(Session* session, const FullTrackName& fullTrackName, const PublishDone& publishDone) override;
 
-    virtual RequestErrorCode onSubscribe(Session* session, const Subscribe& subscribe) override;
+    virtual RequestErrorCode onSubscribe(Session* session, const moq::Subscribe& subscribe, const SubscribeExtInfo& info) override;
     virtual std::shared_ptr<Track>
-    onSubscribeOk(Session* session, const SubscribeOk& ok, const Subscribe& subscribe, std::optional<uint64_t> replacedRequestId) override;
+    onSubscribeOk(Session* session, const moq::SubscribeOk& ok, const moq::Subscribe& subscribe, std::optional<uint64_t> replacedRequestId) override;
     void onSubscribeError(Session* session, const FullTrackName& fullTrackName, RequestErrorCode error) override;
     void onPublisherLocation(Session*, const FullTrackName&, uint64_t, AbsoluteLocation) override;
     virtual void onSubscribeUpdate(Session* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) override;

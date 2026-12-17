@@ -17,7 +17,7 @@ class RequestManager {
 public:
     struct SubscribeContext
     {
-        Subscribe subscribe;
+        moq::Subscribe subscribe;
         std::optional<uint64_t> replacedRequestId;
     };
     struct PublishContext

@@ -69,38 +69,6 @@ struct PublishDone
     std::optional<FullTrackName> fullTrackName;
 };
 
-struct Subscribe
-{
-    uint64_t requestId{0};
-    FullTrackName fullTrackName;
-    uint8_t priority{128};
-    GroupOrder groupOrder;
-    bool forward{true};
-    LocationType locType;
-    std::optional<AbsoluteLocation> start;
-    uint64_t endGroup;
-    RelayParameters params;
-    std::string tiid;
-    std::string subiid;
-    moq::LocationFilter filter;
-    moq::Filters filters;
-    uint64_t rendezvousTimeoutMs = 0;
-    std::optional<uint64_t> newGroup;
-    std::optional<moq::Fill> fill;
-    moq::DeliveryTimeouts timeouts;
-};
-
-struct SubscribeOk
-{
-    uint64_t requestId;
-    TrackAlias trackAlias;
-    std::chrono::milliseconds expires;
-    GroupOrder groupOrder;
-    std::optional<AbsoluteLocation> largest;
-    RelayParameters params;
-    moq::Properties properties;
-};
-
 struct UnSubscribe
 {
     uint64_t requestId;
@@ -137,12 +105,6 @@ struct FetchOk
 struct FetchCancel
 {
     uint64_t requestId{0};
-};
-
-struct SubscribeRange
-{
-    AbsoluteLocation start;
-    AbsoluteLocation end;
 };
 
 struct PublishNamespace
@@ -304,49 +266,6 @@ inline void upsertSeqTimestamp(RelayParameters& params, uint64_t seqTimestamp)
     neb::CJsonObject obj;
     obj.Add("seqTimestamp", static_cast<uint64>(seqTimestamp));
     params.emplace_back(PARAM_KEY_SEQ_TIMESTAMP, obj.ToString());
-}
-
-inline SubscribeRange toSubscribeRange(std::optional<AbsoluteLocation> start,
-                                       std::optional<AbsoluteLocation> end,
-                                       LocationType locType,
-                                       std::optional<AbsoluteLocation> largest)
-{
-    SubscribeRange result;
-    result.end = kLocationMax;
-    switch (locType) {
-        case LocationType::NextGroupStart:
-            result.start.group = (largest.has_value() ? largest->group + 1 : kLocationMin.group);
-            result.start.object = 0;
-            break;
-        case LocationType::LargestObject:
-            result.start.group = largest.value_or(kLocationMin).group;
-            result.start.object = largest ? largest->object + 1 : kLocationMin.object;
-            break;
-        case LocationType::AbsoluteRange:
-            // moxygen uses exclusive end objects, so no need to subtract 1 here
-            result.end = *end;
-        case LocationType::AbsoluteStart:
-            result.start.group = start->group;
-            result.start.object = start->object;
-            if (largest && result.start < *largest) {
-                result.start = AbsoluteLocation{largest->group, largest->object + 1};
-            }
-            break;
-        case LocationType::LargestGroup:
-            result.start.group = largest.value_or(kLocationMin).group;
-            result.start.object = 0;
-            break;
-    }
-    return result;
-}
-
-inline SubscribeRange toSubscribeRange(const Subscribe& sub, std::optional<AbsoluteLocation> largest)
-{
-    std::optional<AbsoluteLocation> end;
-    if (sub.endGroup > 0) {
-        end = AbsoluteLocation({sub.endGroup, 0});
-    }
-    return toSubscribeRange(sub.start, end, sub.locType, std::move(largest));
 }
 
 }  // namespace relay

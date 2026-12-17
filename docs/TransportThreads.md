@@ -32,9 +32,15 @@ and releases the connection ID after the callback returns.
 For example, an incoming `SUBSCRIBE` follows this path on the application Reactor.
 
 ```text
-Session::onMoqMessage → handleRequest → handleTrackRequest
-  → Session::onSubscribe → Relay::onSubscribe → NamespaceTree::addTrackSubscriber
+Session::onMoqMessage → handleRequest → onSubscribe
+  → Relay::onSubscribe → NamespaceTree::addTrackSubscriber → Track::addSubscriber
 ```
+
+The codec and relay share `moq::Subscribe` and `moq::SubscribeOk`. When a
+namespace publisher is needed, the relay creates a separate upstream request
+with the track name, priority, group order and new group request. Authorization,
+filters and delivery settings stay on the downstream hop. The request stream
+identifies which subscription a `SUBSCRIBE_OK` answers.
 
 Each `Session` owns one `RequestManager` on the application Reactor. The
 manager assigns request IDs, checks duplicates, binds streams, matches responses

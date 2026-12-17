@@ -71,6 +71,18 @@ bool hasRangeFilter(const moq::Parameters& parameters)
     return std::any_of(parameters.begin(), parameters.end(), [](const auto& p) { return moq::isRangeFilter(p.type); });
 }
 
+bool includeProperties(const moq::Parameters& parameters)
+{
+    return std::none_of(parameters.begin(), parameters.end(),
+                        [](const auto& p) { return p.type == P::INCLUDE_PROPERTIES && std::get<uint64_t>(p.value) == 0; });
+}
+
+bool isSessionTrack(const FullTrackName& name)
+{
+    const auto& ns = name.trackNamespace.segments;
+    return !ns.empty() && ns.front() == ".session";
+}
+
 bool unsupportedProperties(const moq::Properties& properties)
 {
     return std::any_of(properties.begin(), properties.end(), [](const auto& p) { return p.type >= 0x4000 && p.type <= 0x7fff; });
@@ -80,13 +92,11 @@ bool unsupportedProperties(const moq::Properties& properties)
 
 struct Session::TrackOptions
 {
-    bool withProperties = true;
     moq::Filters filters;
     std::optional<bool> forward;
     std::optional<uint8_t> priority;
     GroupOrder order = GroupOrder::Default;
     std::optional<AbsoluteLocation> largest;
-    uint64_t rendezvousTimeoutMs = 0;
     std::optional<uint64_t> newGroup;
     std::optional<moq::Fill> fill;
     moq::DeliveryTimeouts timeouts;
@@ -180,53 +190,96 @@ void Session::onMoqMessage(StreamId stream, const moq::Message& message)
 
 void Session::handleRequest(StreamId stream, const moq::Message& message)
 {
-    const auto* publish = std::get_if<moq::Publish>(&message.body);
-    const moq::TrackRequest* track = publish;
-    if (!track)
-        track = std::get_if<moq::TrackRequest>(&message.body);
-    const auto id = track ? track->requestId : std::get<moq::NamespaceRequest>(message.body).requestId;
-    if (!acceptPeerRequest(id))
-        return;
     auto reject = [&](Error code) { sendMessage(stream, {Type::REQUEST_ERROR, moq::RequestError{code, 0, {}, std::nullopt}}, true); };
-    const auto& parameters = track ? track->parameters : std::get<moq::NamespaceRequest>(message.body).parameters;
-    if (!checkTokens(parameters, reject))
-        return;
-    TrackOptions options;
-    options.withProperties = std::none_of(parameters.begin(), parameters.end(),
-                                          [](const auto& p) { return p.type == P::INCLUDE_PROPERTIES && std::get<uint64_t>(p.value) == 0; });
-    if (publish && unsupportedProperties(publish->properties)) {
-        reject(Error::UNSUPPORTED_EXTENSION);
+    const auto* publish = std::get_if<moq::Publish>(&message.body);
+    moq::Filters filters;
+    auto accept = [&](const auto& request) {
+        if (!acceptPeerRequest(request.requestId) || !checkTokens(request.parameters, reject))
+            return false;
+        if (publish && unsupportedProperties(publish->properties)) {
+            reject(Error::UNSUPPORTED_EXTENSION);
+            return false;
+        }
+        if (!moq::applyRangeFilters(request.parameters, filters)) {
+            reject(Error::INVALID_FILTER);
+            return false;
+        }
+        if (goingAway_ || peerGoingAway_) {
+            reject(Error::GOING_AWAY);
+            return false;
+        }
+        return true;
+    };
+    if (const auto* sub = std::get_if<moq::Subscribe>(&message.body)) {
+        if (accept(*sub))
+            onSubscribe(stream, *sub, std::move(filters), reject);
         return;
     }
-    if (!moq::applyRangeFilters(parameters, options.filters)) {
-        reject(Error::INVALID_FILTER);
+    if (const auto* ns = std::get_if<moq::NamespaceRequest>(&message.body)) {
+        if (accept(*ns))
+            handleNamespaceRequest(stream, message.type, *ns, std::move(filters), reject);
         return;
     }
-    if (goingAway_ || peerGoingAway_) {
-        reject(Error::GOING_AWAY);
+    const moq::TrackRequest* track = publish ? publish : std::get_if<moq::TrackRequest>(&message.body);
+    if (!track)
+        return closeConnection("protocol_violation");
+    if (accept(*track))
+        handleTrackRequest(stream, message.type, *track, publish, std::move(filters), reject);
+}
+
+void Session::onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq::Filters filters, const RejectRequest& reject)
+{
+    const auto id = subscribe.requestId;
+    const auto& name = subscribe.fullTrackName;
+    if (isSessionTrack(name))
+        return reject(Error::DOES_NOT_EXIST);
+    if (std::any_of(subTracks_.begin(), subTracks_.end(), [&](const auto& sub) { return sub.second.fullTrackName == name; }))
+        return reject(Error::NOT_SUPPORTED);
+    const auto& locations = subscribe.locationFilters;
+    if (locations.size() > 1 || (!locations.empty() && !locations.front().validRange()))
+        return reject(Error::INVALID_FILTER);
+
+    SubscribeExtInfo info;
+    info.filters = std::move(filters);
+    if (subscribe.fillParameters && !readFill(*subscribe.fillParameters, info.filters, info.fill.emplace(), reject))
         return;
+    if (!bindRequest(id, stream, subscribe.includeProperties) || !admitResource(id))
+        return;
+    MOQ_LOG_INFO("{}[onSubscribe] requestId:{} ftn:{}", logPrefix_, id, name.describe());
+    if (!isSetupOk() || !signalObserver_)
+        return;
+
+    info.seqTimestamp = relay::currentTimeMillis();
+    TrackSubscription state{name, true, info.filters};
+    state.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
+    subTracks_.insert_or_assign(id, std::move(state));
+    const auto result = signalObserver_->onSubscribe(this, subscribe, info);
+    if (result != RequestErrorCode::NO_ERROR)
+        return rejectSubscribe(id, result);
+    auto sub = subTracks_.find(id);
+    if (sub != subTracks_.end() && sub->second.waitingForPublisher) {
+        const auto limit = std::chrono::duration_cast<std::chrono::milliseconds>(kSubscribeResponseTimeout);
+        const auto delay = std::chrono::milliseconds(std::min<uint64_t>(subscribe.rendezvousTimeoutMs, limit.count()));
+        if (!scheduleRequestTimeout(id, delay))
+            onRequestTimeout(id);
     }
-    if (track)
-        return handleTrackRequest(stream, message.type, *track, publish, options, reject);
-    handleNamespaceRequest(stream, message.type, std::get<moq::NamespaceRequest>(message.body), options, reject);
 }
 
 void Session::handleTrackRequest(StreamId stream,
                                  Type type,
                                  const moq::TrackRequest& wire,
                                  const moq::Publish* publish,
-                                 TrackOptions& options,
+                                 moq::Filters filters,
                                  const RejectRequest& reject)
 {
     const auto id = wire.requestId;
-    const auto& ns = wire.name.trackNamespace.segments;
-    if (!ns.empty() && ns.front() == ".session") {
+    if (isSessionTrack(wire.name)) {
         reject(Error::DOES_NOT_EXIST);
         return;
     }
     if (type == Type::TRACK_STATUS) {
         auto status = signalObserver_ ? signalObserver_->trackStatus(wire.name) : std::nullopt;
-        if (status && !options.withProperties)
+        if (status && !includeProperties(wire.parameters))
             status->properties.clear();
         if (status)
             sendMessage(stream, {Type::REQUEST_OK, *status}, true);
@@ -242,12 +295,9 @@ void Session::handleTrackRequest(StreamId stream,
             closeConnection("duplicate_track_alias");
         return;
     }
-    if (type == Type::SUBSCRIBE &&
-        std::any_of(subTracks_.begin(), subTracks_.end(), [&](const auto& sub) { return sub.second.fullTrackName == wire.name; })) {
-        reject(Error::NOT_SUPPORTED);
-        return;
-    }
-    if (!readTrackOptions(type, wire.parameters, options, reject) || !bindRequest(id, stream, options.withProperties))
+    TrackOptions options;
+    options.filters = std::move(filters);
+    if (!readTrackOptions(type, wire.parameters, options, reject) || !bindRequest(id, stream, includeProperties(wire.parameters)))
         return;
 
     if (type == Type::FETCH) {
@@ -279,29 +329,12 @@ void Session::handleTrackRequest(StreamId stream,
         pub.properties = publish->properties;
         onPublish(pub);
     }
-    else {
-        Subscribe sub{};
-        sub.requestId = id;
-        sub.fullTrackName = wire.name;
-        sub.groupOrder = options.order;
-        sub.priority = options.priority.value_or(128);
-        sub.forward = options.forward.value_or(true);
-        sub.locType = LocationType::LargestObject;
-        sub.filters = options.filters;
-        sub.timeouts = options.timeouts;
-        sub.fill = std::move(options.fill);
-        sub.rendezvousTimeoutMs = options.rendezvousTimeoutMs;
-        sub.newGroup = options.newGroup;
-        if (options.filter)
-            sub.filter = *options.filter;
-        onSubscribe(sub);
-    }
 }
 
 void Session::handleNamespaceRequest(StreamId stream,
                                      Type type,
                                      const moq::NamespaceRequest& request,
-                                     const TrackOptions& options,
+                                     moq::Filters filters,
                                      const RejectRequest& reject)
 {
     const auto id = request.requestId;
@@ -325,12 +358,12 @@ void Session::handleNamespaceRequest(StreamId stream,
         reject(Error::PREFIX_OVERLAP);
         return;
     }
-    if (!bindRequest(id, stream, options.withProperties))
+    if (!bindRequest(id, stream, includeProperties(request.parameters)))
         return;
     if (type == Type::PUBLISH_NAMESPACE)
         onPublishNamespace({id, prefix, {}});
     else
-        onSubscribeNamespace({id, prefix, {}, discovery, forward, options.filters});
+        onSubscribeNamespace({id, prefix, {}, discovery, forward, std::move(filters)});
 }
 
 void Session::handleFollowup(StreamId stream, const moq::Message& message)
@@ -412,20 +445,12 @@ void Session::handleResponse(uint64_t id, const moq::Message& message, const Req
         return;
     }
     if (message.type == Type::SUBSCRIBE_OK) {
-        const auto& wire = std::get<moq::SubscribeOk>(message.body);
-        if (pubByAlias_.count(wire.alias.value)) {
+        const auto& ok = std::get<moq::SubscribeOk>(message.body);
+        if (pubByAlias_.count(ok.trackAlias.value)) {
             closeConnection("duplicate_track_alias");
             return;
         }
-        SubscribeOk ok{};
-        ok.requestId = id;
-        ok.trackAlias = wire.alias;
-        ok.properties = wire.properties;
-        for (const auto& param : wire.parameters) {
-            if (param.type == moq::ParameterType::LARGEST_OBJECT)
-                ok.largest = std::get<AbsoluteLocation>(param.value);
-        }
-        onSubscribeOk(ok);
+        onSubscribeOk(id, ok);
         if (!pubTracks_.count(id))
             abortRequest(id);
         return;
@@ -507,16 +532,10 @@ bool Session::readTrackOptions(Type type, const moq::Parameters& parameters, Tra
             case P::FILL_TIMEOUT:
                 options.fillTimeout = std::get<uint64_t>(p.value);
                 break;
-            case P::FILL_PARAMETERS: {
-                const auto result = moq::decodeFill(std::get<std::string>(p.value), options.filters, options.fill.emplace());
-                if (result == moq::FillResult::Malformed) {
-                    closeConnection("invalid_fill_parameters", static_cast<uint16_t>(ErrorCode::PROTOCOL_VIOLATION));
+            case P::FILL_PARAMETERS:
+                if (!readFill(std::get<std::string>(p.value), options.filters, options.fill.emplace(), reject))
                     return false;
-                }
-                if (result == moq::FillResult::InvalidFilter)
-                    return fail(Error::INVALID_FILTER);
                 break;
-            }
             case P::FORWARD:
                 options.forward = std::get<uint64_t>(p.value) != 0;
                 break;
@@ -529,9 +548,6 @@ bool Session::readTrackOptions(Type type, const moq::Parameters& parameters, Tra
             case P::LARGEST_OBJECT:
                 options.largest = std::get<AbsoluteLocation>(p.value);
                 break;
-            case P::RENDEZVOUS_TIMEOUT:
-                options.rendezvousTimeoutMs = std::get<uint64_t>(p.value);
-                break;
             case P::NEW_GROUP_REQUEST:
                 options.newGroup = std::get<uint64_t>(p.value);
                 break;
@@ -539,7 +555,7 @@ bool Session::readTrackOptions(Type type, const moq::Parameters& parameters, Tra
                 if (options.filter)
                     return fail(Error::INVALID_FILTER);
                 options.filter = std::get<moq::LocationFilter>(p.value);
-                if (options.filter->kind == moq::LocationFilter::Kind::AbsoluteRange && options.filter->end < options.filter->start)
+                if (!options.filter->validRange())
                     return fail(Error::INVALID_FILTER);
                 if (type == Type::PUBLISH && options.filter->kind != moq::LocationFilter::Kind::None)
                     return fail(Error::NOT_SUPPORTED);
@@ -549,6 +565,16 @@ bool Session::readTrackOptions(Type type, const moq::Parameters& parameters, Tra
         }
     }
     return true;
+}
+
+bool Session::readFill(const std::string& bytes, const moq::Filters& filters, moq::Fill& fill, const RejectRequest& reject)
+{
+    const auto result = moq::decodeFill(bytes, filters, fill);
+    if (result == moq::FillResult::Malformed)
+        closeConnection("invalid_fill_parameters", static_cast<uint16_t>(ErrorCode::PROTOCOL_VIOLATION));
+    else if (result == moq::FillResult::InvalidFilter)
+        reject(Error::INVALID_FILTER);
+    return result == moq::FillResult::Ok;
 }
 
 bool Session::checkTokens(const moq::Parameters& parameters, const RejectRequest& reject)
@@ -1380,39 +1406,6 @@ void Session::unbindTrackAlias(TrackAlias alias, uint64_t requestId)
     pubByAlias_.erase(it);
 }
 
-void Session::onSubscribe(const Subscribe& subscribe)
-{
-    if (!admitResource(subscribe.requestId))
-        return;
-    MOQ_LOG_INFO("{}[onSubscribe] ftn:{}, tiid:{}, subiid:{}", logPrefix_, subscribe.fullTrackName.describe(), subscribe.tiid, subscribe.subiid);
-    MOQ_LOG_DEBUG("[TRACE][ON_SUBSCRIBE] session={} ftn:{} trackName:{} — SUBSCRIBE on session", logPrefix_, subscribe.fullTrackName.describe(),
-                  subscribe.fullTrackName.trackName);
-    if (!isSetupOk()) {
-        MOQ_LOG_INFO("{} [onSubscribe] status invalid", logPrefix_);
-        return;
-    }
-    if (signalObserver_) {
-        Subscribe normalizedSubscribe = subscribe;
-        if (!relay::extractSeqTimestamp(normalizedSubscribe.params).has_value()) {
-            relay::upsertSeqTimestamp(normalizedSubscribe.params, relay::currentTimeMillis());
-        }
-        const auto id = subscribe.requestId;
-        TrackSubscription info{normalizedSubscribe.fullTrackName, true, subscribe.filters};
-        info.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
-        subTracks_.insert_or_assign(id, std::move(info));
-        const auto result = signalObserver_->onSubscribe(this, normalizedSubscribe);
-        if (result != RequestErrorCode::NO_ERROR)
-            return rejectSubscribe(id, result);
-        auto sub = subTracks_.find(id);
-        if (sub != subTracks_.end() && sub->second.waitingForPublisher) {
-            const auto limit = std::chrono::duration_cast<std::chrono::milliseconds>(kSubscribeResponseTimeout);
-            const auto delay = std::chrono::milliseconds(std::min<uint64_t>(subscribe.rendezvousTimeoutMs, limit.count()));
-            if (!scheduleRequestTimeout(id, delay))
-                onRequestTimeout(id);
-        }
-    }
-}
-
 void Session::rejectSubscribe(uint64_t requestId, RequestErrorCode errorCode)
 {
     subTracks_.erase(requestId);
@@ -1425,7 +1418,7 @@ void Session::rejectSubscribe(uint64_t requestId, RequestErrorCode errorCode)
     sendRequestError(error);
 }
 
-bool Session::sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replacedRequestId)
+bool Session::sendSubscribe(moq::Subscribe subscribe, std::optional<uint64_t> replacedRequestId)
 {
     if (!isSetupOk() || !hasConnection()) {
         MOQ_LOG_WARN("{}[sendSubscribe] session is not writable, ftn:{}", logPrefix_, subscribe.fullTrackName.describe());
@@ -1436,29 +1429,19 @@ bool Session::sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replace
     const auto id = requests_.beginRequest(RequestManager::SubscribeContext{subscribe, replacedRequestId});
     if (!id)
         return true;  // An equivalent SUBSCRIBE is already awaiting a response.
-    const auto requestId = *id;
-
-    moq::TrackRequest wire{requestId, subscribe.fullTrackName, {}};
-    if (!subscribe.forward)
-        wire.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
-    if (subscribe.priority != 128)
-        wire.parameters.push_back({moq::ParameterType::SUBSCRIBER_PRIORITY, uint64_t{subscribe.priority}});
-    if (subscribe.groupOrder != GroupOrder::Default)
-        wire.parameters.push_back({moq::ParameterType::GROUP_ORDER, static_cast<uint64_t>(subscribe.groupOrder)});
-    if (subscribe.newGroup)
-        wire.parameters.push_back({moq::ParameterType::NEW_GROUP_REQUEST, *subscribe.newGroup});
-    return openRequest(requestId, {moq::Type::SUBSCRIBE, std::move(wire)}, kSubscribeResponseTimeout);
+    subscribe.requestId = *id;
+    return openRequest(*id, {moq::Type::SUBSCRIBE, std::move(subscribe)}, kSubscribeResponseTimeout);
 }
 
-void Session::onSubscribeOk(const SubscribeOk& subscribeOk)
+void Session::onSubscribeOk(uint64_t requestId, const moq::SubscribeOk& subscribeOk)
 {
     if (!isSetupOk()) {
         MOQ_LOG_INFO("{} [onSubscribeOk] status invalid", logPrefix_);
         return;
     }
-    auto context = requests_.acceptResponse<RequestManager::SubscribeContext>(subscribeOk.requestId);
+    auto context = requests_.acceptResponse<RequestManager::SubscribeContext>(requestId);
     if (!context) {
-        MOQ_LOG_WARN("{}[onSubscribeOk] requestId:{} not found", logPrefix_, subscribeOk.requestId);
+        MOQ_LOG_WARN("{}[onSubscribeOk] requestId:{} not found", logPrefix_, requestId);
         return;
     }
 
@@ -1469,23 +1452,20 @@ void Session::onSubscribeOk(const SubscribeOk& subscribeOk)
         MOQ_LOG_WARN("{}[onSubscribeOk] subscribe observer is null", logPrefix_);
         return;
     }
-    bindTrackAlias(subscribeOk.trackAlias, subscribeOk.requestId, context->subscribe.tiid, std::move(obs));
+    bindTrackAlias(subscribeOk.trackAlias, requestId, {}, std::move(obs));
     PubSubInfo binding{ftn, false};
     binding.groupOrder = context->subscribe.groupOrder;
-    pubTracks_.insert_or_assign(subscribeOk.requestId, std::move(binding));
-    MOQ_LOG_INFO("{}[onSubscribeOk] requestId:{} ftn:{} tiid:{}", logPrefix_, subscribeOk.requestId, ftn.describe(), context->subscribe.tiid);
+    pubTracks_.insert_or_assign(requestId, std::move(binding));
+    MOQ_LOG_INFO("{}[onSubscribeOk] requestId:{} ftn:{}", logPrefix_, requestId, ftn.describe());
 }
 
-void Session::sendSubscribeOk(SubscribeOk subscribeOk)
+void Session::sendSubscribeOk(uint64_t requestId, moq::SubscribeOk subscribeOk)
 {
-    if (auto sub = subTracks_.find(subscribeOk.requestId); sub != subTracks_.end())
+    if (auto sub = subTracks_.find(requestId); sub != subTracks_.end())
         sub->second.waitingForPublisher = false;
-    moq::SubscribeOk response{subscribeOk.trackAlias, {}, {}};
-    if (requests_.includeProperties(subscribeOk.requestId))
-        response.properties = std::move(subscribeOk.properties);
-    if (subscribeOk.largest)
-        response.parameters.push_back({moq::ParameterType::LARGEST_OBJECT, *subscribeOk.largest});
-    reply(subscribeOk.requestId, {moq::Type::SUBSCRIBE_OK, std::move(response)});
+    if (!requests_.includeProperties(requestId))
+        subscribeOk.properties.clear();
+    reply(requestId, {moq::Type::SUBSCRIBE_OK, std::move(subscribeOk)});
 }
 
 void Session::onSubscribeUpdate(const SubscribeUpdate& subscribeUpdate)
