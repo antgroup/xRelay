@@ -76,7 +76,7 @@ private:
 class TaskQueue : public ReactorObserver {
 public:
     std::unique_ptr<Reactor> reactor;
-    std::shared_ptr<std::atomic<size_t>> pending = std::make_shared<std::atomic<size_t>>(0);
+    std::shared_ptr<std::atomic<size_t>> pendingBytes = std::make_shared<std::atomic<size_t>>(0);
     bool create(Reactor::QueueType type = Reactor::QueueType::EventFd)
     {
         reactor.reset(Reactor::create());
@@ -87,12 +87,12 @@ public:
         const size_t charge = bytes + taskCharge;
         if (bytes > queueLimit || charge > queueLimit)
             return false;
-        size_t used = pending->load();
+        size_t used = pendingBytes->load();
         do {
             if (used > queueLimit - charge)
                 return false;
-        } while (!pending->compare_exchange_weak(used, used + charge));
-        auto ticket = std::shared_ptr<void>(nullptr, [counter = pending, charge](void*) { counter->fetch_sub(charge); });
+        } while (!pendingBytes->compare_exchange_weak(used, used + charge));
+        auto ticket = std::shared_ptr<void>(nullptr, [counter = pendingBytes, charge](void*) { counter->fetch_sub(charge); });
         auto* task = new std::function<void()>([ticket, operation = std::move(operation)] { operation(); });
         if (!reactor || reactor->pushQueue(task) != 0) {
             delete task;
@@ -143,7 +143,7 @@ struct ConnectionEntry
     Connection* conn = nullptr;  // dereferenced only by owner
     std::shared_ptr<void> lifecycle;
     bool announced = false;
-    bool ready = false;  // receive-time setup state, owned by owner
+    bool sessionReady = false;  // receive-time setup state, owned by owner
     std::atomic<bool> closed{false};
     std::atomic<bool> closeQueued{false};
 };
@@ -373,17 +373,17 @@ public:
         }
         if (!submit(id, [this, id](Connection&) {
                 if (auto entry = ownerOf(id)->find(id))
-                    entry->ready = true;
+                    entry->sessionReady = true;
             }))
             closeConnection(id);
     }
-    void bindInboundAlias(uint64_t id, uint64_t alias, uint64_t publication) override
+    void bindInboundAlias(uint64_t id, uint64_t alias, uint64_t publicationId) override
     {
-        updateInboundState(id, [alias, publication](Connection& conn) { conn.bindInboundAlias(alias, publication); });
+        updateInboundState(id, [alias, publicationId](Connection& conn) { conn.bindInboundAlias(alias, publicationId); });
     }
-    void unbindInboundAlias(uint64_t id, uint64_t alias, uint64_t publication) override
+    void unbindInboundAlias(uint64_t id, uint64_t alias, uint64_t publicationId) override
     {
-        updateInboundState(id, [alias, publication](Connection& conn) { conn.unbindInboundAlias(alias, publication); });
+        updateInboundState(id, [alias, publicationId](Connection& conn) { conn.unbindInboundAlias(alias, publicationId); });
     }
     void scanIdleStreams(uint64_t id) override
     {
@@ -863,9 +863,9 @@ public:
         });
     }
 
-    void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publication) override
+    void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publicationId) override
     {
-        postIngress([=](ConnectionObserver& observer) { observer.onSubgroupBegin(stream, subgroup, options, publication); });
+        postIngress([=](ConnectionObserver& observer) { observer.onSubgroupBegin(stream, subgroup, options, publicationId); });
     }
     void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
@@ -898,14 +898,17 @@ public:
     {
         postIngress([=](ConnectionObserver& observer) { observer.onEndOfStream(stream, subgroup); });
     }
-    void
-    onObjectDatagram(const DatagramObjectHeader& object, const uint8_t* data, size_t size, std::optional<uint64_t> publication, bool before) override
+    void onObjectDatagram(const DatagramObjectHeader& object,
+                          const uint8_t* data,
+                          size_t size,
+                          std::optional<uint64_t> publicationId,
+                          bool before) override
     {
         std::vector<uint8_t> bytes;
         if (size)
             bytes.assign(data, data + size);
         postIngress([=, bytes = std::move(bytes)](
-                        ConnectionObserver& observer) { observer.onObjectDatagram(object, bytes.data(), bytes.size(), publication, before); },
+                        ConnectionObserver& observer) { observer.onObjectDatagram(object, bytes.data(), bytes.size(), publicationId, before); },
                     sizeof(object) + propertyBytes(object.properties) + size);
     }
 
@@ -1161,7 +1164,7 @@ void Owner::onStreamCreate(Connection* conn, StreamId stream)
 {
     conn->setStreamObserver(stream, this);
     auto entry = find(conn->getConnId());
-    bool before = entry && !entry->ready;
+    bool before = entry && !entry->sessionReady;
     auto type = conn->getStreamType(stream);
     auto direction = conn->getStreamCreateDir(stream);
     if (const auto limit = service->moqStreamLimit(); limit && !conn->ingressStreamCreate(stream, type, direction, limit)) {
@@ -1186,7 +1189,7 @@ void Owner::onData(Connection* conn, StreamId stream, const uint8_t* data, size_
 {
     ReceiveScope receive(*conn);
     auto entry = find(conn->getConnId());
-    bool before = entry && !entry->ready;
+    bool before = entry && !entry->sessionReady;
     if (service->moqStreamLimit()) {
         if (!conn->ingressData(stream, data, size, end, before))
             conn->close();
@@ -1207,7 +1210,7 @@ void Owner::onDatagramRead(Connection* conn, const uint8_t* data, size_t size, u
 {
     ReceiveScope receive(*conn);
     auto entry = find(conn->getConnId());
-    bool before = entry && !entry->ready;
+    bool before = entry && !entry->sessionReady;
     if (service->moqStreamLimit()) {
         if (!conn->ingressDatagram(data, size, before))
             conn->close();

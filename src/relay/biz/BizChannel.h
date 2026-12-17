@@ -44,8 +44,8 @@ private:
     std::shared_ptr<BizTrack> track_;
     BizCodec codec_;
     std::vector<uint8_t> buffer_;
-    size_t rpos_ = 0;
-    size_t wpos_ = 0;
+    size_t readPos_ = 0;
+    size_t writePos_ = 0;
     ParseState parseState_ = ParseState::MESSAGE_TYPE;
     Status status_ = Status::CREATED;
     BizMsgType currentType_ = BizMsgType::UNKNOWN;

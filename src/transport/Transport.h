@@ -214,8 +214,8 @@ public:
     virtual bool isConnectionClosed(uint64_t connId) = 0;
     virtual void setSessionReady(uint64_t connId) = 0;
 
-    virtual void bindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publication) = 0;
-    virtual void unbindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publication) = 0;
+    virtual void bindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publicationId) = 0;
+    virtual void unbindInboundAlias(uint64_t connId, uint64_t alias, uint64_t publicationId) = 0;
     virtual void scanIdleStreams(uint64_t connId) = 0;
 
     // Return a reserved ID once admitted. The transport opens it in queue order.

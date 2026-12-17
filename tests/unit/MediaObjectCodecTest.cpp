@@ -16,7 +16,7 @@ void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, i
     expected.type = static_cast<uint64_t>(type);
     expected.trackAlias = TrackAlias(7);
     expected.groupId = 3;
-    expected.subGroupId = 11;
+    expected.subgroupId = 11;
     expected.priority = 42;
 
     std::array<uint8_t, 64> encoded{};
@@ -30,7 +30,7 @@ void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, i
 
     moq::SubgroupDecoder parser;
     SubgroupHeader actual{};
-    actual.subGroupId = 99;
+    actual.subgroupId = 99;
     ErrorCode code = ErrorCode::NO_ERROR;
     const auto options = moq::getSubgroupOptions(type);
     const int processed = parser.parseSubgroupHeader(encoded.data() + typeLength, length - typeLength, actual, options, code);
@@ -39,7 +39,7 @@ void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, i
     EXPECT_EQ(ErrorCode::NO_ERROR, code);
     EXPECT_EQ(expected.trackAlias.value, actual.trackAlias.value);
     EXPECT_EQ(expected.groupId, actual.groupId);
-    EXPECT_EQ(expectedSubgroup, actual.subGroupId);
+    EXPECT_EQ(expectedSubgroup, actual.subgroupId);
     ASSERT_TRUE(actual.priority.has_value());
     EXPECT_EQ(expected.priority, actual.priority);
 }
@@ -100,7 +100,7 @@ TEST(MediaObjectCodecTest, FragmentedSubgroupWithoutPriorityKeepsPropertiesLocal
         ASSERT_EQ(callback.subgroupBegins.size(), 1u);
         const auto& subgroup = callback.subgroupBegins.front();
         EXPECT_EQ(subgroup.trackAlias.value, 128u);
-        EXPECT_EQ(subgroup.subGroupId, 2u);
+        EXPECT_EQ(subgroup.subgroupId, 2u);
         EXPECT_FALSE(subgroup.priority);
         ASSERT_EQ(callback.objects.size(), 2u);
         EXPECT_EQ(callback.objects[0].objectId, 128u);
@@ -141,8 +141,8 @@ TEST(MediaObjectCodecTest, FirstObjectSubgroupIdIsResolvedBeforeCallbacks)
 
     ASSERT_EQ(1, callback.subgroupBegins.size());
     ASSERT_EQ(1, callback.objectHeaders.size());
-    EXPECT_EQ(128, callback.subgroupBegins.front().subGroupId);
-    EXPECT_EQ(128, callback.objectHeaders.front().subGroupId);
+    EXPECT_EQ(128, callback.subgroupBegins.front().subgroupId);
+    EXPECT_EQ(128, callback.objectHeaders.front().subgroupId);
 }
 
 }  // namespace

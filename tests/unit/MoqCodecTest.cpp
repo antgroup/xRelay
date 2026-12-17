@@ -274,7 +274,7 @@ namespace {
         ASSERT_EQ(decoder.decode(next.data(), next.size(), header, error), 2u);
         EXPECT_EQ(header.groupId, 7u);
         EXPECT_EQ(header.objectId, 5u);
-        EXPECT_EQ(header.subGroupId, 3u);
+        EXPECT_EQ(header.subgroupId, 3u);
         EXPECT_EQ(header.priority, 100);
         EXPECT_EQ(header.payloadLength, 5u);
         const Bytes range{0x80, 0x8c, 0, 2};

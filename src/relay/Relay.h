@@ -63,7 +63,7 @@ public:
 
     virtual RequestErrorCode onSubscribe(Session* session, const Subscribe& subscribe) override;
     virtual std::shared_ptr<Track>
-    onSubscribeOk(Session* session, const SubscribeOk& ok, const Subscribe& subscribe, std::optional<uint64_t> replaces) override;
+    onSubscribeOk(Session* session, const SubscribeOk& ok, const Subscribe& subscribe, std::optional<uint64_t> replacedRequestId) override;
     void onSubscribeError(Session* session, const FullTrackName& fullTrackName, RequestErrorCode error) override;
     void onPublisherLocation(Session*, const FullTrackName&, uint64_t, AbsoluteLocation) override;
     virtual void onSubscribeUpdate(Session* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) override;
@@ -89,18 +89,18 @@ private:
     void clearFetchers(Session* session);
 
     RelayConfig config_;
-    int sessionId_ = 0;
+    int nextSessionId_ = 0;
     Transport* transport_ = nullptr;
-    std::unique_ptr<TaskRunner> worker_;
+    std::unique_ptr<TaskRunner> timerWorker_;
 
     // Namespaces
     NamespaceTree namespaceTree_;
     struct PendingSubscribe
     {
-        std::set<Session*> upstreams;
-        bool timedOut = false;
+        std::set<Session*> publishers;
+        bool hadTimeout = false;
     };
     std::map<FullTrackName, PendingSubscribe> pendingSubscriptions_;
     // Connection records
-    std::map<uint64_t, std::shared_ptr<Session>> connMap_;
+    std::map<uint64_t, std::shared_ptr<Session>> sessionsByConnId_;
 };

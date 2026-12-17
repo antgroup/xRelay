@@ -28,7 +28,7 @@ public:
     bool locallyInitiated = false;
     bool business = false;
     bool pendingBizPrefix = false;
-    bool publishDone = false;
+    bool terminalReceived = false;
     bool accept(const moq::Message& message);
 };
 
@@ -47,8 +47,8 @@ public:
         OBJECT_PAYLOAD,
         STREAM_FIN_DELIVERED,
     };
-    std::string logPreffix_;
-    MediaCallback* mediaObs_ = nullptr;
+    std::string logPrefix_;
+    MediaCallback* mediaObserver_ = nullptr;
     uint64_t streamId_ = 0;
 
     StreamType streamType_ = StreamType::SUBGROUP_HEADER_SG;
@@ -59,14 +59,14 @@ public:
     bool subgroupBeginDelivered_ = false;
     SubgroupHeader subgroupHeader_{};
     SubgroupObjectHeader currentObjectHeader_{};
-    moq::SubgroupDecoder parser_;
+    moq::SubgroupDecoder subgroupDecoder_;
 
     moq::FetchDecoder fetchDecoder_;
     FetchObjectHeader currentFetchObjectHeader_{};
     uint64_t fetchRequestId_ = 0;
 
     uint8_t buffer_[MEDIA_BUFFER_NAX_LEN] = {0};
-    uint32_t rpos_ = 0;
-    uint32_t wpos_ = 0;
+    uint32_t readPos_ = 0;
+    uint32_t writePos_ = 0;
     ErrorCode connError_ = ErrorCode::NO_ERROR;
 };

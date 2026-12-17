@@ -163,9 +163,9 @@ namespace {
     template <class IO, class Namespace>
     bool trackNamespace(IO& io, Namespace& ns, size_t& remaining)
     {
-        if (!io.counted(ns.trackNamespace, kNamespaceFields))
+        if (!io.counted(ns.segments, kNamespaceFields))
             return false;
-        for (auto& part : ns.trackNamespace) {
+        for (auto& part : ns.segments) {
             if (!io.bytes(part, remaining) || part.empty())
                 return false;
             remaining -= part.size();
@@ -765,7 +765,7 @@ size_t encodeSubgroupHeader(uint8_t* data, size_t capacity, const SubgroupHeader
 {
     Writer out{data, capacity};
     if (!out.number(header.type) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||
-        ((header.type & 4) && !out.number(header.subGroupId)) || (!(header.type & 0x20) && !out.byte(header.priority.value_or(128))))
+        ((header.type & 4) && !out.number(header.subgroupId)) || (!(header.type & 0x20) && !out.byte(header.priority.value_or(128))))
         return 0;
     return capacity - out.left;
 }
@@ -808,7 +808,7 @@ int SubgroupDecoder::parseSubgroupHeader(const uint8_t* buf,
     processed += ret;
 
     if (options.subgroupIdFormat == SubgroupIDFormat::Present) {
-        ret = moq::readVi64(buf + processed, bufLen - processed, subgroupHeader.subGroupId);
+        ret = moq::readVi64(buf + processed, bufLen - processed, subgroupHeader.subgroupId);
         if (ret <= 0) {
             code = ErrorCode::PARSE_UNDERFLOW;
             return 0;
@@ -818,7 +818,7 @@ int SubgroupDecoder::parseSubgroupHeader(const uint8_t* buf,
     else {
         // The field is omitted on the wire. Zero-format streams use subgroup
         // 0; FirstObject streams are updated after parsing their first object.
-        subgroupHeader.subGroupId = 0;
+        subgroupHeader.subgroupId = 0;
     }
 
     if (options.priorityPresent) {
@@ -853,12 +853,12 @@ int SubgroupDecoder::parseSubgroupObjectHeader(const uint8_t* buf,
         return 0;
     }
     processed += ret;
-    if (previousObjectID_.has_value()) {
-        if (objectHeader.objectIdDelta >= UINT64_MAX - *previousObjectID_) {
+    if (previousObjectId_.has_value()) {
+        if (objectHeader.objectIdDelta >= UINT64_MAX - *previousObjectId_) {
             code = ErrorCode::PROTOCOL_VIOLATION;
             return 0;
         }
-        objectHeader.objectId = *previousObjectID_ + objectHeader.objectIdDelta + 1;
+        objectHeader.objectId = *previousObjectId_ + objectHeader.objectIdDelta + 1;
     }
     else {
         objectHeader.objectId = objectHeader.objectIdDelta;
@@ -875,7 +875,7 @@ int SubgroupDecoder::parseSubgroupObjectHeader(const uint8_t* buf,
         return 0;
     }
     processed += ret;
-    previousObjectID_ = objectHeader.objectId;
+    previousObjectId_ = objectHeader.objectId;
     return processed;
 }
 
@@ -989,7 +989,7 @@ size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader&
     next.flags = flags;
     next.groupId = previous.groupId;
     next.priority = previous.priority;
-    next.subGroupId = previous.subGroupId;
+    next.subgroupId = previous.subgroupId;
     if (flags & 8) {
         uint64_t delta;
         if (!in.number(delta))
@@ -1004,13 +1004,13 @@ size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader&
     }
     if (!marker && !datagram) {
         if (!subgroup)
-            next.subGroupId = 0;
+            next.subgroupId = 0;
         else if (subgroup == 2) {
-            if (next.subGroupId == UINT64_MAX)
+            if (next.subgroupId == UINT64_MAX)
                 return invalid();
-            ++next.subGroupId;
+            ++next.subgroupId;
         }
-        else if (subgroup == 3 && !in.number(next.subGroupId))
+        else if (subgroup == 3 && !in.number(next.subgroupId))
             return 0;
     }
     uint64_t delta = 1;
@@ -1066,7 +1066,7 @@ bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLo
     const uint64_t flags = marker ? object.flags : (newGroup ? 0x1c : 0x14) | (datagram ? 0x40 : 3) | (object.flags & 0x20);
     object.wireHeader.resize(object.wireHeader.size() + 48);
     Writer out{object.wireHeader.data(), object.wireHeader.size()};
-    if (!out.number(flags) || (newGroup && !out.number(group)) || (!marker && !datagram && !out.number(object.subGroupId)) || !out.number(id) ||
+    if (!out.number(flags) || (newGroup && !out.number(group)) || (!marker && !datagram && !out.number(object.subgroupId)) || !out.number(id) ||
         (!marker && !out.byte(object.priority)) || ((flags & 0x20) && !writeProperties(out, object.properties)) ||
         (!marker && !out.number(object.payloadLength)))
         return false;

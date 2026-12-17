@@ -27,7 +27,7 @@ bool MoqRequestStream::accept(const moq::Message& message)
 {
     using moq::Type;
     const auto type = message.type;
-    if (publishDone)
+    if (terminalReceived)
         return false;
     if (type == Type::GOAWAY && (request || locallyInitiated)) {
         if (goAwayReceived || !std::get<moq::GoAway>(message.body).uri.empty())
@@ -48,7 +48,7 @@ bool MoqRequestStream::accept(const moq::Message& message)
                 return true;
             case Type::REQUEST_ERROR:
                 request = type;
-                publishDone = true;
+                terminalReceived = true;
                 return true;
             default:
                 return false;
@@ -56,7 +56,7 @@ bool MoqRequestStream::accept(const moq::Message& message)
     }
     const bool peerPublishes = request == (locallyInitiated ? Type::SUBSCRIBE : Type::PUBLISH);
     if (type == Type::PUBLISH_DONE && peerPublishes) {
-        publishDone = true;
+        terminalReceived = true;
         return true;
     }
     if (request) {
@@ -82,7 +82,7 @@ bool MoqRequestStream::accept(const moq::Message& message)
 }
 
 MoqMediaStream::MoqMediaStream(uint64_t streamId, uint64_t type, MediaCallback* cbk, const std::string& logPrefix)
-    : logPreffix_(logPrefix), mediaObs_(cbk), streamId_(streamId)
+    : logPrefix_(logPrefix), mediaObserver_(cbk), streamId_(streamId)
 {
     if (type == static_cast<uint64_t>(StreamType::FETCH_HEADER)) {
         streamType_ = StreamType::FETCH_HEADER;
@@ -92,12 +92,12 @@ MoqMediaStream::MoqMediaStream(uint64_t streamId, uint64_t type, MediaCallback* 
         subgroupHeader_.type = type;
         subgroupOptions_ = moq::getSubgroupOptions(static_cast<StreamType>(type));
     }
-    MOQ_LOG_DEBUG("{}[MoqMediaStream] construct", logPreffix_);
+    MOQ_LOG_DEBUG("{}[MoqMediaStream] construct", logPrefix_);
 }
 
 MoqMediaStream::~MoqMediaStream()
 {
-    MOQ_LOG_DEBUG("{}[~MoqMediaStream] destroy", logPreffix_);
+    MOQ_LOG_DEBUG("{}[~MoqMediaStream] destroy", logPrefix_);
 }
 
 ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin)
@@ -105,42 +105,42 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
     if (!buf && bufLen > 0) {
         return ErrorCode::INTERNAL_ERROR;
     }
-    if (wpos_ + bufLen > MEDIA_BUFFER_NAX_LEN) {
-        memmove(buffer_, buffer_ + rpos_, wpos_ - rpos_);
-        wpos_ = wpos_ - rpos_;
-        rpos_ = 0;
+    if (writePos_ + bufLen > MEDIA_BUFFER_NAX_LEN) {
+        memmove(buffer_, buffer_ + readPos_, writePos_ - readPos_);
+        writePos_ = writePos_ - readPos_;
+        readPos_ = 0;
     }
-    if (wpos_ + bufLen > MEDIA_BUFFER_NAX_LEN) {
-        MOQ_LOG_ERROR("{}[process] exceed MEDIA_BUFFER_NAX_LEN", logPreffix_);
+    if (writePos_ + bufLen > MEDIA_BUFFER_NAX_LEN) {
+        MOQ_LOG_ERROR("{}[process] exceed MEDIA_BUFFER_NAX_LEN", logPrefix_);
         return ErrorCode::INTERNAL_ERROR;
     }
     if (bufLen > 0) {
-        memcpy(buffer_ + wpos_, buf, bufLen);
+        memcpy(buffer_ + writePos_, buf, bufLen);
     }
-    wpos_ += bufLen;
-    size_t left = wpos_ - rpos_;
+    writePos_ += bufLen;
+    size_t left = writePos_ - readPos_;
     int ret = 0;
     finReceived_ |= fin == 1;
     const bool endOfStream = finReceived_;
-    while (connError_ == ErrorCode::NO_ERROR && (wpos_ - rpos_ > 0 || parseState_ == ParseState::WAIT_ALIAS)) {
+    while (connError_ == ErrorCode::NO_ERROR && (writePos_ - readPos_ > 0 || parseState_ == ParseState::WAIT_ALIAS)) {
         switch (parseState_) {
             case ParseState::OBJECT_STREAM: {
-                ret = parser_.parseSubgroupHeader(buffer_ + rpos_, wpos_ - rpos_, subgroupHeader_, subgroupOptions_, connError_);
+                ret = subgroupDecoder_.parseSubgroupHeader(buffer_ + readPos_, writePos_ - readPos_, subgroupHeader_, subgroupOptions_, connError_);
                 if (ret <= 0) {
                     break;
                 }
-                rpos_ += ret;
+                readPos_ += ret;
                 parseState_ = ParseState::WAIT_ALIAS;
                 break;
             }
             case ParseState::WAIT_ALIAS: {
-                if (mediaObs_ && !mediaObs_->canStartSubgroup(subgroupHeader_))
+                if (mediaObserver_ && !mediaObserver_->canStartSubgroup(subgroupHeader_))
                     return ErrorCode::NO_ERROR;
                 parseState_ = ParseState::MULTI_OBJECT_HEADER;
                 if (subgroupOptions_.subgroupIdFormat != SubgroupIDFormat::FirstObject) {
-                    if (mediaObs_) {
-                        MOQ_LOG_DEBUG("{}[process] onSubgroupBegin {}", logPreffix_, subgroupHeader_.logString());
-                        mediaObs_->onSubgroupBegin(subgroupHeader_, subgroupOptions_);
+                    if (mediaObserver_) {
+                        MOQ_LOG_DEBUG("{}[process] onSubgroupBegin {}", logPrefix_, subgroupHeader_.logString());
+                        mediaObserver_->onSubgroupBegin(subgroupHeader_, subgroupOptions_);
                     }
                     subgroupBeginDelivered_ = true;
                 }
@@ -148,16 +148,17 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
             }
             case ParseState::MULTI_OBJECT_HEADER: {
                 if (streamType_ == StreamType::FETCH_HEADER) {
-                    ret = fetchDecoder_.decode(buffer_ + rpos_, wpos_ - rpos_, currentFetchObjectHeader_, connError_);
+                    ret = fetchDecoder_.decode(buffer_ + readPos_, writePos_ - readPos_, currentFetchObjectHeader_, connError_);
                 }
                 else if (streamType_ == StreamType::SUBGROUP_HEADER_SG) {
                     currentObjectHeader_.properties.clear();
-                    ret = parser_.parseSubgroupObjectHeader(buffer_ + rpos_, wpos_ - rpos_, currentObjectHeader_, subgroupOptions_, connError_);
+                    ret = subgroupDecoder_.parseSubgroupObjectHeader(buffer_ + readPos_, writePos_ - readPos_, currentObjectHeader_, subgroupOptions_,
+                                                                     connError_);
                 }
                 if (ret <= 0) {
                     break;
                 }
-                rpos_ += ret;
+                readPos_ += ret;
                 if (streamType_ != StreamType::FETCH_HEADER) {
                     if (subgroupHeader_.receivedAt == moq::Clock::time_point{})
                         subgroupHeader_.firstObject.read(currentObjectHeader_.properties);
@@ -165,78 +166,80 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                 }
                 if (streamType_ == StreamType::SUBGROUP_HEADER_SG && !subgroupBeginDelivered_ &&
                     subgroupOptions_.subgroupIdFormat == SubgroupIDFormat::FirstObject) {
-                    subgroupHeader_.subGroupId = currentObjectHeader_.objectId;
-                    if (mediaObs_) {
-                        MOQ_LOG_DEBUG("{}[process] onSubgroupBegin {} (subgroup from first object)", logPreffix_, subgroupHeader_.logString());
-                        mediaObs_->onSubgroupBegin(subgroupHeader_, subgroupOptions_);
+                    subgroupHeader_.subgroupId = currentObjectHeader_.objectId;
+                    if (mediaObserver_) {
+                        MOQ_LOG_DEBUG("{}[process] onSubgroupBegin {} (subgroup from first object)", logPrefix_, subgroupHeader_.logString());
+                        mediaObserver_->onSubgroupBegin(subgroupHeader_, subgroupOptions_);
                     }
                     subgroupBeginDelivered_ = true;
                 }
                 if (streamType_ == StreamType::FETCH_HEADER) {
-                    currentFetchObjectHeader_.left = currentFetchObjectHeader_.payloadLength;
+                    currentFetchObjectHeader_.payloadLeft = currentFetchObjectHeader_.payloadLength;
                     if (currentFetchObjectHeader_.objectStatus.has_value()) {
-                        if (mediaObs_) {
-                            mediaObs_->onFetchObjectStatus(fetchRequestId_, streamId_, currentFetchObjectHeader_);
+                        if (mediaObserver_) {
+                            mediaObserver_->onFetchObjectStatus(fetchRequestId_, streamId_, currentFetchObjectHeader_);
                         }
                     }
                     else {
-                        if (mediaObs_) {
-                            mediaObs_->onFetchObjectHeader(fetchRequestId_, streamId_, currentFetchObjectHeader_);
+                        if (mediaObserver_) {
+                            mediaObserver_->onFetchObjectHeader(fetchRequestId_, streamId_, currentFetchObjectHeader_);
                         }
                         if (currentFetchObjectHeader_.payloadLength)
                             parseState_ = ParseState::OBJECT_PAYLOAD;
                     }
                 }
                 else if (currentObjectHeader_.objectStatus == ObjectStatus::NORMAL) {
-                    currentObjectHeader_.left = currentObjectHeader_.payloadLength;
-                    if (mediaObs_) {
-                        MOQ_LOG_DEBUG("{}[process] onObjectHeader {} {}", logPreffix_, subgroupHeader_.logString(), currentObjectHeader_.logString());
-                        mediaObs_->onObjectHeader(subgroupHeader_, currentObjectHeader_);
+                    currentObjectHeader_.payloadLeft = currentObjectHeader_.payloadLength;
+                    if (mediaObserver_) {
+                        MOQ_LOG_DEBUG("{}[process] onObjectHeader {} {}", logPrefix_, subgroupHeader_.logString(), currentObjectHeader_.logString());
+                        mediaObserver_->onObjectHeader(subgroupHeader_, currentObjectHeader_);
                     }
                     if (currentObjectHeader_.payloadLength == 0) {
-                        if (mediaObs_)
-                            mediaObs_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + rpos_, 0, true, false);
+                        if (mediaObserver_)
+                            mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + readPos_, 0, true, false);
                     }
                     else {
                         parseState_ = ParseState::OBJECT_PAYLOAD;
                     }
                 }
                 else {
-                    if (mediaObs_) {
-                        MOQ_LOG_DEBUG("{}[process] onObjectStatus {} {}", logPreffix_, subgroupHeader_.logString(), currentObjectHeader_.logString());
-                        mediaObs_->onObjectStatus(subgroupHeader_, currentObjectHeader_);
+                    if (mediaObserver_) {
+                        MOQ_LOG_DEBUG("{}[process] onObjectStatus {} {}", logPrefix_, subgroupHeader_.logString(), currentObjectHeader_.logString());
+                        mediaObserver_->onObjectStatus(subgroupHeader_, currentObjectHeader_);
                     }
                 }
                 break;
             }
             case ParseState::OBJECT_PAYLOAD: {
-                left = wpos_ - rpos_;
-                const uint64_t payloadLeft = streamType_ == StreamType::FETCH_HEADER ? currentFetchObjectHeader_.left : currentObjectHeader_.left;
+                left = writePos_ - readPos_;
+                const uint64_t payloadLeft =
+                    streamType_ == StreamType::FETCH_HEADER ? currentFetchObjectHeader_.payloadLeft : currentObjectHeader_.payloadLeft;
                 int arrivedPaloadLength = static_cast<int>(std::min<uint64_t>(left, payloadLeft));
                 if (arrivedPaloadLength > 0) {
                     if (streamType_ == StreamType::FETCH_HEADER) {
-                        currentFetchObjectHeader_.left -= arrivedPaloadLength;
+                        currentFetchObjectHeader_.payloadLeft -= arrivedPaloadLength;
                     }
                     else {
-                        currentObjectHeader_.left -= arrivedPaloadLength;
+                        currentObjectHeader_.payloadLeft -= arrivedPaloadLength;
                     }
-                    bool endOfObject = streamType_ == StreamType::FETCH_HEADER ? currentFetchObjectHeader_.left == 0 : currentObjectHeader_.left == 0;
+                    bool endOfObject =
+                        streamType_ == StreamType::FETCH_HEADER ? currentFetchObjectHeader_.payloadLeft == 0 : currentObjectHeader_.payloadLeft == 0;
                     bool streamEof = static_cast<size_t>(arrivedPaloadLength) == left && endOfObject && endOfStream;
-                    if (mediaObs_) {
+                    if (mediaObserver_) {
                         if (streamType_ == StreamType::FETCH_HEADER) {
-                            mediaObs_->onFetchObjectPayload(fetchRequestId_, streamId_, currentFetchObjectHeader_, buffer_ + rpos_,
-                                                            arrivedPaloadLength, endOfObject, streamEof);
+                            mediaObserver_->onFetchObjectPayload(fetchRequestId_, streamId_, currentFetchObjectHeader_, buffer_ + readPos_,
+                                                                 arrivedPaloadLength, endOfObject, streamEof);
                         }
                         else {
-                            MOQ_LOG_DEBUG("{}[process] onObjectPayload {} {} size:{}", logPreffix_, subgroupHeader_.logString(),
+                            MOQ_LOG_DEBUG("{}[process] onObjectPayload {} {} size:{}", logPrefix_, subgroupHeader_.logString(),
                                           currentObjectHeader_.logString(), arrivedPaloadLength);
-                            mediaObs_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + rpos_, arrivedPaloadLength, endOfObject,
-                                                       streamEof);
+                            mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + readPos_, arrivedPaloadLength,
+                                                            endOfObject, streamEof);
                         }
                     }
-                    rpos_ += arrivedPaloadLength;
+                    readPos_ += arrivedPaloadLength;
                     if (endOfStream && !endOfObject) {
-                        MOQ_LOG_ERROR("{}[process] End of stream before end of object", logPreffix_);
+                        MOQ_LOG_ERROR("{}[process] End of stream before end of object", logPrefix_);
                         connError_ = ErrorCode::PROTOCOL_VIOLATION;
                         break;
                     }
@@ -245,50 +248,50 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                     }
                 }
                 else {
-                    MOQ_LOG_INFO("{}[process] wait arrivedPaloadLength", logPreffix_);
+                    MOQ_LOG_INFO("{}[process] wait arrivedPaloadLength", logPrefix_);
                     connError_ = ErrorCode::PARSE_UNDERFLOW;
                 }
                 break;
             }
             case ParseState::STREAM_FIN_DELIVERED: {
-                // MOQ_LOG_INFO("{}[process] Bytes={} remaining in STREAM_FIN_DELIVERED", logPreffix_, readBuf_.size() - readBufProcessed_);
+                // MOQ_LOG_INFO("{}[process] Bytes={} remaining in STREAM_FIN_DELIVERED", logPrefix_, readBuf_.size() - readBufProcessed_);
                 connError_ = ErrorCode::PROTOCOL_VIOLATION;
                 break;
             }
             case ParseState::FETCH_HEADER: {
-                ret = moq::readVi64(buffer_ + rpos_, wpos_ - rpos_, fetchRequestId_);
+                ret = moq::readVi64(buffer_ + readPos_, writePos_ - readPos_, fetchRequestId_);
                 if (!ret) {
                     connError_ = ErrorCode::PARSE_UNDERFLOW;
                     break;
                 }
-                rpos_ += ret;
+                readPos_ += ret;
                 parseState_ = ParseState::MULTI_OBJECT_HEADER;
-                if (mediaObs_) {
-                    mediaObs_->onFetchStreamBegin(fetchRequestId_, streamId_);
+                if (mediaObserver_) {
+                    mediaObserver_->onFetchStreamBegin(fetchRequestId_, streamId_);
                 }
                 break;
             }
         }
     }
     if (connError_ == ErrorCode::PROTOCOL_VIOLATION) {
-        MOQ_LOG_ERROR("{}[process] process fail", logPreffix_);
+        MOQ_LOG_ERROR("{}[process] process fail", logPrefix_);
     }
     if (endOfStream && parseState_ != ParseState::STREAM_FIN_DELIVERED) {
-        if (connError_ == ErrorCode::NO_ERROR && rpos_ == wpos_ && parseState_ == ParseState::MULTI_OBJECT_HEADER) {
-            if (mediaObs_) {
+        if (connError_ == ErrorCode::NO_ERROR && readPos_ == writePos_ && parseState_ == ParseState::MULTI_OBJECT_HEADER) {
+            if (mediaObserver_) {
                 if (streamType_ == StreamType::FETCH_HEADER) {
-                    mediaObs_->onFetchStreamEnd(fetchRequestId_, streamId_);
+                    mediaObserver_->onFetchStreamEnd(fetchRequestId_, streamId_);
                 }
                 else {
                     subgroupHeader_.receivedAt = moq::Clock::now();
-                    mediaObs_->onEndOfStream(subgroupHeader_);
+                    mediaObserver_->onEndOfStream(subgroupHeader_);
                 }
             }
             parseState_ = ParseState::STREAM_FIN_DELIVERED;
         }
         else {
-            MOQ_LOG_ERROR("{}[process] FIN before complete object boundary, state:{} unread:{} error:{}", logPreffix_, static_cast<int>(parseState_),
-                          wpos_ - rpos_, static_cast<int>(connError_));
+            MOQ_LOG_ERROR("{}[process] FIN before complete object boundary, state:{} unread:{} error:{}", logPrefix_, static_cast<int>(parseState_),
+                          writePos_ - readPos_, static_cast<int>(connError_));
             connError_ = ErrorCode::PROTOCOL_VIOLATION;
         }
     }

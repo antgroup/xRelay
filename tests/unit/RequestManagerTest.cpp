@@ -30,8 +30,8 @@ TEST(RequestManagerTest, TimeoutReleasesPendingRequestAndStreamOnce)
     auto cancelled = requests.cancelPending(id);
     ASSERT_TRUE(cancelled);
     EXPECT_EQ(id, cancelled->pending.requestId);
-    ASSERT_TRUE(cancelled->stream);
-    EXPECT_EQ(8u, *cancelled->stream);
+    ASSERT_TRUE(cancelled->streamId);
+    EXPECT_EQ(8u, *cancelled->streamId);
     EXPECT_FALSE(requests.contains("track"));
     EXPECT_EQ(nullptr, requests.bindingForStream(8));
     EXPECT_EQ(nullptr, requests.binding(id));

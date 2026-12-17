@@ -29,7 +29,7 @@
 class XquicServerImpl : public QuicServer, public ReactorObserver {
 public:
 #define XQC_CALLBACK(method, ...) return static_cast<XquicServerImpl*>(userData)->method(__VA_ARGS__)
-    XquicServerImpl(const QuicServerConfig& config) : mConfig_(config) {}
+    XquicServerImpl(const QuicServerConfig& config) : config_(config) {}
     XquicServerImpl() {}
     virtual ~XquicServerImpl()
     {
@@ -43,11 +43,11 @@ public:
         memset(&engineSSLConfig, 0, sizeof(engineSSLConfig));
         engineSSLConfig.ciphers = const_cast<char*>(XQC_TLS_CIPHERS);
         engineSSLConfig.groups = const_cast<char*>(XQC_TLS_GROUPS);
-        engineSSLConfig.cert_file = mConfig_.certFile.data();
-        engineSSLConfig.private_key_file = mConfig_.certKeyFile.data();
-        if (mConfig_.hasSharedTicketKey) {
-            engineSSLConfig.session_ticket_key_data = reinterpret_cast<char*>(mConfig_.sessionTicketKey.data());
-            engineSSLConfig.session_ticket_key_len = mConfig_.sessionTicketKey.size();
+        engineSSLConfig.cert_file = config_.certFile.data();
+        engineSSLConfig.private_key_file = config_.certKeyFile.data();
+        if (config_.hasSharedTicketKey) {
+            engineSSLConfig.session_ticket_key_data = reinterpret_cast<char*>(config_.sessionTicketKey.data());
+            engineSSLConfig.session_ticket_key_len = config_.sessionTicketKey.size();
         }
         xqc_engine_callback_t callback = {
             .set_event_timer = setEventTimer,
@@ -61,7 +61,7 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(certMtx_);
-            if (!readFileToString(mConfig_.certFile, dynamicCert_) || !readFileToString(mConfig_.certKeyFile, dynamicCertKey_)) {
+            if (!readFileToString(config_.certFile, dynamicCert_) || !readFileToString(config_.certKeyFile, dynamicCertKey_)) {
                 TRANSPORT_LOG_ERROR("[QuicServer] load cert failed");
                 return false;
             }
@@ -70,7 +70,7 @@ public:
         // XQUIC enables server socket writes after the accept callback succeeds.
         callback.cid_generate_cb = [](const xqc_cid_t*, uint8_t* bytes, size_t size, void* ctx) -> ssize_t {
             auto* server = static_cast<XquicServerImpl*>(ctx);
-            return ShardCid::EncodePrefix(bytes, size, server->mConfig_.shardIndex) ? ShardCid::kPrefixLen : 0;
+            return ShardCid::EncodePrefix(bytes, size, server->config_.shardIndex) ? ShardCid::kPrefixLen : 0;
         };
         tcbs_.server_accept = [](xqc_engine_t*, xqc_connection_t*, const xqc_cid_t*, void*) { return XQC_OK; };
         tcbs_.write_socket = writeSocket;
@@ -86,7 +86,7 @@ public:
         }
         quicConfig.cid_len = ShardCid::kCidLen;
         quicConfig.cid_negotiate = 1;
-        quicConfig.cfg_log_level = (xqc_log_level_t)mConfig_.logLevel;
+        quicConfig.cfg_log_level = (xqc_log_level_t)config_.logLevel;
         quicConfig.cfg_qlog_importance = EVENT_IMPORTANCE_SELECTED;
         /* create server engine */
         quicConfig.cfg_log_level_name = 0;
@@ -142,12 +142,12 @@ public:
         appCbs_.dgram_cbs.datagram_lost_notify = xqcDatagramLostNotify;
         appCbs_.dgram_cbs.datagram_acked_notify = xqcDatagramAckedNotify;
         appCbs_.dgram_cbs.datagram_mss_updated_notify = xqcDatagramMssUpdatedNotify,
-        xqc_engine_register_alpn(engine_, mConfig_.quicProName.c_str(), mConfig_.quicProName.length(), &appCbs_, NULL);
+        xqc_engine_register_alpn(engine_, config_.quicProName.c_str(), config_.quicProName.length(), &appCbs_, NULL);
 
-        fd_ = mConfig_.sharedUdpFd;
+        fd_ = config_.sharedUdpFd;
         if (fd_ < 0)
             return false;
-        listenAddress_ = Address(mConfig_.addr, mConfig_.port, fd_);
+        listenAddress_ = Address(config_.addr, config_.port, fd_);
         return true;
     }
     virtual bool updateCert(const std::string& cert, const std::string& key) override
@@ -161,28 +161,28 @@ public:
             parsedCert_ = nullptr;
             parsedKey_ = nullptr;
         }
-        std::ofstream ofsCert(mConfig_.certFile, std::ios::binary);
+        std::ofstream ofsCert(config_.certFile, std::ios::binary);
         if (!ofsCert) {
-            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to open cert file=%s, errno=%d, error=%s", mConfig_.certFile.c_str(), errno,
+            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to open cert file=%s, errno=%d, error=%s", config_.certFile.c_str(), errno,
                                 strerror(errno));
             return false;
         }
-        std::ofstream ofsKey(mConfig_.certKeyFile, std::ios::binary);
+        std::ofstream ofsKey(config_.certKeyFile, std::ios::binary);
         if (!ofsKey) {
-            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to open key file=%s, errno=%d, error=%s", mConfig_.certKeyFile.c_str(), errno,
+            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to open key file=%s, errno=%d, error=%s", config_.certKeyFile.c_str(), errno,
                                 strerror(errno));
             return false;
         }
         ofsCert.write(cert.data(), static_cast<std::streamsize>(cert.size()));
         if (!ofsCert.good()) {
-            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to write cert file=%s, cert_size=%zu, errno=%d, error=%s", mConfig_.certFile.c_str(),
+            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to write cert file=%s, cert_size=%zu, errno=%d, error=%s", config_.certFile.c_str(),
                                 cert.size(), errno, strerror(errno));
             return false;
         }
         ofsKey.write(key.data(), static_cast<std::streamsize>(key.size()));
         if (!ofsKey.good()) {
-            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to write key file=%s, key_size=%zu, errno=%d, error=%s",
-                                mConfig_.certKeyFile.c_str(), key.size(), errno, strerror(errno));
+            TRANSPORT_LOG_ERROR("[QuicServer] UpdateCert: failed to write key file=%s, key_size=%zu, errno=%d, error=%s", config_.certKeyFile.c_str(),
+                                key.size(), errno, strerror(errno));
             return false;
         }
         return true;
@@ -219,7 +219,7 @@ public:
 
     void setLogLevel(int level) override
     {
-        mConfig_.logLevel = level;
+        config_.logLevel = level;
         if (engine_) {
             xqc_engine_set_log_level(engine_, (xqc_log_level_t)level);
         }
@@ -326,13 +326,13 @@ public:
 
     uint64_t allocateConnectionId()
     {
-        return mConfig_.acquireConnId ? mConfig_.acquireConnId() : ++connIdIndex_;
+        return config_.acquireConnId ? config_.acquireConnId() : ++connIdIndex_;
     }
 
     void destroyConnection(Connection* conn)
     {
         conn->markAllStreamsClosedFromCallback();
-        mConfig_.obs->onConnectionDestroy(conn);
+        config_.obs->onConnectionDestroy(conn);
         conn->runInReactor([conn]() { delete conn; });
     }
 
@@ -500,7 +500,7 @@ public:
         auto* conn = new XQuicWtConnection(server->engine_, cid, session, id);
         conn->setReactor(server->reactor_);
         server->wtSessions_.emplace(session, conn);
-        server->mConfig_.obs->onConnectionCreate(conn);
+        server->config_.obs->onConnectionCreate(conn);
         return XQC_OK;
     }
 
@@ -567,7 +567,7 @@ public:
         mc->setReactor(server->reactor_);
         xqc_conn_set_alp_user_data(conn, mc);
         xqc_datagram_set_user_data(conn, static_cast<Connection*>(mc));
-        server->mConfig_.obs->onConnectionCreate(mc);
+        server->config_.obs->onConnectionCreate(mc);
         return XQC_OK;
     }
 
@@ -720,7 +720,7 @@ private:
     Reactor* reactor_ = nullptr;
     X509* parsedCert_ = nullptr;
     EVP_PKEY* parsedKey_ = nullptr;
-    QuicServerConfig mConfig_;
+    QuicServerConfig config_;
     xqc_engine_t* engine_ = nullptr;
     std::atomic<bool> running_{false};
     int fd_ = 0;

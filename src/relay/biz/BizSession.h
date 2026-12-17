@@ -45,7 +45,7 @@ private:
     Session& session_;
     std::string member_;
     bool closing_ = false;
-    size_t receiveBytes_ = 0;
+    size_t bufferedBytes_ = 0;
     // Channels return their receive budget when destroyed.
     std::map<StreamId, std::unique_ptr<BizChannel>> channels_;
 };

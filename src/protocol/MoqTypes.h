@@ -58,63 +58,63 @@ constexpr uint64_t PARAM_KEY_AUTH_TOKEN = 0x03;
 
 struct TrackNamespace
 {
-    std::vector<std::string> trackNamespace;
+    std::vector<std::string> segments;
 
     TrackNamespace() = default;
     explicit TrackNamespace(std::vector<std::string> tns)
     {
-        trackNamespace = std::move(tns);
+        segments = std::move(tns);
     }
 
     bool operator==(const TrackNamespace& other) const
     {
-        return trackNamespace == other.trackNamespace;
+        return segments == other.segments;
     }
     bool operator<(const TrackNamespace& other) const
     {
-        return trackNamespace < other.trackNamespace;
+        return segments < other.segments;
     }
     const std::string& operator[](size_t i) const
     {
-        return trackNamespace[i];
+        return segments[i];
     }
 
     std::string describe() const
     {
         std::string result;
-        if (trackNamespace.empty()) {
+        if (segments.empty()) {
             return result;
         }
 
         // Iterate through all elements except the last one
-        for (size_t i = 0; i < trackNamespace.size() - 1; ++i) {
-            result += trackNamespace[i];
+        for (size_t i = 0; i < segments.size() - 1; ++i) {
+            result += segments[i];
             result += '/';
         }
 
         // Add the last element without a trailing slash
-        result += trackNamespace.back();
+        result += segments.back();
         return result;
     }
     bool empty() const
     {
-        return trackNamespace.empty() || (trackNamespace.size() == 1 && trackNamespace[0].empty());
+        return segments.empty() || (segments.size() == 1 && segments[0].empty());
     }
     size_t size() const
     {
-        return trackNamespace.size();
+        return segments.size();
     }
     void append(std::string token)
     {
-        trackNamespace.emplace_back(std::move(token));
+        segments.emplace_back(std::move(token));
     }
     bool startsWith(const TrackNamespace& other) const
     {
-        if (other.trackNamespace.size() > trackNamespace.size()) {
+        if (other.segments.size() > segments.size()) {
             return false;
         }
-        for (size_t i = 0; i < other.trackNamespace.size(); ++i) {
-            if (other.trackNamespace[i] != trackNamespace[i]) {
+        for (size_t i = 0; i < other.segments.size(); ++i) {
+            if (other.segments[i] != segments[i]) {
                 return false;
             }
         }
@@ -122,14 +122,14 @@ struct TrackNamespace
     }
     void trimEnd()
     {
-        trackNamespace.pop_back();
+        segments.pop_back();
     }
 
     struct hash
     {
         size_t operator()(const TrackNamespace& tn) const
         {
-            const auto& vec = tn.trackNamespace;
+            const auto& vec = tn.segments;
             if (vec.empty()) {
                 return 0;
             }
@@ -387,7 +387,7 @@ struct SubgroupObjectHeader
     uint64_t objectIdDelta;
     uint64_t objectId;
     uint64_t payloadLength;
-    uint64_t left;
+    uint64_t payloadLeft;
     std::optional<ObjectStatus> objectStatus;
     moq::Properties properties;
     std::string logString() const
@@ -408,7 +408,7 @@ struct SubgroupHeader
     uint64_t type;
     TrackAlias trackAlias;
     uint64_t groupId;
-    uint64_t subGroupId;  // Already known to be a subgroup.
+    uint64_t subgroupId;  // Already known to be a subgroup.
     std::optional<uint64_t> priority;
     moq::DeliveryTimeouts firstObject;
     moq::Clock::time_point receivedAt{};
@@ -416,7 +416,7 @@ struct SubgroupHeader
     std::string logString() const
     {
         std::stringstream ss;
-        ss << "alias:" << trackAlias.value << ",groupId:" << groupId << ",subGroupId:" << subGroupId;
+        ss << "alias:" << trackAlias.value << ",groupId:" << groupId << ",subgroupId:" << subgroupId;
         return ss.str();
     }
 };
@@ -444,11 +444,11 @@ struct DatagramObjectHeader
 struct FetchObjectHeader
 {
     uint64_t groupId{0};
-    uint64_t subGroupId{0};
+    uint64_t subgroupId{0};
     uint64_t objectId{0};
     uint8_t priority{128};
     uint64_t payloadLength{0};
-    uint64_t left{0};
+    uint64_t payloadLeft{0};
     std::optional<ObjectStatus> objectStatus;
     uint64_t flags = 0;
     moq::Properties properties;

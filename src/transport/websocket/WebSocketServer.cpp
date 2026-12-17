@@ -218,7 +218,7 @@ void WebSocketServer::setSessionReady(uint64_t id)
         post(*peer->owner, [peer] {
             // The server SETUP is already queued. Make receive admission ready
             // before any setup bytes can become visible to the client.
-            peer->ready = true;
+            peer->sessionReady = true;
             peer->transport->setApplicationWritesEnabled(true);
         });
 }
@@ -275,8 +275,8 @@ int WebSocketServer::onEstablished(lws* wsi, void* user)
             return;
         // Preserve admission phase across the asynchronous business callback.
         // MoQ owns which messages are permitted during this phase.
-        message->receivedBeforeSetup = !peer->ready;
-        if (!peer->ready) {
+        message->receivedBeforeSetup = !peer->sessionReady;
+        if (!peer->sessionReady) {
             WebSocketCodec::Envelope envelope;
             const auto error = WebSocketCodec::decode(message->data.data(), message->data.size(), envelope, config_.maxMessageBytes);
             if (error != WebSocketCodec::Error::None || (envelope.type != WebSocketCodec::Type::Ping && envelope.type != WebSocketCodec::Type::Pong &&
@@ -302,7 +302,7 @@ int WebSocketServer::onEstablished(lws* wsi, void* user)
         auto peer = weak.lock();
         if (!peer)
             return false;
-        if (!peer->ready) {
+        if (!peer->sessionReady) {
             if (bytes.size() > 65536 - peer->preSetupSent)
                 return false;
             peer->preSetupSent += bytes.size();

@@ -37,32 +37,32 @@ ErrorCode BizChannel::onStreamData(const uint8_t* data, size_t length, bool end)
         return failProtocol("data after stream FIN");
     }
 
-    size_t unread = wpos_ - rpos_;
+    size_t unread = writePos_ - readPos_;
     if (length > 0) {
         if (!session_.acquireReceiveBytes(length)) {
             return ErrorCode::INTERNAL_ERROR;
         }
-        if (rpos_ > 0) {
-            std::memmove(buffer_.data(), buffer_.data() + rpos_, unread);
-            rpos_ = 0;
-            wpos_ = unread;
+        if (readPos_ > 0) {
+            std::memmove(buffer_.data(), buffer_.data() + readPos_, unread);
+            readPos_ = 0;
+            writePos_ = unread;
         }
-        if (!ensureReceiveCapacity(wpos_ + length)) {
+        if (!ensureReceiveCapacity(writePos_ + length)) {
             session_.releaseReceiveBytes(length);
             status_ = Status::FAILED;
             clearReceiveBuffer();
             return ErrorCode::INTERNAL_ERROR;
         }
-        std::memcpy(buffer_.data() + wpos_, data, length);
-        wpos_ += length;
+        std::memcpy(buffer_.data() + writePos_, data, length);
+        writePos_ += length;
     }
 
     ErrorCode code = ErrorCode::NO_ERROR;
-    while (code == ErrorCode::NO_ERROR && (rpos_ < wpos_ || (parseState_ == ParseState::MESSAGE_PAYLOAD && currentPayloadLength_ == 0))) {
+    while (code == ErrorCode::NO_ERROR && (readPos_ < writePos_ || (parseState_ == ParseState::MESSAGE_PAYLOAD && currentPayloadLength_ == 0))) {
         switch (parseState_) {
             case ParseState::MESSAGE_TYPE: {
                 uint64_t type = 0;
-                const int ret = QuicVarint::readVint(buffer_.data() + rpos_, buffer_.data() + wpos_, &type);
+                const int ret = QuicVarint::readVint(buffer_.data() + readPos_, buffer_.data() + writePos_, &type);
                 if (ret <= 0) {
                     code = ErrorCode::PARSE_UNDERFLOW;
                     break;
@@ -77,7 +77,7 @@ ErrorCode BizChannel::onStreamData(const uint8_t* data, size_t length, bool end)
             }
             case ParseState::MESSAGE_LENGTH: {
                 uint64_t payloadLength = 0;
-                const int ret = QuicVarint::readVint(buffer_.data() + rpos_, buffer_.data() + wpos_, &payloadLength);
+                const int ret = QuicVarint::readVint(buffer_.data() + readPos_, buffer_.data() + writePos_, &payloadLength);
                 if (ret <= 0) {
                     code = ErrorCode::PARSE_UNDERFLOW;
                     break;
@@ -91,12 +91,12 @@ ErrorCode BizChannel::onStreamData(const uint8_t* data, size_t length, bool end)
                 break;
             }
             case ParseState::MESSAGE_PAYLOAD: {
-                if (currentPayloadLength_ > wpos_ - rpos_) {
+                if (currentPayloadLength_ > writePos_ - readPos_) {
                     code = ErrorCode::PARSE_UNDERFLOW;
                     break;
                 }
                 BizMessage message;
-                code = codec_.parseMessage(currentType_, buffer_.data() + rpos_, static_cast<size_t>(currentPayloadLength_), message);
+                code = codec_.parseMessage(currentType_, buffer_.data() + readPos_, static_cast<size_t>(currentPayloadLength_), message);
                 if (code != ErrorCode::NO_ERROR) {
                     if (status_ == Status::CREATED && currentType_ == BizMsgType::OPEN) {
                         code = rejectOpen(BidiErrorCode::INVALID_OPEN);
@@ -119,9 +119,9 @@ ErrorCode BizChannel::onStreamData(const uint8_t* data, size_t length, bool end)
         }
     }
 
-    if (rpos_ == wpos_) {
-        rpos_ = 0;
-        wpos_ = 0;
+    if (readPos_ == writePos_) {
+        readPos_ = 0;
+        writePos_ = 0;
         if (buffer_.size() > kControlBufferMaxLength) {
             std::vector<uint8_t>(kControlBufferMaxLength).swap(buffer_);
         }
@@ -130,7 +130,7 @@ ErrorCode BizChannel::onStreamData(const uint8_t* data, size_t length, bool end)
         code = ErrorCode::NO_ERROR;
     }
     if (end) {
-        const bool atMessageBoundary = rpos_ == wpos_ && parseState_ == ParseState::MESSAGE_TYPE;
+        const bool atMessageBoundary = readPos_ == writePos_ && parseState_ == ParseState::MESSAGE_TYPE;
         if (!atMessageBoundary || (status_ != Status::CLOSED && status_ != Status::FAILED)) {
             return failProtocol("FIN before business channel close");
         }
@@ -288,14 +288,14 @@ void BizChannel::abort()
 
 void BizChannel::consumeReceiveBytes(size_t length)
 {
-    rpos_ += length;
+    readPos_ += length;
     session_.releaseReceiveBytes(length);
 }
 
 void BizChannel::clearReceiveBuffer()
 {
-    session_.releaseReceiveBytes(wpos_ - rpos_);
-    rpos_ = wpos_ = 0;
+    session_.releaseReceiveBytes(writePos_ - readPos_);
+    readPos_ = writePos_ = 0;
 }
 
 bool BizChannel::ensureReceiveCapacity(size_t required)
@@ -314,7 +314,7 @@ bool BizChannel::ensureReceiveCapacity(size_t required)
 
 ErrorCode BizChannel::failProtocol(const char* reason)
 {
-    MOQ_LOG_WARN("{}[BizChannel] streamId:{} protocol error: {}", session_.session_.logPreffix_, streamId_, reason);
+    MOQ_LOG_WARN("{}[BizChannel] streamId:{} protocol error: {}", session_.session_.logPrefix_, streamId_, reason);
     return ErrorCode::PROTOCOL_VIOLATION;
 }
 

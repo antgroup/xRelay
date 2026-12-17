@@ -20,7 +20,7 @@ bool isValidBizNamespace(const TrackNamespace& trackNamespace)
     if (trackNamespace.empty()) {
         return false;
     }
-    for (const auto& part : trackNamespace.trackNamespace) {
+    for (const auto& part : trackNamespace.segments) {
         if (!isValidBizString(part, kMaxBizNamespaceLength) || part.find('/') != std::string::npos) {
             return false;
         }

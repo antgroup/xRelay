@@ -150,7 +150,7 @@ static_assert(!HasCancelFetcher<Track>::value);
 FullTrackName makeFullTrackName()
 {
     FullTrackName fullTrackName;
-    fullTrackName.trackNamespace.trackNamespace = {"tenant", "app", "room", "user"};
+    fullTrackName.trackNamespace.segments = {"tenant", "app", "room", "user"};
     fullTrackName.trackName = "video";
     return fullTrackName;
 }

@@ -28,15 +28,15 @@ struct TrackStat
 {
     TrackStat()
     {
-        lastStatTimestamp = relay::currentTimeMillis();
+        lastStatAtMs = relay::currentTimeMillis();
     }
-    std::atomic<uint64_t> pubGroupCnt = 0;
-    std::atomic<uint64_t> pubPayloadSizeSum = 0;
-    std::atomic<int64_t> lastStatTimestamp = 0;
+    std::atomic<uint64_t> subgroupCount = 0;
+    std::atomic<uint64_t> payloadBytes = 0;
+    std::atomic<int64_t> lastStatAtMs = 0;
     void reset()
     {
-        pubPayloadSizeSum = 0;
-        lastStatTimestamp = relay::currentTimeMillis();
+        payloadBytes = 0;
+        lastStatAtMs = relay::currentTimeMillis();
     }
 };
 
@@ -44,8 +44,8 @@ struct TrackPublisher
 {
     Session* session = nullptr;
     uint64_t requestId = 0;
-    bool haveSendPublishDone = false;
-    uint64_t timestamp = 0;  // Timestamp of this publication, used for local publication lifecycle statistics.
+    bool publishDoneSent = false;
+    uint64_t startedAtMs = 0;  // Timestamp of this publication, used for local publication lifecycle statistics.
     uint64_t seqTimestamp = 0;
     std::string pubNamespace;
     std::optional<AbsoluteLocation> largest;
@@ -71,7 +71,7 @@ struct TrackPublisher
     void clear()
     {
         session = nullptr;
-        haveSendPublishDone = false;
+        publishDoneSent = false;
         // Retain the latest publication version watermark to distinguish local publication lifecycles.
         pubNamespace.clear();
         outstandingGroup.reset();
@@ -97,7 +97,7 @@ struct PublisherExtInfo
 
 struct SubscribeExtInfo
 {
-    bool isNamespaceSubscribe = false;
+    bool viaNamespace = false;
     uint64_t seqTimestamp = 0;
 };
 
@@ -105,12 +105,12 @@ struct TrackSubscriber
 {
     Session* session = nullptr;
     uint64_t requestId = 0;
-    moq::Filters filters;
-    GroupOrder order = GroupOrder::Default;
+    moq::Filters rangeFilters;
+    GroupOrder groupOrder = GroupOrder::Default;
     moq::DeliveryTimeouts timeouts;
     std::optional<moq::Fill> initialFill;
-    moq::LocationFilter filter;
-    std::optional<AbsoluteLocation> after;
+    moq::LocationFilter locationFilter;
+    std::optional<AbsoluteLocation> startAfter;
     void resolveFilter(const std::optional<AbsoluteLocation>& largest);
     bool shouldForward(const TrackPublisher& publisher,
                        AbsoluteLocation location,
@@ -120,15 +120,15 @@ struct TrackSubscriber
     bool matchesLocation(AbsoluteLocation location) const;
     bool waitingForPublisher = false;
     std::optional<uint64_t> newGroup;
-    std::set<std::pair<uint64_t, uint64_t>> delivering;
-    bool haveSentSubOk = false;
-    bool haveSentSubError = false;      // Whether a subscription error has already been sent.
-    bool isNamespaceSubscribe = false;  // Whether this subscription was created by Namespace fanout.
+    std::set<std::pair<uint64_t, uint64_t>> activeSubgroups;
+    bool subscribeOkSent = false;
+    bool subscribeErrorSent = false;  // Whether a subscription error has already been sent.
+    bool viaNamespace = false;        // Whether this subscription was created by Namespace fanout.
     uint64_t seqTimestamp = 0;
     uint8_t priority = 128;
     bool forward = true;
-    std::shared_ptr<std::atomic<uint64_t>> payloadSizeSum = std::make_shared<std::atomic<uint64_t>>(0);
-    std::string sessionLogPrefix;  // cached copy of session->logPreffix_, safe for Worker thread reads
+    std::shared_ptr<std::atomic<uint64_t>> payloadBytes = std::make_shared<std::atomic<uint64_t>>(0);
+    std::string sessionLogPrefix;  // cached copy of session->logPrefix_, safe for Worker thread reads
 };
 
 enum class TrackFetcherState {
@@ -154,11 +154,11 @@ struct TrackFetcher
     std::optional<AbsoluteLocation> lastSent;
     bool publisherStreamEnded = false;
     // Transport owner confirmed the last downstream write, independently of FETCH_OK and upstream FIN.
-    bool downstreamSendComplete = false;
+    bool fetcherSendComplete = false;
 
     bool completed() const
     {
-        return state == TrackFetcherState::Accepted && publisherStreamEnded && downstreamSendComplete;
+        return state == TrackFetcherState::Accepted && publisherStreamEnded && fetcherSendComplete;
     }
 };
 
@@ -378,9 +378,9 @@ public:
     }
 
     TrackNamespace trackNamespace_;
-    std::string trackId_;
-    TrackAlias alias_;
-    TrackStat stat_;
+    std::string trackName_;
+    TrackAlias sourceAlias_;
+    TrackStat stats_;
 
 private:
     using FetcherIt = std::vector<TrackFetcher>::iterator;
@@ -427,8 +427,8 @@ struct NamespaceSubscriber
     bool forward = true;
     Session* session = nullptr;
     uint64_t requestId = 0;
-    bool haveSentSubOk = false;
-    bool haveSentSubError = false;
+    bool subscribeOkSent = false;
+    bool subscribeErrorSent = false;
     uint64_t seqTimestamp = 0;
 };
 

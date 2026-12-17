@@ -86,7 +86,7 @@ public:
     virtual void onStreamData(uint64_t connId, StreamId streamId, const uint8_t* data, size_t len, bool end, bool beforeSetup = false) {}
     virtual void onProtocolViolation(uint64_t, StreamId, bool beforeSetup, const char* reason, uint16_t closeCode) {}
 
-    virtual void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publication) {}
+    virtual void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publicationId) {}
     virtual void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
     virtual void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
     virtual void onObjectPayload(MediaStreamContext stream,
@@ -99,7 +99,7 @@ public:
     {
     }
     virtual void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) {}
-    virtual void onObjectDatagram(const DatagramObjectHeader&, const uint8_t*, size_t, std::optional<uint64_t> publication, bool beforeSetup) {}
+    virtual void onObjectDatagram(const DatagramObjectHeader&, const uint8_t*, size_t, std::optional<uint64_t> publicationId, bool beforeSetup) {}
 
     virtual void onFetchStreamBegin(MediaStreamContext stream, uint64_t request) {}
     virtual void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) {}
@@ -156,7 +156,7 @@ public:
     // Called by the owner-side observer when it cannot enqueue a decoded event.
     void rejectIngress()
     {
-        admitted_ = false;
+        ingressAccepted_ = false;
     }
 
     /**
@@ -210,8 +210,8 @@ public:
     bool ingressStreamCreate(StreamId id, MCStreamType type, CreateDir direction, size_t streamLimit);
     bool ingressStreamClose(StreamId id, std::function<bool()> notifyClose = {});
     void scanIdleStreams(std::chrono::steady_clock::time_point now);
-    void bindInboundAlias(uint64_t alias, uint64_t publication);
-    void unbindInboundAlias(uint64_t alias, uint64_t publication);
+    void bindInboundAlias(uint64_t alias, uint64_t publicationId);
+    void unbindInboundAlias(uint64_t alias, uint64_t publicationId);
     void setFetchDescending(uint64_t request, bool enabled)
     {
         if (enabled)
@@ -321,7 +321,7 @@ private:
     struct InboundStream
     {
         std::unique_ptr<MoqMediaStream> parser;
-        std::optional<uint64_t> publication;
+        std::optional<uint64_t> publicationId;
         std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
         std::chrono::steady_clock::time_point aliasDeadline{};
         std::optional<std::function<bool()>> deferredClose;
@@ -372,9 +372,9 @@ private:
     Reactor* reactor_ = nullptr;
 
     MoqIngressObserver* ingressObserver_ = nullptr;
-    bool admitted_ = true;
+    bool ingressAccepted_ = true;
     bool ingressDead_ = false;
-    std::unique_ptr<NativeIngress> native_;
+    std::unique_ptr<NativeIngress> ingress_;
     // MoqMediaStream invokes its callbacks synchronously on the transport owner.
     MediaStreamContext activeMedia_{};
     std::unordered_map<StreamId, InboundStream> incomingMedia_;

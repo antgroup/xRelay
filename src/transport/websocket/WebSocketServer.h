@@ -89,7 +89,7 @@ private:
         std::shared_ptr<WebSocketConnection> connection;
         Receipt receiving;  // only the owner assigns this; callbacks retain their own receipt
         size_t preSetupReceived = 0, preSetupSent = 0;
-        bool ready = false;
+        bool sessionReady = false;
         std::atomic<bool> closeQueued{false};
         std::unordered_map<StreamId, std::shared_ptr<std::atomic<size_t>>> pendingReceived;
     };

@@ -282,7 +282,7 @@ struct Client
                     fail("subgroup identity or payload");
                     return;
                 }
-                objects[header.subGroupId].push_back(object.objectId);
+                objects[header.subgroupId].push_back(object.objectId);
                 continue;
             }
             if (object.payloadLength != kSizes[track] || offset + object.payloadLength > bytes.size() || object.objectId != received[track]) {
@@ -771,7 +771,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     SubgroupHeader explicitHeader = header;
     explicitHeader.type = static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::Present, false, false));
     explicitHeader.trackAlias = TrackAlias(early.aliases[0]);
-    explicitHeader.subGroupId = 11;
+    explicitHeader.subgroupId = 11;
     size_t prefix = moq::encodeSubgroupHeader(buf, sizeof(buf), explicitHeader);
     if (!wait("first forwarded object", [&] { return hasBytes(early, prefix + 3); }))
         return false;

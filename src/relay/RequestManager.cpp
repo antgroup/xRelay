@@ -10,79 +10,79 @@ uint64_t RequestManager::allocateId()
 
 bool RequestManager::bind(uint64_t id, StreamId stream, bool includeProperties)
 {
-    if (byStream_.count(stream) || !byId_.emplace(id, Binding{id, stream, includeProperties}).second)
+    if (requestIdByStream_.count(stream) || !bindingsById_.emplace(id, Binding{id, stream, includeProperties}).second)
         return false;
-    byStream_.emplace(stream, id);
+    requestIdByStream_.emplace(stream, id);
     return true;
 }
 
 RequestManager::Binding* RequestManager::binding(uint64_t id)
 {
-    auto it = byId_.find(id);
-    return it == byId_.end() ? nullptr : &it->second;
+    auto it = bindingsById_.find(id);
+    return it == bindingsById_.end() ? nullptr : &it->second;
 }
 
 RequestManager::Binding* RequestManager::bindingForStream(StreamId stream)
 {
-    auto it = byStream_.find(stream);
-    return it == byStream_.end() ? nullptr : binding(it->second);
+    auto it = requestIdByStream_.find(stream);
+    return it == requestIdByStream_.end() ? nullptr : binding(it->second);
 }
 
 bool RequestManager::includeProperties(uint64_t id) const
 {
-    auto it = byId_.find(id);
-    return it == byId_.end() || it->second.includeProperties;
+    auto it = bindingsById_.find(id);
+    return it == bindingsById_.end() || it->second.includeProperties;
 }
 
 std::optional<RequestManager::Binding> RequestManager::unbind(uint64_t id)
 {
-    auto node = byId_.extract(id);
+    auto node = bindingsById_.extract(id);
     if (node.empty())
         return std::nullopt;
-    byStream_.erase(node.mapped().streamId);
+    requestIdByStream_.erase(node.mapped().streamId);
     return std::move(node.mapped());
 }
 
 std::optional<RequestManager::Binding> RequestManager::unbindStream(StreamId stream)
 {
-    auto it = byStream_.find(stream);
-    return it == byStream_.end() ? std::nullopt : unbind(it->second);
+    auto it = requestIdByStream_.find(stream);
+    return it == requestIdByStream_.end() ? std::nullopt : unbind(it->second);
 }
 
 bool RequestManager::streamsEmpty() const
 {
-    return byId_.empty();
+    return bindingsById_.empty();
 }
 
 void RequestManager::clearStreams()
 {
-    byStream_.clear();
-    byId_.clear();
-    peerRanges_.clear();
+    requestIdByStream_.clear();
+    bindingsById_.clear();
+    peerIdRanges_.clear();
 }
 
 bool RequestManager::acceptPeerId(uint64_t id)
 {
     const auto sequence = id >> 1;
-    auto next = peerRanges_.upper_bound(sequence);
-    auto prev = next == peerRanges_.begin() ? peerRanges_.end() : std::prev(next);
-    if ((id & 1) || (prev != peerRanges_.end() && prev->second >= sequence))
+    auto next = peerIdRanges_.upper_bound(sequence);
+    auto prev = next == peerIdRanges_.begin() ? peerIdRanges_.end() : std::prev(next);
+    if ((id & 1) || (prev != peerIdRanges_.end() && prev->second >= sequence))
         return false;
     uint64_t last = sequence;
-    if (next != peerRanges_.end() && next->first == sequence + 1) {
+    if (next != peerIdRanges_.end() && next->first == sequence + 1) {
         last = next->second;
-        peerRanges_.erase(next);
+        peerIdRanges_.erase(next);
     }
-    if (prev != peerRanges_.end() && prev->second + 1 == sequence)
+    if (prev != peerIdRanges_.end() && prev->second + 1 == sequence)
         prev->second = last;
     else
-        peerRanges_.emplace(sequence, last);
+        peerIdRanges_.emplace(sequence, last);
     return true;
 }
 
 size_t RequestManager::peerRangeCount() const
 {
-    return peerRanges_.size();
+    return peerIdRanges_.size();
 }
 
 RequestManager::AddResult RequestManager::addPending(uint64_t requestId, RequestContext context)

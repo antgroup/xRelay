@@ -79,13 +79,13 @@ WebSocketConnection::~WebSocketConnection()
 
 std::shared_ptr<WebSocketStream> WebSocketConnection::findOwnedStream(StreamId id)
 {
-    auto it = streams_.find(id);
-    return it == streams_.end() ? nullptr : it->second;
+    auto it = ownedStreams_.find(id);
+    return it == ownedStreams_.end() ? nullptr : it->second;
 }
 
 bool WebSocketConnection::canCreateNewOutgoingStream(MCStreamType type)
 {
-    return !isClosed() && (type == MCUniStream || type == MCBidiStream) && streams_.size() < maxStreams_ &&
+    return !isClosed() && (type == MCUniStream || type == MCBidiStream) && ownedStreams_.size() < maxStreams_ &&
            nextLocalId_[type == MCUniStream] <= WebSocketCodec::kMaxVarint;
 }
 
@@ -99,10 +99,10 @@ Stream* WebSocketConnection::doCreateStreamShell(MCStreamType type)
 bool WebSocketConnection::doActivateStream(Stream* shell)
 {
     auto* stream = static_cast<WebSocketStream*>(shell);
-    if (isClosed() || !getReactor() || streams_.size() >= maxStreams_)
+    if (isClosed() || !getReactor() || ownedStreams_.size() >= maxStreams_)
         return false;
     stream->pendingBytes_ = pendingCounter(stream->getStreamId());
-    streams_.emplace(stream->getStreamId(), std::shared_ptr<WebSocketStream>(stream));
+    ownedStreams_.emplace(stream->getStreamId(), std::shared_ptr<WebSocketStream>(stream));
     // Defer the first STREAM so a same-turn send can include data and FIN.
     // Cancellation before this task runs consumes no wire ID.
     auto weak = weak_from_this();
@@ -116,7 +116,7 @@ bool WebSocketConnection::doActivateStream(Stream* shell)
     if (getReactor()->pushQueue(task) != 0) {
         delete task;
         fail(4003, "open queue full");
-        // Ownership stays in streams_; the base failure path invokes doCloseStream.
+        // Ownership stays in ownedStreams_; the base failure path invokes doCloseStream.
         return false;
     }
     return true;
@@ -137,7 +137,7 @@ bool WebSocketConnection::openWireStream(const std::shared_ptr<WebSocketStream>&
     stream->wireId_ = next;
     stream->wireOpened_ = true;
     stream->localFin_ = fin;
-    wireStreams_.emplace(next, stream->getStreamId());
+    streamIdByWireId_.emplace(next, stream->getStreamId());
     Envelope envelope{fin ? Type::StreamFin : Type::Stream, next, 0, data, size};
     next += 4;
     return sendEnvelope(envelope, reservation, stream, true);
@@ -291,14 +291,14 @@ bool WebSocketConnection::receive(const uint8_t* data, size_t size)
             callbacks_.datagram(envelope.payload, envelope.payloadSize);
         return !isClosed();
     }
-    auto mapping = wireStreams_.find(envelope.streamId);
-    if (mapping == wireStreams_.end() && WebSocketCodec::isStream(envelope.type)) {
+    auto mapping = streamIdByWireId_.find(envelope.streamId);
+    if (mapping == streamIdByWireId_.end() && WebSocketCodec::isStream(envelope.type)) {
         const bool uni = (envelope.streamId & 2) != 0;
         auto& next = nextPeerId_[uni];
         if ((envelope.streamId & 1) == (server_ ? 1u : 0u) || envelope.streamId < next)
             return fail(4001, "invalid new stream ID");
         next = envelope.streamId + 4;
-        if (streams_.size() >= maxStreams_)
+        if (ownedStreams_.size() >= maxStreams_)
             return sendEnvelope({Type::Reset, envelope.streamId, 1, nullptr, 0});
         const MCStreamType type = uni ? MCUniStream : MCBidiStream;
         auto stream = std::make_shared<WebSocketStream>(*this, type, CreateDir::Passive);
@@ -307,16 +307,16 @@ bool WebSocketConnection::receive(const uint8_t* data, size_t size)
         stream->wireId_ = envelope.streamId;
         stream->wireOpened_ = true;
         stream->markActive();
-        streams_.emplace(stream->getStreamId(), stream);
-        wireStreams_.emplace(envelope.streamId, stream->getStreamId());
+        ownedStreams_.emplace(stream->getStreamId(), stream);
+        streamIdByWireId_.emplace(envelope.streamId, stream->getStreamId());
         registerStream(stream.get());
         if (callbacks_.streamCreate)
             callbacks_.streamCreate(stream->getStreamId(), type, CreateDir::Passive);
         if (isClosed() || stream->terminal_)
             return !isClosed();
-        mapping = wireStreams_.find(envelope.streamId);
+        mapping = streamIdByWireId_.find(envelope.streamId);
     }
-    if (mapping == wireStreams_.end()) {
+    if (mapping == streamIdByWireId_.end()) {
         return fail(4001, "stream is not active");
     }
     auto stream = findOwnedStream(mapping->second);
@@ -358,9 +358,9 @@ void WebSocketConnection::finishStream(std::shared_ptr<WebSocketStream> stream)
     const StreamId id = stream->getStreamId();
     const auto lifetime = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stream->created_).count();
     if (stream->wireOpened_)
-        wireStreams_.erase(stream->wireId_);
+        streamIdByWireId_.erase(stream->wireId_);
     unregisterStream(stream.get());
-    streams_.erase(id);
+    ownedStreams_.erase(id);
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         pendingCounters_.erase(id);
@@ -421,6 +421,6 @@ void WebSocketConnection::shutdown()
         return;
     shutdown_ = true;
     closed_.store(true);
-    while (!streams_.empty())
-        finishStream(streams_.begin()->second);
+    while (!ownedStreams_.empty())
+        finishStream(ownedStreams_.begin()->second);
 }

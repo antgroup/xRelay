@@ -21,13 +21,13 @@ public:
     struct SubscribeContext
     {
         Subscribe subscribe;
-        std::optional<uint64_t> replaces;
+        std::optional<uint64_t> replacedRequestId;
     };
     struct PublishContext
     {
         Publish publish;
         TrackAlias sourceAlias;
-        uint64_t generation;
+        uint64_t seqTimestamp;
     };
     struct FetchRequestContext
     {
@@ -73,7 +73,7 @@ public:
     struct Cancelled
     {
         Entry pending;
-        std::optional<StreamId> stream;
+        std::optional<StreamId> streamId;
     };
     struct DeferredEntry
     {
@@ -124,9 +124,9 @@ private:
     Entry extractPending(PendingMap::iterator it);
     AddResult addPendingImpl(uint64_t requestId, std::optional<RequestKey> dedupKey, RequestContext context);
     uint64_t nextId_;
-    std::unordered_map<uint64_t, Binding> byId_;
-    std::unordered_map<StreamId, uint64_t> byStream_;
-    std::map<uint64_t, uint64_t> peerRanges_;
+    std::unordered_map<uint64_t, Binding> bindingsById_;
+    std::unordered_map<StreamId, uint64_t> requestIdByStream_;
+    std::map<uint64_t, uint64_t> peerIdRanges_;
     mutable std::mutex mutex_;
     PendingMap pendingById_;
     std::unordered_map<RequestKey, uint64_t> requestIdByKey_;

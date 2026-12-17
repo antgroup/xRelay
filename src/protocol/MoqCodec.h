@@ -303,7 +303,7 @@ public:
 
 private:
     int parseObjectStatusAndLength(const uint8_t* buf, uint64_t bufLen, SubgroupObjectHeader& objectHeader, ErrorCode& code);
-    std::optional<uint64_t> previousObjectID_;
+    std::optional<uint64_t> previousObjectId_;
 };
 
 size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size);

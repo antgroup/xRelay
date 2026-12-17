@@ -19,12 +19,12 @@ public:
     // Shell constructor: initialize basic fields without creating an xqc_stream.
     // Leave pending set to true until activation on the Reactor thread.
     QuicStreamImpl(Connection* mconn, MCStreamType t)
-        : type_(t), conn_(mconn), createDir_(CreateDir::Positive), pending_(true), createTime_(std::chrono::steady_clock::now())
+        : type_(t), conn_(mconn), createDir_(CreateDir::Positive), pending_(true), createdAt_(std::chrono::steady_clock::now())
     {
     }
 
     // Outgoing stream: call xqc_stream_create_with_direction immediately.
-    QuicStreamImpl(Connection* mconn, MCStreamType t, xqc_connection_t* conn) : type_(t), createTime_(std::chrono::steady_clock::now())
+    QuicStreamImpl(Connection* mconn, MCStreamType t, xqc_connection_t* conn) : type_(t), createdAt_(std::chrono::steady_clock::now())
     {
         xqc_stream_direction_t dir = t == MCBidiStream ? XQC_STREAM_BIDI : XQC_STREAM_UNI;
         conn_ = mconn;
@@ -33,7 +33,7 @@ public:
     }
 
     // Incoming stream: wrap an existing xqc_stream_t.
-    QuicStreamImpl(Connection* mconn, MCStreamType t, xqc_stream_t* st) : type_(t), createTime_(std::chrono::steady_clock::now())
+    QuicStreamImpl(Connection* mconn, MCStreamType t, xqc_stream_t* st) : type_(t), createdAt_(std::chrono::steady_clock::now())
     {
         type_ = t;
         stream_ = st;
@@ -233,24 +233,24 @@ public:
      */
     void markCloseInitiated()
     {
-        if (closeInitTime_ == std::chrono::steady_clock::time_point{}) {
-            closeInitTime_ = std::chrono::steady_clock::now();
+        if (closeStartedAt_ == std::chrono::steady_clock::time_point{}) {
+            closeStartedAt_ = std::chrono::steady_clock::now();
         }
     }
 
     /**
      * @brief Get elapsed time since closing began, in microseconds.
      *
-     * Called from StreamCloseNotify; returns the microseconds from closeInitTime_ to now.
-     * Return 0 if closeInitTime_ is unset, as when the peer initiates closing.
+     * Called from StreamCloseNotify; returns the microseconds from closeStartedAt_ to now.
+     * Return 0 if closeStartedAt_ is unset, as when the peer initiates closing.
      */
     uint64_t getCloseDurationUs() const
     {
-        if (closeInitTime_ == std::chrono::steady_clock::time_point{}) {
+        if (closeStartedAt_ == std::chrono::steady_clock::time_point{}) {
             return 0;
         }
         auto now = std::chrono::steady_clock::now();
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - closeInitTime_).count());
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - closeStartedAt_).count());
     }
 
     /**
@@ -259,7 +259,7 @@ public:
     uint64_t getLifetimeUs() const
     {
         auto now = std::chrono::steady_clock::now();
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - createTime_).count());
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - createdAt_).count());
     }
 
 private:
@@ -336,8 +336,8 @@ private:
     }
 
     // Lifecycle statistics
-    std::chrono::steady_clock::time_point createTime_;
-    std::chrono::steady_clock::time_point closeInitTime_;  // Time when FIN was sent or CloseXqc was called.
+    std::chrono::steady_clock::time_point createdAt_;
+    std::chrono::steady_clock::time_point closeStartedAt_;  // Time when FIN was sent or CloseXqc was called.
 
     // Set before releasing the transport handle to reject subsequent writes.
     std::atomic<bool> closed_{false};

@@ -14,7 +14,7 @@ void BizSession::ensureChannel(StreamId streamId)
     }
     channels_.emplace(streamId, std::make_unique<BizChannel>(*this, streamId));
     if (!scheduleChannelTimeout(streamId, true)) {
-        MOQ_LOG_WARN("{}[BizSession] OPEN timeout could not be scheduled streamId:{}", session_.logPreffix_, streamId);
+        MOQ_LOG_WARN("{}[BizSession] OPEN timeout could not be scheduled streamId:{}", session_.logPrefix_, streamId);
     }
 }
 
@@ -90,7 +90,7 @@ BidiErrorCode BizSession::onBizOpen(BizChannel& channel, const FullTrackName& na
     if (closing_ || session_.goingAway_ || !session_.hasConnection() || !bizRoomPath(name)) {
         return BidiErrorCode::INVALID_OPEN;
     }
-    const auto& member = name.trackNamespace.trackNamespace.back();
+    const auto& member = name.trackNamespace.segments.back();
     if (member == "*" || member.size() > BIDI_MAX_IDENTITY_LENGTH || (!member_.empty() && member_ != member)) {
         return BidiErrorCode::INVALID_OPEN;
     }
@@ -99,16 +99,16 @@ BidiErrorCode BizSession::onBizOpen(BizChannel& channel, const FullTrackName& na
             return BidiErrorCode::ALREADY_EXISTS;
         }
     }
-    if (!session_.sObs_) {
+    if (!session_.signalObserver_) {
         return BidiErrorCode::INTERNAL;
     }
-    return session_.sObs_->onBizOpen(&session_, channel.streamId_, name, channel.track_);
+    return session_.signalObserver_->onBizOpen(&session_, channel.streamId_, name, channel.track_);
 }
 
 void BizSession::onBizReady(const FullTrackName& name)
 {
     if (member_.empty()) {
-        member_ = name.trackNamespace.trackNamespace.back();
+        member_ = name.trackNamespace.segments.back();
     }
 }
 
@@ -124,8 +124,8 @@ BidiErrorCode BizSession::onBizData(BizChannel& channel, const BizMessage& messa
 
 void BizSession::onChannelClosing(BizChannel& channel)
 {
-    if (auto track = std::move(channel.track_); track && session_.sObs_) {
-        session_.sObs_->onBizClose(&session_, channel.streamId_, *channel.fullTrackName_);
+    if (auto track = std::move(channel.track_); track && session_.signalObserver_) {
+        session_.signalObserver_->onBizClose(&session_, channel.streamId_, *channel.fullTrackName_);
     }
 }
 
@@ -167,20 +167,20 @@ void BizSession::onChannelTimeout(StreamId streamId, bool opening)
     if ((opening && channel.status_ != BizChannel::Status::CREATED) || (!opening && !channel.isClosing())) {
         return;
     }
-    MOQ_LOG_WARN("{}[BizSession] {} timeout streamId:{}", session_.logPreffix_, opening ? "OPEN" : "CLOSE", streamId);
+    MOQ_LOG_WARN("{}[BizSession] {} timeout streamId:{}", session_.logPrefix_, opening ? "OPEN" : "CLOSE", streamId);
     resetChannel(channel);
 }
 
 bool BizSession::acquireReceiveBytes(size_t bytes)
 {
-    if (bytes > kMaxReceiveBytes - receiveBytes_) {
+    if (bytes > kMaxReceiveBytes - bufferedBytes_) {
         return false;
     }
-    receiveBytes_ += bytes;
+    bufferedBytes_ += bytes;
     return true;
 }
 
 void BizSession::releaseReceiveBytes(size_t bytes)
 {
-    receiveBytes_ -= bytes;
+    bufferedBytes_ -= bytes;
 }

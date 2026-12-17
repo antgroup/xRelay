@@ -116,8 +116,8 @@ private:
     bool shutdown_ = false;
     uint64_t nextLocalId_[2], nextPeerId_[2];  // BIDI and UNI advance independently by four.
     DatagramId nextDatagramId_ = 1;
-    std::unordered_map<StreamId, std::shared_ptr<WebSocketStream>> streams_;
-    std::unordered_map<uint64_t, StreamId> wireStreams_;
+    std::unordered_map<StreamId, std::shared_ptr<WebSocketStream>> ownedStreams_;
+    std::unordered_map<uint64_t, StreamId> streamIdByWireId_;
     std::mutex pendingMutex_;
     std::unordered_map<StreamId, std::weak_ptr<std::atomic<size_t>>> pendingCounters_;
 };
