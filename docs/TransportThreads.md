@@ -36,8 +36,15 @@ Session::onMoqMessage → handleRequest → handleTrackRequest
   → Session::onSubscribe → Relay::onSubscribe → NamespaceTree::addTrackSubscriber
 ```
 
-Each `Session` owns a `RequestManager` for request IDs, stream bindings and
-pending requests. It calls `Relay` through `SessionSignalObserver` for routing
+Each `Session` owns one `RequestManager` on the application Reactor. The
+manager assigns request IDs, checks duplicates, binds streams, matches responses
+and coalesces updates. A successful initial response releases the pending
+request and its deduplication key. The stream stays bound for later messages,
+so a delayed response timer cannot close an accepted request.
+
+`Session` schedules timers, validates message contents and performs transport
+I/O. Timer callbacks run on the application Reactor before touching request
+state. `Session` calls `Relay` through `SessionSignalObserver` for routing
 across sessions. `Relay` owns the shared `NamespaceTree`. Once a subgroup is
 bound to a `Track`, `Session` forwards its media events directly to that track.
 `BizSession` handles the peer's Biz streams within the same session.

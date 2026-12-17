@@ -337,14 +337,26 @@ void Session::handleFollowup(StreamId stream, const moq::Message& message)
 {
     if (message.type == Type::REQUEST_UPDATE && !acceptPeerRequest(std::get<moq::Update>(message.body).requestId))
         return;
-    const auto* request = requests_.bindingForStream(stream);
-    if (!request || request->reissueOnClose)
+    const auto followup = requests_.matchFollowup(stream, message.type);
+    if (!followup)
         return;
-    const auto id = request->requestId;
-    const bool ack = message.type == Type::REQUEST_OK || message.type == Type::REQUEST_ERROR;
-    // The response to the initial request precedes any acknowledgement of its updates.
-    if (message.type == Type::SUBSCRIBE_OK || message.type == Type::FETCH_OK || (ack && (!request->pendingUpdate || requests_.findPending(id))))
-        return handleResponse(id, message);
+    const auto id = followup->requestId;
+    switch (followup->kind) {
+        case RequestManager::Followup::UnexpectedResponse:
+            return closeConnection("unexpected_response");
+        case RequestManager::Followup::MismatchedResponse:
+            return closeConnection("mismatched_response");
+        case RequestManager::Followup::InitialResponse:
+            return handleResponse(id, message, *followup->pending);
+        case RequestManager::Followup::UpdateResponse:
+            if (message.type == Type::REQUEST_ERROR) {
+                transport_->closeStream(connId_, stream);
+                return endRequest(stream);
+            }
+            return handlePublisherState(id, std::get<moq::RequestOk>(message.body).parameters, true);
+        case RequestManager::Followup::Signal:
+            break;
+    }
     if (message.type == Type::PUBLISH_DONE) {
         const auto& wire = std::get<moq::PublishDone>(message.body);
         PublishDone done{};
@@ -352,35 +364,26 @@ void Session::handleFollowup(StreamId stream, const moq::Message& message)
         done.statusCode = static_cast<PublishDoneStatusCode>(wire.status);
         done.streamCount = wire.streamCount;
         done.reasonPhrase = wire.reason;
-        requests_.unbind(id);
+        requests_.endRequest(stream);
         onPublishDone(std::move(done));
         if (transport_->sendStream(connId_, stream, nullptr, 0, true) < 0)
             transport_->closeStream(connId_, stream);
         return;
     }
-    if (message.type == Type::REQUEST_ERROR) {
-        transport_->closeStream(connId_, stream);
-        endRequest(stream);
-        return;
-    }
     if (message.type == Type::PUBLISH_STATE_NOTIFY)
         return handlePublisherState(id, std::get<moq::Parameters>(message.body), false);
-    if (message.type == Type::REQUEST_OK)
-        return handlePublisherState(id, std::get<moq::RequestOk>(message.body).parameters, true);
     handleRequestUpdate(id, stream, std::get<moq::Update>(message.body));
 }
 
-void Session::handleResponse(uint64_t id, const moq::Message& message)
+void Session::handleResponse(uint64_t id, const moq::Message& message, const RequestManager::RequestContext& pending)
 {
-    auto pending = requests_.findPending(id);
-    if (!pending) {
-        closeConnection("unexpected_response");
-        return;
-    }
     if ((message.type == Type::SUBSCRIBE_OK && unsupportedProperties(std::get<moq::SubscribeOk>(message.body).properties)) ||
         (message.type == Type::FETCH_OK && unsupportedProperties(std::get<moq::FetchOk>(message.body).properties))) {
-        abortRequest(id);
-        onRequestError({id, RequestErrorCode::UNSUPPORTED_EXTENSION, "unsupported mandatory track property"});
+        auto failed = requests_.cancelRequest(id);
+        if (failed.streamId && hasConnection())
+            transport_->closeStream(connId_, failed.streamId);
+        if (failed.pending)
+            handleRequestError({id, RequestErrorCode::UNSUPPORTED_EXTENSION, "unsupported mandatory track property"}, *failed.pending);
         return;
     }
     if (message.type == Type::REQUEST_ERROR) {
@@ -405,12 +408,10 @@ void Session::handleResponse(uint64_t id, const moq::Message& message)
             default:
                 break;
         }
-        if (auto request = requests_.unbind(id))
-            transport_->sendStream(connId_, request->streamId, nullptr, 0, true);
         onRequestError({id, code, error.reason});
         return;
     }
-    if (message.type == Type::SUBSCRIBE_OK && std::holds_alternative<RequestManager::SubscribeContext>(pending->context)) {
+    if (message.type == Type::SUBSCRIBE_OK) {
         const auto& wire = std::get<moq::SubscribeOk>(message.body);
         if (pubByAlias_.count(wire.alias.value)) {
             closeConnection("duplicate_track_alias");
@@ -429,24 +430,24 @@ void Session::handleResponse(uint64_t id, const moq::Message& message)
             abortRequest(id);
         return;
     }
-    if (message.type == Type::REQUEST_OK && std::holds_alternative<RequestManager::PublishContext>(pending->context)) {
+    if (message.type == Type::REQUEST_OK) {
         PublishOk ok{};
         ok.requestId = id;
-        ok.forward = std::get<RequestManager::PublishContext>(pending->context).publish.forward;
+        ok.forward = std::get<RequestManager::PublishContext>(pending).publish.forward;
         ok.subscriberPriority = 128;
         ok.groupOrder = GroupOrder::OldestFirst;
         ok.locType = LocationType::LargestObject;
         onPublishOk(ok);
         return;
     }
-    if (message.type == Type::FETCH_OK && std::holds_alternative<RequestManager::FetchRequestContext>(pending->context)) {
+    if (message.type == Type::FETCH_OK) {
         const auto& wire = std::get<moq::FetchOk>(message.body);
         FetchOk ok;
         ok.requestId = id;
         ok.endOfTrack = wire.endOfTrack;
         ok.endLocation = wire.end;
         ok.properties = wire.properties;
-        const auto& range = std::get<RequestManager::FetchRequestContext>(pending->context).fetch.range;
+        const auto& range = std::get<RequestManager::FetchRequestContext>(pending).fetch.range;
         if (wire.end < range.startLocation) {
             closeConnection("invalid_fetch_end");
             return;
@@ -456,7 +457,6 @@ void Session::handleResponse(uint64_t id, const moq::Message& message)
         onFetchOk(ok);
         return;
     }
-    closeConnection("mismatched_response");
 }
 
 void Session::handlePublisherState(uint64_t id, const moq::Parameters& parameters, bool updateAccepted)
@@ -469,10 +469,9 @@ void Session::handlePublisherState(uint64_t id, const moq::Parameters& parameter
     }
     if (!updateAccepted)
         return;
-    auto* request = requests_.binding(id);
-    if (!request || !request->pendingUpdate)
+    auto next = requests_.acceptUpdateResponse(id);
+    if (!next)
         return;
-    auto next = std::move(request->pendingUpdate);
     // A notification or object may already have satisfied the queued request.
     if (auto pub = pubTracks_.find(id); next->newGroup.value_or(0) && pub != pubTracks_.end() && signalObserver_) {
         const auto status = signalObserver_->trackStatus(pub->second.fullTrackName);
@@ -577,14 +576,8 @@ void Session::onStreamOpenFailed(uint64_t, StreamId streamId, MCStreamType)
         return;
     if (streamId == sendControlStreamId_)
         closeConnection("control_stream_open_failed");
-    else {
-        if (auto* request = requests_.bindingForStream(streamId)) {
-            auto pending = requests_.findPending(request->requestId);
-            if (pending && std::holds_alternative<RequestManager::PublishContext>(pending->context))
-                sendPublishSkipped(std::get<RequestManager::PublishContext>(pending->context).publish.fullTrackName);
-        }
-        endRequest(streamId);
-    }
+    else
+        endRequest(streamId, true);
 }
 
 void Session::onStreamClose(uint64_t, StreamId streamId, const StreamCloseStats&)
@@ -692,13 +685,13 @@ void Session::handleGoAway(StreamId stream, const moq::GoAway& goAway)
         peerGoingAway_ = true;
         return;
     }
-    auto* request = requests_.bindingForStream(stream);
+    const auto request = requests_.requestId(stream);
     if (!request || goingAway_ || peerGoingAway_)
         return;
-    const auto id = request->requestId;
+    const auto id = *request;
     // Wait for transport close before replacing a subscription or offer.
     if ((id & 1) && !findFetchContext(id, FetchDirection::Receive)) {
-        request->reissueOnClose = true;
+        requests_.markForReissue(id);
         transport_->closeStream(connId_, stream, static_cast<uint64_t>(ResetStreamErrorCode::CANCELLED));
         return;
     }
@@ -722,13 +715,12 @@ void Session::sendGoAway(const GoAway& goAway)
         expire(*this);
 }
 
-void Session::handleRequestGoAway(uint64_t id, const moq::GoAway& goAway)
+void Session::handleRequestGoAway(uint64_t id, const moq::GoAway& goAway, std::optional<RequestManager::RequestContext> pending)
 {
     if (!signalObserver_ || goingAway_ || peerGoingAway_)
         return;
-    if (auto pending = requests_.findPending(id)) {
-        if (auto* sub = std::get_if<RequestManager::SubscribeContext>(&pending->context)) {
-            requests_.takePending(id);
+    if (pending) {
+        if (auto* sub = std::get_if<RequestManager::SubscribeContext>(&*pending)) {
             if (!sendSubscribe(sub->subscribe, sub->replacedRequestId)) {
                 if (sub->replacedRequestId)
                     onPublishDone({*sub->replacedRequestId, PublishDoneStatusCode::GOING_AWAY});
@@ -737,8 +729,7 @@ void Session::handleRequestGoAway(uint64_t id, const moq::GoAway& goAway)
             }
             return;
         }
-        if (auto* offer = std::get_if<RequestManager::PublishContext>(&pending->context)) {
-            requests_.takePending(id);
+        if (auto* offer = std::get_if<RequestManager::PublishContext>(&*pending)) {
             offer->publish.trackAlias = offer->sourceAlias;
             sendPublish(std::move(offer->publish));
             return;
@@ -761,17 +752,15 @@ void Session::handleRequestGoAway(uint64_t id, const moq::GoAway& goAway)
 
 bool Session::sendRequestGoAway(uint64_t id, const GoAway& goAway)
 {
-    auto request = requests_.binding(id);
-    if (!hasConnection() || !request || request->sentGoAway || goAway.newSessionUri.size() > 8192)
+    const auto stream = requests_.streamForGoAway(id);
+    if (!hasConnection() || !stream || goAway.newSessionUri.size() > 8192)
         return false;
-    const auto stream = request->streamId;
-    if (!sendMessage(stream, {moq::Type::GOAWAY, moq::GoAway{goAway.newSessionUri, goAway.timeoutMs}}, false))
+    if (!sendMessage(*stream, {moq::Type::GOAWAY, moq::GoAway{goAway.newSessionUri, goAway.timeoutMs}}, false))
         return false;
-    request->sentGoAway = true;
+    requests_.markGoAwaySent(id);
     if (goAway.timeoutMs) {
-        auto expire = [id, stream](Session& session) {
-            auto* current = session.requests_.bindingForStream(stream);
-            if (!session.hasConnection() || !current || current->requestId != id)
+        auto expire = [id, stream = *stream](Session& session) {
+            if (!session.hasConnection() || session.requests_.requestId(stream) != id)
                 return;
             session.transport_->closeStream(session.connId_, stream, static_cast<uint64_t>(ResetStreamErrorCode::GOING_AWAY));
             session.endRequest(stream);
@@ -782,25 +771,10 @@ bool Session::sendRequestGoAway(uint64_t id, const GoAway& goAway)
     return true;
 }
 
-Session::RequestKey Session::makeTrackRequestKey(const FullTrackName& fullTrackName)
-{
-    return "track:" + fullTrackName.describe();
-}
-
-Session::RequestKey Session::makeUserTrackRequestKey(const FullTrackName& fullTrackName)
-{
-    return "user:" + logPrefix_ + "|ftn:" + fullTrackName.describe();
-}
-
-Session::RequestKey Session::makeFetchRequestKey(uint64_t requestId) const
-{
-    return "fetch:" + std::to_string(requestId);
-}
-
 bool Session::admitResource(std::optional<uint64_t> requestId)
 {
     const size_t resources =
-        pubTracks_.size() + subTracks_.size() + pubNamespaces_.size() + subNamespaces_.size() + fetches_.size() + requests_.size();
+        pubTracks_.size() + subTracks_.size() + pubNamespaces_.size() + subNamespaces_.size() + fetches_.size() + requests_.pendingCount();
     if (!isSetupOk())
         return false;
     if (requestId &&
@@ -817,7 +791,7 @@ bool Session::admitResource(std::optional<uint64_t> requestId)
 
 bool Session::acceptPeerRequest(uint64_t id)
 {
-    if (!requests_.acceptPeerId(id)) {
+    if (!requests_.acceptRequest(id)) {
         closeConnection("invalid_request_id");
         return false;
     }
@@ -828,11 +802,16 @@ bool Session::acceptPeerRequest(uint64_t id)
     return true;
 }
 
-bool Session::openRequest(uint64_t id, const moq::Message& message)
+bool Session::openRequest(uint64_t id, const moq::Message& message, std::chrono::milliseconds timeout)
 {
+    if (!scheduleRequestTimeout(id, timeout)) {
+        requests_.cancelRequest(id);
+        MOQ_LOG_WARN("{}[openRequest] schedule timeout failed, requestId:{}", logPrefix_, id);
+        return false;
+    }
     const auto stream = hasConnection() && !goingAway_ && !peerGoingAway_ ? transport_->openStream(connId_, MCBidiStream) : 0;
     if (!stream || !sendMessage(stream, message, false) || !bindRequest(id, stream)) {
-        requests_.takePending(id);
+        requests_.cancelRequest(id);
         return false;
     }
     return true;
@@ -840,7 +819,7 @@ bool Session::openRequest(uint64_t id, const moq::Message& message)
 
 bool Session::bindRequest(uint64_t id, StreamId stream, bool withProperties)
 {
-    if (requests_.bind(id, stream, withProperties))
+    if (requests_.bindStream(id, stream, withProperties))
         return true;
     closeConnection("duplicate_request_stream");
     return false;
@@ -864,30 +843,33 @@ bool Session::sendMessage(StreamId stream, const moq::Message& message, bool fin
 
 bool Session::reply(uint64_t id, const moq::Message& message, bool fin)
 {
-    auto* request = requests_.binding(id);
-    if (!request)
+    const auto stream = requests_.streamId(id);
+    if (!stream)
         return false;
-    const bool sent = sendMessage(request->streamId, message, fin);
+    const bool sent = sendMessage(*stream, message, fin);
     if (fin)
-        requests_.unbind(id);
+        requests_.endRequest(*stream);
     return sent;
 }
 
 void Session::onRequestError(const RequestError& error)
 {
-    MOQ_LOG_INFO("{}[onRequestError] requestId:{}", logPrefix_, error.requestId);
-    auto failed = requests_.takePending(error.requestId);
-    if (!failed) {
-        MOQ_LOG_WARN("{}[onRequestError] requestId:{} not found", logPrefix_, error.requestId);
+    auto failed = requests_.cancelPending(error.requestId);
+    if (!failed)
         return;
-    }
+    if (failed->streamId && hasConnection())
+        transport_->sendStream(connId_, failed->streamId, nullptr, 0, true);
+    handleRequestError(error, *failed->pending);
+}
 
-    if (const auto* context = std::get_if<RequestManager::PublishContext>(&failed->context)) {
+void Session::handleRequestError(const RequestError& error, const RequestManager::RequestContext& pending)
+{
+    if (const auto* context = std::get_if<RequestManager::PublishContext>(&pending)) {
         MOQ_LOG_INFO("{}[onRequestError] publish failed, requestId:{} ftn:{}", logPrefix_, error.requestId,
                      context->publish.fullTrackName.describe());
         return;
     }
-    if (const auto* context = std::get_if<RequestManager::SubscribeContext>(&failed->context)) {
+    if (const auto* context = std::get_if<RequestManager::SubscribeContext>(&pending)) {
         MOQ_LOG_INFO("{}[onRequestError] subscribe failed, requestId:{} ftn:{}", logPrefix_, error.requestId,
                      context->subscribe.fullTrackName.describe());
         if (context->replacedRequestId)
@@ -896,7 +878,7 @@ void Session::onRequestError(const RequestError& error)
             signalObserver_->onSubscribeError(this, context->subscribe.fullTrackName, error.errorCode);
         return;
     }
-    if (const auto* context = std::get_if<RequestManager::FetchRequestContext>(&failed->context)) {
+    if (const auto* context = std::get_if<RequestManager::FetchRequestContext>(&pending)) {
         if (signalObserver_) {
             signalObserver_->onFetchError(this, context->fetch.range.fullTrackName, error);
         }
@@ -960,58 +942,40 @@ void Session::onRequestTimeout(uint64_t requestId)
         onUnsubscribe(UnSubscribe{requestId});
         return;
     }
-    auto timedOut = cancelPendingRequest(requestId);
+    auto timedOut = requests_.cancelPending(requestId);
     if (!timedOut)
         return;
-    MOQ_LOG_WARN("{}[onRequestTimeout] requestId:{} key:{}", logPrefix_, requestId, timedOut->dedupKey.value_or(""));
-    if (const auto* subscribe = std::get_if<RequestManager::SubscribeContext>(&timedOut->context)) {
-        if (subscribe->replacedRequestId)
-            onPublishDone({*subscribe->replacedRequestId, PublishDoneStatusCode::GOING_AWAY});
-        else if (signalObserver_)
-            signalObserver_->onSubscribeError(this, subscribe->subscribe.fullTrackName, RequestErrorCode::TIMEOUT);
-        return;
-    }
-    if (const auto* fetch = std::get_if<RequestManager::FetchRequestContext>(&timedOut->context)) {
-        RequestError error;
-        error.requestId = requestId;
-        error.errorCode = RequestErrorCode::TIMEOUT;
-        error.reasonPhrase = "upstream FETCH response timeout";
-        if (signalObserver_) {
-            signalObserver_->onFetchError(this, fetch->fetch.range.fullTrackName, error);
-        }
-        return;
-    }
-}
-
-std::optional<RequestManager::Entry> Session::cancelPendingRequest(uint64_t id)
-{
-    auto cancelled = requests_.cancelPending(id);
-    if (!cancelled)
-        return std::nullopt;
-    if (cancelled->streamId && hasConnection())
-        transport_->closeStream(connId_, *cancelled->streamId);
-    return std::move(cancelled->pending);
+    if (timedOut->streamId && hasConnection())
+        transport_->closeStream(connId_, timedOut->streamId);
+    MOQ_LOG_WARN("{}[onRequestTimeout] requestId:{}", logPrefix_, requestId);
+    const bool fetch = std::holds_alternative<RequestManager::FetchRequestContext>(*timedOut->pending);
+    handleRequestError({requestId, RequestErrorCode::TIMEOUT, fetch ? "upstream FETCH response timeout" : "upstream request timeout"},
+                       *timedOut->pending);
 }
 
 void Session::abortRequest(uint64_t id)
 {
-    if (auto request = requests_.unbind(id); request && hasConnection())
-        transport_->closeStream(connId_, request->streamId);
+    const auto request = requests_.cancelRequest(id);
+    if (request.streamId && hasConnection())
+        transport_->closeStream(connId_, request.streamId);
 }
 
-void Session::endRequest(StreamId stream)
+void Session::endRequest(StreamId stream, bool openFailed)
 {
-    const auto request = requests_.unbindStream(stream);
+    auto request = requests_.endRequest(stream);
     if (!request)
         return;
     const auto id = request->requestId;
-    const bool reissue = request->reissueOnClose && !request->sentGoAway;
-    if (reissue && signalObserver_ && hasConnection() && !goingAway_ && !peerGoingAway_) {
-        handleRequestGoAway(id, {});
+    if (openFailed && request->pending) {
+        if (auto* offer = std::get_if<RequestManager::PublishContext>(&*request->pending))
+            sendPublishSkipped(offer->publish.fullTrackName);
+    }
+    if (request->reissue && signalObserver_ && hasConnection() && !goingAway_ && !peerGoingAway_) {
+        handleRequestGoAway(id, {}, std::move(request->pending));
         return;
     }
-    if (requests_.findPending(id)) {
-        onRequestError({id, RequestErrorCode::CANCELLED, "upstream request closed"});
+    if (request->pending) {
+        handleRequestError({id, RequestErrorCode::CANCELLED, "upstream request closed"}, *request->pending);
         return;
     }
     if (auto pub = pubNamespaces_.find(id); pub != pubNamespaces_.end()) {
@@ -1245,27 +1209,15 @@ uint64_t Session::sendPublish(Publish publish)
     };
     if (!admitResource())
         return skip();
-    RequestKey requestKey = makeUserTrackRequestKey(publish.fullTrackName);
-    if (requests_.contains(requestKey)) {
-        MOQ_LOG_INFO("{}[sendPublish] duplicate pending publish, skip, ftn:{}", logPrefix_, publish.fullTrackName.describe());
-        return 0;
-    }
     const auto sourceAlias = publish.trackAlias;
-    publish.requestId = requests_.allocateId();
-    publish.trackAlias = existingAlias ? *existingAlias : TrackAlias(nextTrackAlias_++);
+    publish.trackAlias = existingAlias.value_or(TrackAlias(nextTrackAlias_));
     publish.groupOrder = GroupOrder::OldestFirst;
-    const uint64_t requestId = publish.requestId;
-
-    if (requests_.addPending(requestId, requestKey, RequestManager::PublishContext{publish, sourceAlias, sourceSeqTimestamp}) !=
-        RequestManager::AddResult::Added) {
-        MOQ_LOG_INFO("{}[sendPublish] duplicate request, requestId:{} ftn:{}", logPrefix_, requestId, publish.fullTrackName.describe());
+    const auto id = requests_.beginRequest(RequestManager::PublishContext{publish, sourceAlias, sourceSeqTimestamp});
+    if (!id)
         return 0;
-    }
-    if (!scheduleRequestTimeout(requestId, kPublishResponseTimeout)) {
-        requests_.takePending(requestId);
-        MOQ_LOG_WARN("{}[sendPublish] schedule timeout failed, requestId:{} ftn:{}", logPrefix_, requestId, publish.fullTrackName.describe());
-        return skip();
-    }
+    if (!existingAlias)
+        ++nextTrackAlias_;
+    const auto requestId = *id;
 
     moq::Publish wire;
     wire.requestId = requestId;
@@ -1277,7 +1229,7 @@ uint64_t Session::sendPublish(Publish publish)
         wire.parameters.push_back({moq::ParameterType::LARGEST_OBJECT, *publish.largest});
     if (!publish.forward)
         wire.parameters.push_back({moq::ParameterType::FORWARD, uint64_t{0}});
-    return openRequest(requestId, {moq::Type::PUBLISH, std::move(wire)}) ? requestId : skip();
+    return openRequest(requestId, {moq::Type::PUBLISH, std::move(wire)}, kPublishResponseTimeout) ? requestId : skip();
 }
 
 void Session::onPublishOk(const PublishOk& publishOk)
@@ -1286,7 +1238,7 @@ void Session::onPublishOk(const PublishOk& publishOk)
     if (!isSetupOk()) {
         return;
     }
-    auto context = requests_.takePending<RequestManager::PublishContext>(publishOk.requestId);
+    auto context = requests_.acceptResponse<RequestManager::PublishContext>(publishOk.requestId);
     if (!context) {
         MOQ_LOG_WARN("{}[onPublishOk] requestId:{} not found", logPrefix_, publishOk.requestId);
         return;
@@ -1396,11 +1348,8 @@ std::optional<TrackAlias> Session::bindDownstreamAlias(uint64_t requestId, uint6
 
     // An explicit SUBSCRIBE can arrive while a namespace PUBLISH is still pending.
     sub.seqTimestamp = seqTimestamp;
-    if (auto pending = requests_.findPending(makeUserTrackRequestKey(sub.fullTrackName))) {
-        const auto* offer = std::get_if<RequestManager::PublishContext>(&pending->context);
-        if (offer && offer->seqTimestamp == seqTimestamp)
-            sub.downstreamAlias = offer->publish.trackAlias;
-    }
+    if (const auto* offer = requests_.pendingPublish(sub.fullTrackName); offer && offer->seqTimestamp == seqTimestamp)
+        sub.downstreamAlias = offer->publish.trackAlias;
     if (!sub.downstreamAlias)
         sub.downstreamAlias = TrackAlias(nextTrackAlias_++);
     return sub.downstreamAlias;
@@ -1424,11 +1373,9 @@ void Session::unbindTrackAlias(TrackAlias alias, uint64_t requestId)
     auto it = pubByAlias_.find(alias.value);
     if (it == pubByAlias_.end() || it->second.requestId != requestId)
         return;
-    if (connectionAlive_)
-        transport_->unbindInboundAlias(connId_, alias.value, it->second.publicationId);
     if (connectionAlive_) {
-        if (auto request = requests_.unbind(requestId))
-            transport_->closeStream(connId_, request->streamId);
+        transport_->unbindInboundAlias(connId_, alias.value, it->second.publicationId);
+        abortRequest(requestId);
     }
     pubByAlias_.erase(it);
 }
@@ -1486,25 +1433,10 @@ bool Session::sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replace
     }
     if (!admitResource())
         return false;
-    RequestKey requestKey = makeTrackRequestKey(subscribe.fullTrackName);
-    if (requests_.contains(requestKey)) {
-        MOQ_LOG_INFO("{}[sendSubscribe] duplicate pending subscribe, skip, ftn:{}", logPrefix_, subscribe.fullTrackName.describe());
-        return true;
-    }
-
-    subscribe.requestId = requests_.allocateId();
-    const uint64_t requestId = subscribe.requestId;
-
-    if (requests_.addPending(requestId, requestKey, RequestManager::SubscribeContext{subscribe, replacedRequestId}) !=
-        RequestManager::AddResult::Added) {
-        MOQ_LOG_INFO("{}[sendSubscribe] duplicate request, requestId:{} ftn:{}", logPrefix_, requestId, subscribe.fullTrackName.describe());
-        return false;
-    }
-    if (!scheduleRequestTimeout(requestId, kSubscribeResponseTimeout)) {
-        requests_.takePending(requestId);
-        MOQ_LOG_WARN("{}[sendSubscribe] schedule timeout failed, requestId:{} ftn:{}", logPrefix_, requestId, subscribe.fullTrackName.describe());
-        return false;
-    }
+    const auto id = requests_.beginRequest(RequestManager::SubscribeContext{subscribe, replacedRequestId});
+    if (!id)
+        return true;  // An equivalent SUBSCRIBE is already awaiting a response.
+    const auto requestId = *id;
 
     moq::TrackRequest wire{requestId, subscribe.fullTrackName, {}};
     if (!subscribe.forward)
@@ -1515,7 +1447,7 @@ bool Session::sendSubscribe(Subscribe subscribe, std::optional<uint64_t> replace
         wire.parameters.push_back({moq::ParameterType::GROUP_ORDER, static_cast<uint64_t>(subscribe.groupOrder)});
     if (subscribe.newGroup)
         wire.parameters.push_back({moq::ParameterType::NEW_GROUP_REQUEST, *subscribe.newGroup});
-    return openRequest(requestId, {moq::Type::SUBSCRIBE, std::move(wire)});
+    return openRequest(requestId, {moq::Type::SUBSCRIBE, std::move(wire)}, kSubscribeResponseTimeout);
 }
 
 void Session::onSubscribeOk(const SubscribeOk& subscribeOk)
@@ -1524,7 +1456,7 @@ void Session::onSubscribeOk(const SubscribeOk& subscribeOk)
         MOQ_LOG_INFO("{} [onSubscribeOk] status invalid", logPrefix_);
         return;
     }
-    auto context = requests_.takePending<RequestManager::SubscribeContext>(subscribeOk.requestId);
+    auto context = requests_.acceptResponse<RequestManager::SubscribeContext>(subscribeOk.requestId);
     if (!context) {
         MOQ_LOG_WARN("{}[onSubscribeOk] requestId:{} not found", logPrefix_, subscribeOk.requestId);
         return;
@@ -1578,9 +1510,8 @@ void Session::onSubscribeUpdate(const SubscribeUpdate& subscribeUpdate)
 
 void Session::cancelPendingSubscribe(const FullTrackName& name)
 {
-    const auto pending = requests_.findPending(makeTrackRequestKey(name));
-    if (pending)
-        cancelPendingRequest(pending->requestId);
+    if (auto id = requests_.pendingSubscribe(name))
+        abortRequest(*id);
 }
 
 void Session::onUnsubscribe(const UnSubscribe& unSubscribe)
@@ -1631,20 +1562,8 @@ std::optional<uint64_t> Session::sendFetch(Fetch fetch, std::weak_ptr<Track> tra
         return std::nullopt;
     }
 
-    fetch.requestId = requests_.allocateId();
-    const uint64_t requestId = fetch.requestId;
+    const auto requestId = requests_.beginRequest(RequestManager::FetchRequestContext{fetch});
     const FullTrackName fullTrackName = fetch.range.fullTrackName;
-    const RequestKey requestKey = makeFetchRequestKey(requestId);
-    if (requests_.addPending(requestId, requestKey, RequestManager::FetchRequestContext{fetch}) != RequestManager::AddResult::Added) {
-        MOQ_LOG_WARN("{}[sendFetch] duplicate request, requestId:{} ftn:{}", logPrefix_, requestId, fullTrackName.describe());
-        return std::nullopt;
-    }
-    if (!scheduleRequestTimeout(requestId, kSubscribeResponseTimeout)) {
-        requests_.takePending(requestId);
-        MOQ_LOG_WARN("{}[sendFetch] schedule timeout failed, requestId:{} ftn:{}", logPrefix_, requestId, fullTrackName.describe());
-        return std::nullopt;
-    }
-
     moq::TrackRequest wire{requestId, fullTrackName, {}};
     if (fetch.range.timeout)
         wire.parameters.push_back({moq::ParameterType::FILL_TIMEOUT, *fetch.range.timeout});
@@ -1657,13 +1576,12 @@ std::optional<uint64_t> Session::sendFetch(Fetch fetch, std::weak_ptr<Track> tra
     const bool descending = fetch.groupOrder == GroupOrder::NewestFirst;
     if (descending)
         transport_->setFetchDescending(connId_, requestId, true);
-    if (!openRequest(requestId, {moq::Type::FETCH, std::move(wire)})) {
+    if (!openRequest(requestId, {moq::Type::FETCH, std::move(wire)}, kSubscribeResponseTimeout)) {
         if (descending)
             transport_->setFetchDescending(connId_, requestId, false);
         return std::nullopt;
     }
     if (!bindFetchTrack(requestId, fullTrackName, std::move(track), FetchDirection::Receive)) {
-        requests_.takePending<RequestManager::FetchRequestContext>(requestId);
         abortRequest(requestId);
         if (descending)
             transport_->setFetchDescending(connId_, requestId, false);
@@ -1677,7 +1595,7 @@ void Session::onFetchOk(const FetchOk& fetchOk)
     if (!isSetupOk() || !findFetchContext(fetchOk.requestId, FetchDirection::Receive)) {
         return;
     }
-    auto context = requests_.takePending<RequestManager::FetchRequestContext>(fetchOk.requestId);
+    auto context = requests_.acceptResponse<RequestManager::FetchRequestContext>(fetchOk.requestId);
     if (!context) {
         MOQ_LOG_WARN("{}[onFetchOk] requestId:{} not found", logPrefix_, fetchOk.requestId);
         return;
@@ -1722,31 +1640,21 @@ bool Session::sendRequestUpdate(SubscribeUpdate subscribeUpdate)
     const auto id = subscribeUpdate.subscriptionRequestId;
     if (!subscribeUpdate.forward && !subscribeUpdate.newGroup && !subscribeUpdate.subscriberPriority)
         return false;
-    auto* request = requests_.binding(id);
-    if (!request)
+    const auto pending = requests_.beginUpdate(subscribeUpdate);
+    if (!pending)
         return false;
-    if (request->pendingUpdate) {
-        auto& next = *request->pendingUpdate;
-        next.subscriptionRequestId = id;
-        if (subscribeUpdate.forward)
-            next.forward = subscribeUpdate.forward;
-        if (subscribeUpdate.subscriberPriority)
-            next.subscriberPriority = subscribeUpdate.subscriberPriority;
-        if (subscribeUpdate.newGroup > next.newGroup)
-            next.newGroup = subscribeUpdate.newGroup;
+    if (!pending->requestId)
         return true;
-    }
-    moq::Update update{requests_.nextId(), {}};
+    moq::Update update{*pending->requestId, {}};
     if (subscribeUpdate.forward)
         update.parameters.push_back({moq::ParameterType::FORWARD, static_cast<uint64_t>(*subscribeUpdate.forward)});
     if (subscribeUpdate.subscriberPriority)
         update.parameters.push_back({moq::ParameterType::SUBSCRIBER_PRIORITY, uint64_t{*subscribeUpdate.subscriberPriority}});
     if (subscribeUpdate.newGroup)
         update.parameters.push_back({moq::ParameterType::NEW_GROUP_REQUEST, *subscribeUpdate.newGroup});
-    if (!sendMessage(request->streamId, {Type::REQUEST_UPDATE, std::move(update)}, false))
+    if (!sendMessage(pending->streamId, {Type::REQUEST_UPDATE, std::move(update)}, false))
         return false;
-    requests_.allocateId();
-    request->pendingUpdate = std::make_unique<SubscribeUpdate>();
+    requests_.markUpdateSent(id);
     return true;
 }
 
@@ -2083,19 +1991,15 @@ void Session::clearFetchContext(uint64_t requestId, FetchDirection direction)
     auto it = fetches_.find(requestId);
     if (it == fetches_.end() || it->second.direction != direction)
         return;
-    if (direction == FetchDirection::Receive) {
-        requests_.takePending<RequestManager::FetchRequestContext>(requestId);
-        if (hasConnection())
-            transport_->setFetchDescending(connId_, requestId, false);
-    }
+    if (direction == FetchDirection::Receive && hasConnection())
+        transport_->setFetchDescending(connId_, requestId, false);
     fetches_.erase(it);
     // A Fill can share the live subscription's request stream.
-    if (!subTracks_.count(requestId)) {
-        if (auto request = requests_.unbind(requestId); request && hasConnection()) {
-            if (transport_->sendStream(connId_, request->streamId, nullptr, 0, true) < 0)
-                transport_->closeStream(connId_, request->streamId);
-        }
-    }
+    if (subTracks_.count(requestId))
+        return;
+    const auto request = requests_.cancelRequest(requestId);
+    if (request.streamId && hasConnection() && transport_->sendStream(connId_, request.streamId, nullptr, 0, true) < 0)
+        transport_->closeStream(connId_, request.streamId);
 }
 
 Session::ReceivedMedia* Session::acceptFetchStream(MediaStreamContext context)
@@ -2208,7 +2112,7 @@ void Session::abortFetchStream(uint64_t requestId, ResetStreamErrorCode reason)
 
 void Session::clearSubscription(uint64_t requestId)
 {
-    requests_.unbind(requestId);
+    requests_.cancelRequest(requestId);
     auto sub = subTracks_.find(requestId);
     if (sub == subTracks_.end())
         return;
@@ -2220,15 +2124,13 @@ void Session::clearSubscription(uint64_t requestId)
 void Session::clearResources()
 {
     MOQ_LOG_INFO("{}[clearResources] start", logPrefix_);
-    if (signalObserver_) {
+    if (signalObserver_)
         signalObserver_->onSessionClosing(this);
-        for (const auto& pending :
-             requests_.takePendingIf([](const auto& context) { return std::holds_alternative<RequestManager::SubscribeContext>(context); })) {
-            signalObserver_->onSubscribeError(this, std::get<RequestManager::SubscribeContext>(pending.context).subscribe.fullTrackName,
-                                              RequestErrorCode::TRACK_NOT_EXIST);
-        }
+    auto subscriptions = requests_.clear();
+    if (signalObserver_) {
+        for (const auto& pending : subscriptions)
+            signalObserver_->onSubscribeError(this, pending.subscribe.fullTrackName, RequestErrorCode::TRACK_NOT_EXIST);
     }
-    requests_.clearStreams();
     authTokens_ = {};
     pubTracks_.clear();
     subTracks_.clear();

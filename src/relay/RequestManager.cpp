@@ -1,67 +1,37 @@
 // SPDX-License-Identifier: MIT
 #include "relay/RequestManager.h"
+#include <utility>
 
-uint64_t RequestManager::allocateId()
+std::optional<uint64_t> RequestManager::beginRequest(SubscribeContext context)
 {
-    const auto id = nextId_;
-    nextId_ += 2;
+    if (!pendingSubscribes_.emplace(context.subscribe.fullTrackName, nextId_).second)
+        return std::nullopt;
+    const auto id = allocateId();
+    context.subscribe.requestId = id;
+    pendingById_.emplace(id, std::move(context));
     return id;
 }
 
-bool RequestManager::bind(uint64_t id, StreamId stream, bool includeProperties)
+std::optional<uint64_t> RequestManager::beginRequest(PublishContext context)
 {
-    if (requestIdByStream_.count(stream) || !bindingsById_.emplace(id, Binding{id, stream, includeProperties}).second)
-        return false;
-    requestIdByStream_.emplace(stream, id);
-    return true;
-}
-
-RequestManager::Binding* RequestManager::binding(uint64_t id)
-{
-    auto it = bindingsById_.find(id);
-    return it == bindingsById_.end() ? nullptr : &it->second;
-}
-
-RequestManager::Binding* RequestManager::bindingForStream(StreamId stream)
-{
-    auto it = requestIdByStream_.find(stream);
-    return it == requestIdByStream_.end() ? nullptr : binding(it->second);
-}
-
-bool RequestManager::includeProperties(uint64_t id) const
-{
-    auto it = bindingsById_.find(id);
-    return it == bindingsById_.end() || it->second.includeProperties;
-}
-
-std::optional<RequestManager::Binding> RequestManager::unbind(uint64_t id)
-{
-    auto node = bindingsById_.extract(id);
-    if (node.empty())
+    if (!pendingPublishes_.emplace(context.publish.fullTrackName, nextId_).second)
         return std::nullopt;
-    requestIdByStream_.erase(node.mapped().streamId);
-    return std::move(node.mapped());
+    const auto id = allocateId();
+    context.publish.requestId = id;
+    pendingById_.emplace(id, std::move(context));
+    return id;
 }
 
-std::optional<RequestManager::Binding> RequestManager::unbindStream(StreamId stream)
+uint64_t RequestManager::beginRequest(FetchRequestContext context)
 {
-    auto it = requestIdByStream_.find(stream);
-    return it == requestIdByStream_.end() ? std::nullopt : unbind(it->second);
+    // Multiple FETCH ranges on the same track are independent.
+    const auto id = allocateId();
+    context.fetch.requestId = id;
+    pendingById_.emplace(id, std::move(context));
+    return id;
 }
 
-bool RequestManager::streamsEmpty() const
-{
-    return bindingsById_.empty();
-}
-
-void RequestManager::clearStreams()
-{
-    requestIdByStream_.clear();
-    bindingsById_.clear();
-    peerIdRanges_.clear();
-}
-
-bool RequestManager::acceptPeerId(uint64_t id)
+bool RequestManager::acceptRequest(uint64_t id)
 {
     const auto sequence = id >> 1;
     auto next = peerIdRanges_.upper_bound(sequence);
@@ -85,111 +55,208 @@ size_t RequestManager::peerRangeCount() const
     return peerIdRanges_.size();
 }
 
-RequestManager::AddResult RequestManager::addPending(uint64_t requestId, RequestContext context)
+size_t RequestManager::pendingCount() const
 {
-    return addPendingImpl(requestId, std::nullopt, std::move(context));
+    return pendingById_.size();
 }
 
-RequestManager::AddResult RequestManager::addPending(uint64_t requestId, const RequestKey& dedupKey, RequestContext context)
+const RequestManager::RequestContext* RequestManager::findPending(uint64_t id) const
 {
-    return addPendingImpl(requestId, std::optional<RequestKey>{dedupKey}, std::move(context));
+    auto it = pendingById_.find(id);
+    return it == pendingById_.end() ? nullptr : &it->second;
 }
 
-RequestManager::AddResult RequestManager::addDeferred(const RequestKey& dedupKey, RequestContext context)
+const RequestManager::PublishContext* RequestManager::pendingPublish(const FullTrackName& name) const
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (requestIdByKey_.find(dedupKey) != requestIdByKey_.end() || deferredByKey_.find(dedupKey) != deferredByKey_.end()) {
-        return AddResult::DuplicateKey;
-    }
-    deferredByKey_.emplace(dedupKey, std::move(context));
-    return AddResult::Added;
+    auto it = pendingPublishes_.find(name);
+    return it == pendingPublishes_.end() ? nullptr : std::get_if<PublishContext>(findPending(it->second));
 }
 
-std::vector<RequestManager::DeferredEntry> RequestManager::takeDeferred()
+std::optional<uint64_t> RequestManager::pendingSubscribe(const FullTrackName& name) const
 {
-    std::vector<DeferredEntry> deferred;
-    std::lock_guard<std::mutex> lock(mutex_);
-    deferred.reserve(deferredByKey_.size());
-    for (auto& [key, context] : deferredByKey_) {
-        deferred.push_back(DeferredEntry{key, std::move(context)});
-    }
-    deferredByKey_.clear();
-    return deferred;
+    auto it = pendingSubscribes_.find(name);
+    return it == pendingSubscribes_.end() ? std::nullopt : std::optional<uint64_t>{it->second};
 }
 
-std::optional<RequestManager::Entry> RequestManager::takePending(uint64_t requestId)
+bool RequestManager::bindStream(uint64_t id, StreamId stream, bool includeProperties)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = pendingById_.find(requestId);
-    if (it == pendingById_.end()) {
+    if (!stream || requestIdByStream_.count(stream) || !bindingsById_.emplace(id, Binding{stream, includeProperties}).second)
+        return false;
+    requestIdByStream_.emplace(stream, id);
+    return true;
+}
+
+std::optional<StreamId> RequestManager::streamId(uint64_t id) const
+{
+    auto it = bindingsById_.find(id);
+    return it == bindingsById_.end() ? std::nullopt : std::optional<StreamId>{it->second.streamId};
+}
+
+std::optional<uint64_t> RequestManager::requestId(StreamId stream) const
+{
+    auto it = requestIdByStream_.find(stream);
+    return it == requestIdByStream_.end() ? std::nullopt : std::optional<uint64_t>{it->second};
+}
+
+bool RequestManager::includeProperties(uint64_t id) const
+{
+    auto it = bindingsById_.find(id);
+    return it == bindingsById_.end() || it->second.includeProperties;
+}
+
+bool RequestManager::streamsEmpty() const
+{
+    return bindingsById_.empty();
+}
+
+std::optional<RequestManager::Followup> RequestManager::matchFollowup(StreamId stream, moq::Type type) const
+{
+    using moq::Type;
+    const auto id = requestId(stream);
+    if (!id)
         return std::nullopt;
-    }
+    const auto& binding = bindingsById_.at(*id);
+    if (binding.reissueOnClose)
+        return std::nullopt;
+    const bool ack = type == Type::REQUEST_OK || type == Type::REQUEST_ERROR;
+    if (!ack && type != Type::SUBSCRIBE_OK && type != Type::FETCH_OK)
+        return Followup{*id, Followup::Signal};
 
-    return extractPending(it);
-}
-
-std::optional<RequestManager::Cancelled> RequestManager::cancelPending(uint64_t requestId)
-{
-    auto pending = takePending(requestId);
+    // An update may be sent before the initial response arrives. The initial
+    // response always precedes acknowledgements on the same stream.
+    const auto* pending = findPending(*id);
     if (!pending)
-        return std::nullopt;
-    auto binding = unbind(requestId);
-    return Cancelled{std::move(*pending), binding ? std::optional<StreamId>{binding->streamId} : std::nullopt};
+        return Followup{*id, ack && binding.pendingUpdate ? Followup::UpdateResponse : Followup::UnexpectedResponse};
+    if (type == Type::REQUEST_ERROR || (type == Type::SUBSCRIBE_OK && std::holds_alternative<SubscribeContext>(*pending)) ||
+        (type == Type::FETCH_OK && std::holds_alternative<FetchRequestContext>(*pending)) ||
+        (type == Type::REQUEST_OK && std::holds_alternative<PublishContext>(*pending)))
+        return Followup{*id, Followup::InitialResponse, pending};
+    return Followup{*id, Followup::MismatchedResponse};
 }
 
-std::optional<RequestManager::Entry> RequestManager::findPending(uint64_t requestId) const
+std::optional<RequestManager::Update> RequestManager::beginUpdate(const SubscribeUpdate& update)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = pendingById_.find(requestId);
-    if (it == pendingById_.end()) {
+    auto it = bindingsById_.find(update.subscriptionRequestId);
+    if (it == bindingsById_.end())
         return std::nullopt;
+    auto& binding = it->second;
+    if (!binding.pendingUpdate)
+        return Update{binding.streamId, nextId_};
+
+    auto& next = *binding.pendingUpdate;
+    if (update.forward)
+        next.forward = update.forward;
+    if (update.subscriberPriority)
+        next.subscriberPriority = update.subscriberPriority;
+    if (update.newGroup > next.newGroup)
+        next.newGroup = update.newGroup;
+    return Update{binding.streamId, std::nullopt};
+}
+
+void RequestManager::markUpdateSent(uint64_t id)
+{
+    auto it = bindingsById_.find(id);
+    if (it == bindingsById_.end() || it->second.pendingUpdate)
+        return;
+    allocateId();
+    it->second.pendingUpdate = std::make_unique<SubscribeUpdate>();
+    it->second.pendingUpdate->subscriptionRequestId = id;
+}
+
+std::optional<SubscribeUpdate> RequestManager::acceptUpdateResponse(uint64_t id)
+{
+    auto it = bindingsById_.find(id);
+    if (it == bindingsById_.end() || !it->second.pendingUpdate)
+        return std::nullopt;
+    auto next = std::move(it->second.pendingUpdate);
+    if (!next->forward && !next->newGroup && !next->subscriberPriority)
+        return std::nullopt;
+    return std::move(*next);
+}
+
+std::optional<StreamId> RequestManager::streamForGoAway(uint64_t id) const
+{
+    auto it = bindingsById_.find(id);
+    if (it == bindingsById_.end() || it->second.sentGoAway)
+        return std::nullopt;
+    return it->second.streamId;
+}
+
+void RequestManager::markGoAwaySent(uint64_t id)
+{
+    if (auto it = bindingsById_.find(id); it != bindingsById_.end())
+        it->second.sentGoAway = true;
+}
+
+void RequestManager::markForReissue(uint64_t id)
+{
+    if (auto it = bindingsById_.find(id); it != bindingsById_.end())
+        it->second.reissueOnClose = true;
+}
+
+std::optional<RequestManager::EndedRequest> RequestManager::cancelPending(uint64_t id)
+{
+    // A timer may fire after acceptance. Never detach an active stream in that case.
+    if (!findPending(id))
+        return std::nullopt;
+    return cancelRequest(id);
+}
+
+RequestManager::EndedRequest RequestManager::cancelRequest(uint64_t id)
+{
+    EndedRequest result{id, 0, std::nullopt, false};
+    if (auto it = pendingById_.find(id); it != pendingById_.end())
+        result.pending = extractPending(it);
+    auto node = bindingsById_.extract(id);
+    if (!node.empty()) {
+        result.streamId = node.mapped().streamId;
+        requestIdByStream_.erase(result.streamId);
     }
-    return it->second;
+    return result;
 }
 
-std::optional<RequestManager::Entry> RequestManager::findPending(const RequestKey& key) const
+std::optional<RequestManager::EndedRequest> RequestManager::endRequest(StreamId stream)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto id = requestIdByKey_.find(key);
-    if (id == requestIdByKey_.end())
+    const auto id = requestId(stream);
+    if (!id)
         return std::nullopt;
-    return pendingById_.at(id->second);
+    const auto& binding = bindingsById_.at(*id);
+    const bool reissue = binding.reissueOnClose && !binding.sentGoAway;
+    auto result = cancelRequest(*id);
+    result.reissue = reissue;
+    return result;
 }
 
-bool RequestManager::contains(const RequestKey& dedupKey) const
+std::vector<RequestManager::SubscribeContext> RequestManager::clear()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return requestIdByKey_.find(dedupKey) != requestIdByKey_.end() || deferredByKey_.find(dedupKey) != deferredByKey_.end();
+    std::vector<SubscribeContext> subscriptions;
+    for (auto& [id, context] : pendingById_) {
+        if (auto* sub = std::get_if<SubscribeContext>(&context))
+            subscriptions.push_back(std::move(*sub));
+    }
+    pendingById_.clear();
+    pendingSubscribes_.clear();
+    pendingPublishes_.clear();
+    requestIdByStream_.clear();
+    bindingsById_.clear();
+    peerIdRanges_.clear();
+    return subscriptions;
 }
 
-size_t RequestManager::size() const
+uint64_t RequestManager::allocateId()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return pendingById_.size() + deferredByKey_.size();
+    const auto id = nextId_;
+    nextId_ += 2;
+    return id;
 }
 
-RequestManager::Entry RequestManager::extractPending(PendingMap::iterator it)
+RequestManager::RequestContext RequestManager::extractPending(PendingMap::iterator it)
 {
-    Entry entry = std::move(it->second);
-    if (entry.dedupKey)
-        requestIdByKey_.erase(*entry.dedupKey);
+    auto context = std::move(it->second);
     pendingById_.erase(it);
-    return entry;
-}
-
-RequestManager::AddResult RequestManager::addPendingImpl(uint64_t requestId, std::optional<RequestKey> dedupKey, RequestContext context)
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (pendingById_.find(requestId) != pendingById_.end()) {
-        return AddResult::DuplicateRequestId;
-    }
-    if (dedupKey && (requestIdByKey_.find(*dedupKey) != requestIdByKey_.end() || deferredByKey_.find(*dedupKey) != deferredByKey_.end())) {
-        return AddResult::DuplicateKey;
-    }
-
-    if (dedupKey) {
-        requestIdByKey_.emplace(*dedupKey, requestId);
-    }
-    pendingById_.emplace(requestId, Entry{requestId, std::move(dedupKey), std::move(context)});
-    return AddResult::Added;
+    if (auto* sub = std::get_if<SubscribeContext>(&context))
+        pendingSubscribes_.erase(sub->subscribe.fullTrackName);
+    else if (auto* pub = std::get_if<PublishContext>(&context))
+        pendingPublishes_.erase(pub->publish.fullTrackName);
+    return context;
 }

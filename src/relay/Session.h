@@ -106,7 +106,6 @@ public:
         std::optional<PublishDone> publishDone;
         bool draining = false;
     };
-    using RequestKey = RequestManager::RequestKey;
     using RequestScheduler = std::function<bool(std::chrono::milliseconds, std::function<void()>)>;
     using RequestExecutor = std::function<bool(std::function<void()>)>;
 
@@ -161,12 +160,6 @@ public:
     void sendGoAway(const GoAway& goAway);
     bool sendRequestGoAway(uint64_t requestId, const GoAway& goAway);
 
-    RequestKey makeTrackRequestKey(const FullTrackName& fullTrackName);
-    RequestKey makeUserTrackRequestKey(const FullTrackName& fullTrackName);
-    bool hasManagedRequest(const RequestKey& key) const
-    {
-        return requests_.contains(key);
-    }
     void onRequestError(const RequestError& error);
     virtual void sendRequestError(const RequestError& error);
     bool scheduleOnReactor(std::chrono::milliseconds delay, std::function<void(Session&)> callback);
@@ -335,28 +328,27 @@ private:
                                 const TrackOptions& options,
                                 const RejectRequest& reject);
     void handleFollowup(StreamId stream, const moq::Message& message);
-    void handleResponse(uint64_t id, const moq::Message& message);
+    void handleResponse(uint64_t id, const moq::Message& message, const RequestManager::RequestContext& pending);
     void handlePublisherState(uint64_t id, const moq::Parameters& parameters, bool updateAccepted);
     bool readTrackOptions(moq::Type type, const moq::Parameters& parameters, TrackOptions& options, const RejectRequest& reject);
     bool checkTokens(const moq::Parameters& parameters, const RejectRequest& reject);
 
     void handleSetup(StreamId stream, const moq::Setup& setup);
     void handleGoAway(StreamId stream, const moq::GoAway& goAway);
-    void handleRequestGoAway(uint64_t id, const moq::GoAway& goAway);
+    void handleRequestGoAway(uint64_t id, const moq::GoAway& goAway, std::optional<RequestManager::RequestContext> pending = std::nullopt);
 
-    RequestKey makeFetchRequestKey(uint64_t requestId) const;
     bool admitResource(std::optional<uint64_t> requestId = std::nullopt);
     bool acceptPeerRequest(uint64_t requestId);
-    bool openRequest(uint64_t id, const moq::Message& message);
+    bool openRequest(uint64_t id, const moq::Message& message, std::chrono::milliseconds timeout);
     bool bindRequest(uint64_t id, StreamId stream, bool withProperties = true);
     bool sendMessage(StreamId stream, const moq::Message& message, bool fin);
     bool reply(uint64_t requestId, const moq::Message& message, bool fin = false);
 
+    void handleRequestError(const RequestError& error, const RequestManager::RequestContext& pending);
     bool scheduleRequestTimeout(uint64_t requestId, std::chrono::milliseconds timeout);
     void onRequestTimeout(uint64_t requestId);
-    std::optional<RequestManager::Entry> cancelPendingRequest(uint64_t id);
     void abortRequest(uint64_t id);
-    void endRequest(StreamId stream);
+    void endRequest(StreamId stream, bool openFailed = false);
 
     void registerNamespaceSubscription(const SubscribeNamespace& subscribeNamespace);
     bool overlapsNamespace(const TrackNamespace& prefix, bool discovery, uint64_t id) const;

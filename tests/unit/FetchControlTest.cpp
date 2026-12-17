@@ -191,24 +191,24 @@ TEST(FetchControlTest, PublisherLargestLocationIsMonotonic)
 
 TEST(FetchControlTest, SupportsMultipleRangesWithSessionLocalRequestIds)
 {
-    RequestManager firstSessionRequests;
-    RequestManager secondSessionRequests;
-    const Fetch firstFetch = makeFetch(2, 10);
-    const Fetch secondFetch = makeFetch(4, 20);
+    RequestManager firstSessionRequests(2);
+    RequestManager secondSessionRequests(2);
+    const auto firstId = firstSessionRequests.beginRequest(RequestManager::FetchRequestContext{makeFetch(2, 10)});
+    const auto secondId = firstSessionRequests.beginRequest(RequestManager::FetchRequestContext{makeFetch(4, 20)});
+    const auto otherId = secondSessionRequests.beginRequest(RequestManager::FetchRequestContext{makeFetch(2, 10)});
+    ASSERT_EQ(2u, firstId);
+    ASSERT_EQ(4u, secondId);
+    ASSERT_EQ(firstId, otherId);
 
-    EXPECT_TRUE(firstSessionRequests.addPending(2, RequestManager::FetchRequestContext{firstFetch}) == RequestManager::AddResult::Added);
-    EXPECT_TRUE(firstSessionRequests.addPending(4, RequestManager::FetchRequestContext{secondFetch}) == RequestManager::AddResult::Added);
-    EXPECT_TRUE(secondSessionRequests.addPending(2, RequestManager::FetchRequestContext{firstFetch}) == RequestManager::AddResult::Added);
-
-    const auto first = firstSessionRequests.takePending(2);
-    const auto second = firstSessionRequests.takePending(4);
-    const auto sameRequestIdInSecondSession = secondSessionRequests.takePending(2);
-    EXPECT_TRUE(first.has_value());
-    EXPECT_TRUE(second.has_value());
-    EXPECT_TRUE(sameRequestIdInSecondSession.has_value());
-    EXPECT_TRUE(std::get<RequestManager::FetchRequestContext>(first->context).fetch.range.startLocation.group == 10);
-    EXPECT_TRUE(std::get<RequestManager::FetchRequestContext>(second->context).fetch.range.startLocation.group == 20);
-    EXPECT_TRUE(std::get<RequestManager::FetchRequestContext>(sameRequestIdInSecondSession->context).fetch.range.startLocation.group == 10);
+    const auto first = firstSessionRequests.acceptResponse<RequestManager::FetchRequestContext>(firstId);
+    const auto second = firstSessionRequests.acceptResponse<RequestManager::FetchRequestContext>(secondId);
+    const auto other = secondSessionRequests.acceptResponse<RequestManager::FetchRequestContext>(otherId);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(other);
+    EXPECT_EQ(10u, first->fetch.range.startLocation.group);
+    EXPECT_EQ(20u, second->fetch.range.startLocation.group);
+    EXPECT_EQ(10u, other->fetch.range.startLocation.group);
 }
 
 TEST(FetchControlTest, FetcherFilterMatchesBothEndpoints)
