@@ -5,66 +5,105 @@
 #include <algorithm>
 #include <cstring>
 
-bool moq::ControlStream::accept(const Message& message)
+MoqControlStream::Result MoqControlStream::process(const uint8_t* data, size_t size, bool fin, bool setupOnly, const MoqMessageCallback& deliver)
 {
+    if (fin)
+        return Result::Closed;
+    Result result = Result::Ok;
+    const auto decoded = decoder_.process(data, size, false, [&](moq::Message&& message, size_t wireSize) {
+        if (setupOnly && setupReceived) {
+            result = Result::DataAfterSetup;
+            return false;
+        }
+        if (!accept(message)) {
+            result = Result::InvalidMessage;
+            return false;
+        }
+        return deliver(std::move(message), wireSize);
+    });
+    if (setupOnly && setupReceived && decoder_.pending())
+        return Result::DataAfterSetup;
+    return decoded == moq::MessageDecoder::Result::ProtocolViolation ? Result::InvalidFrame : result;
+}
+
+bool MoqControlStream::accept(const moq::Message& message)
+{
+    using moq::Type;
     if (!setupReceived) {
         setupReceived = message.type == Type::SETUP;
         if (setupReceived) {
-            for (const auto& option : std::get<Setup>(message.body).options) {
+            for (const auto& option : std::get<moq::Setup>(message.body).options) {
                 if (option.type == PARAM_KEY_BIDI_CHANNEL)
                     businessEnabled = std::get<uint64_t>(option.value) == BIDI_CHANNEL_VERSION;
             }
         }
         return setupReceived;
     }
-    if (message.type != Type::GOAWAY || goAwayReceived || !std::get<GoAway>(message.body).uri.empty())
+    if (message.type != Type::GOAWAY || goAwayReceived_ || !std::get<moq::GoAway>(message.body).uri.empty())
         return false;
-    goAwayReceived = true;
+    goAwayReceived_ = true;
     return true;
+}
+
+MoqRequestStream::Result MoqRequestStream::process(const uint8_t* data, size_t size, bool fin, const MoqMessageCallback& deliver)
+{
+    Result result = Result::Ok;
+    const auto decoded = decoder_.process(data, size, fin, [&](moq::Message&& message, size_t wireSize) {
+        if (!accept(message)) {
+            result = message.type == moq::Type::GOAWAY ? Result::InvalidGoAway : Result::InvalidMessage;
+            return false;
+        }
+        return deliver(std::move(message), wireSize);
+    });
+    if (decoded == moq::MessageDecoder::Result::ProtocolViolation)
+        return Result::InvalidFrame;
+    if (!fin || decoded == moq::MessageDecoder::Result::Stopped)
+        return result;
+    // FIN ends only the peer's direction. Keep the send side available for the response.
+    return !request_ || (peerPublishes() && !terminalReceived_) ? Result::ResetStream : Result::Ok;
 }
 
 bool MoqRequestStream::accept(const moq::Message& message)
 {
     using moq::Type;
     const auto type = message.type;
-    if (terminalReceived)
+    if (terminalReceived_)
         return false;
-    if (type == Type::GOAWAY && (request || locallyInitiated)) {
-        if (goAwayReceived || !std::get<moq::GoAway>(message.body).uri.empty())
+    if (type == Type::GOAWAY && (request_ || locallyInitiated)) {
+        if (goAwayReceived_ || !std::get<moq::GoAway>(message.body).uri.empty())
             return false;
-        goAwayReceived = true;
+        goAwayReceived_ = true;
         return true;
     }
-    if (locallyInitiated && !request) {
+    if (locallyInitiated && !request_) {
         switch (type) {
             case Type::SUBSCRIBE_OK:
-                request = Type::SUBSCRIBE;
+                request_ = Type::SUBSCRIBE;
                 return true;
             case Type::FETCH_OK:
-                request = Type::FETCH;
+                request_ = Type::FETCH;
                 return true;
             case Type::REQUEST_OK:
-                request = Type::PUBLISH;
+                request_ = Type::PUBLISH;
                 return true;
             case Type::REQUEST_ERROR:
-                request = type;
-                terminalReceived = true;
+                request_ = type;
+                terminalReceived_ = true;
                 return true;
             default:
                 return false;
         }
     }
-    const bool peerPublishes = request == (locallyInitiated ? Type::SUBSCRIBE : Type::PUBLISH);
-    if (type == Type::PUBLISH_DONE && peerPublishes) {
-        terminalReceived = true;
+    if (type == Type::PUBLISH_DONE && peerPublishes()) {
+        terminalReceived_ = true;
         return true;
     }
-    if (request) {
+    if (request_) {
         if (type == Type::REQUEST_UPDATE)
-            return *request != Type::TRACK_STATUS && !(locallyInitiated && *request == Type::FETCH);
+            return *request_ != Type::TRACK_STATUS && !(locallyInitiated && *request_ == Type::FETCH);
         if (type == Type::REQUEST_OK || type == Type::REQUEST_ERROR)
-            return peerPublishes || (locallyInitiated && *request == Type::FETCH);
-        return peerPublishes && type == Type::PUBLISH_STATE_NOTIFY;
+            return peerPublishes() || (locallyInitiated && *request_ == Type::FETCH);
+        return peerPublishes() && type == Type::PUBLISH_STATE_NOTIFY;
     }
     switch (type) {
         case Type::SUBSCRIBE:
@@ -74,7 +113,7 @@ bool MoqRequestStream::accept(const moq::Message& message)
         case Type::PUBLISH_NAMESPACE:
         case Type::SUBSCRIBE_NAMESPACE:
         case Type::SUBSCRIBE_TRACKS:
-            request = type;
+            request_ = type;
             return true;
         default:
             return false;

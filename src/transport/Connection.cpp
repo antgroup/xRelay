@@ -32,7 +32,7 @@ struct Connection::NativeIngress
     std::unordered_map<StreamId, Prefix> unidirectional;
     std::unordered_map<StreamId, MoqRequestStream> requests;
     std::optional<StreamId> controlId;
-    moq::ControlStream control;
+    MoqControlStream control;
 };
 
 namespace {
@@ -331,8 +331,7 @@ bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size,
         return ingressViolation(id, before, "unexpected_stream", 1000);
     auto& state = *ingress_;
     auto& control = state.control;
-    using Result = moq::MessageDecoder::Result;
-    auto deliver = [&](moq::Message&& message, size_t wireSize) {
+    const MoqMessageCallback deliver = [this, id](moq::Message&& message, size_t wireSize) {
         ingressObserver_->onMoqMessage(id, std::move(message), wireSize);
         return ingressAccepted_ && !ingressDead_;
     };
@@ -345,7 +344,7 @@ bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size,
         auto& request = it->second;
         // Biz v3 keeps QUIC varints. Its OPEN prefix is 0x40 0x60, which cannot
         // start a draft-22 request. Do not consume the prefix in the Biz parser.
-        if (!request.locallyInitiated && !request.request && !request.business && control.businessEnabled) {
+        if (control.businessEnabled && request.canStartBiz()) {
             if (request.pendingBizPrefix) {
                 if (!size && !fin)
                     return true;
@@ -367,37 +366,21 @@ bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size,
             ingressObserver_->onStreamData(id_, id, bytes, size, fin, false);
             return ingressAccepted_;
         }
-        auto result = request.decoder.process(bytes, size, fin, [&](moq::Message&& message, size_t wireSize) {
-            if (!request.accept(message)) {
-                ingressViolation(id, false, "invalid_request_message",
-                                 message.type == moq::Type::GOAWAY && transType() != QuicConnTypeWebSocket ?
-                                     static_cast<uint16_t>(ErrorCode::PROTOCOL_VIOLATION) :
-                                     1000);
-                return false;
-            }
-            return deliver(std::move(message), wireSize);
-        });
-        if (result == Result::ProtocolViolation)
+        using Result = MoqRequestStream::Result;
+        const auto result = request.process(bytes, size, fin, deliver);
+        if (result == Result::InvalidFrame)
             return ingressViolation(id, false, "invalid_request_frame", 1000);
-        // FIN ends only the peer's direction. Keep the send side available for the response.
-        const bool incomplete = !request.request || (request.request == (request.locallyInitiated ? moq::Type::SUBSCRIBE : moq::Type::PUBLISH) &&
-                                                     !request.terminalReceived);
-        if (fin && incomplete && result != Result::Stopped)
+        if (result == Result::InvalidMessage || result == Result::InvalidGoAway)
+            return ingressViolation(id, false, "invalid_request_message",
+                                    result == Result::InvalidGoAway && transType() != QuicConnTypeWebSocket ?
+                                        static_cast<uint16_t>(ErrorCode::PROTOCOL_VIOLATION) :
+                                        1000);
+        if (result == Result::ResetStream)
             closeStream(id);
         return ingressAccepted_;
     }
 
-    auto onControl = [&](moq::Message&& message, size_t wireSize) {
-        if (transType() == QuicConnTypeWebSocket && before && control.setupReceived) {
-            ingressViolation(id, true, "websocket_before_setup", 4001);
-            return false;
-        }
-        if (!control.accept(message)) {
-            ingressViolation(id, before, "invalid_control_message", 1000);
-            return false;
-        }
-        return deliver(std::move(message), wireSize);
-    };
+    const bool setupOnly = transType() == QuicConnTypeWebSocket && before;
     if (state.controlId != id) {
         auto it = state.unidirectional.find(id);
         if (it == state.unidirectional.end())
@@ -428,16 +411,18 @@ bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size,
             return ingressViolation(id, before, "duplicate_control_stream", 1000);
         state.controlId = id;
         // SETUP has no separate stream header. Replay the exact vi64 prefix once.
-        control.decoder.process(prefix.bytes.data(), prefix.size, false, onControl);
+        control.process(prefix.bytes.data(), prefix.size, false, setupOnly, deliver);
         state.unidirectional.erase(it);
     }
-    if (fin)
+    using Result = MoqControlStream::Result;
+    const auto result = control.process(bytes, size, fin, setupOnly, deliver);
+    if (result == Result::Closed)
         return ingressViolation(id, before, "control_stream_closed", 1000);
-    const bool establishing = transType() == QuicConnTypeWebSocket && before && !control.setupReceived;
-    auto result = control.decoder.process(bytes, size, false, onControl);
-    if (establishing && control.setupReceived && control.decoder.pending())
+    if (result == Result::DataAfterSetup)
         return ingressViolation(id, true, "websocket_before_setup", 4001);
-    return result == Result::ProtocolViolation ? ingressViolation(id, before, "invalid_control_frame", 1000) : ingressAccepted_;
+    if (result == Result::InvalidMessage)
+        return ingressViolation(id, before, "invalid_control_message", 1000);
+    return result == Result::InvalidFrame ? ingressViolation(id, before, "invalid_control_frame", 1000) : ingressAccepted_;
 }
 
 bool Connection::ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)

@@ -470,6 +470,22 @@ protected:
         receive(session, stream, bytes, n, false, false);
     }
 
+    MoqRequestStream::Result processRequestMessage(MoqRequestStream& stream, const moq::Message& message)
+    {
+        uint8_t bytes[256];
+        const auto n = moq::encodeMessage(bytes, sizeof(bytes), message);
+        EXPECT_GT(n, 0u);
+        size_t delivered = 0;
+        const auto result = stream.process(bytes, n, false, [&](moq::Message&& decoded, size_t wireSize) {
+            EXPECT_EQ(decoded.type, message.type);
+            EXPECT_EQ(wireSize, n);
+            ++delivered;
+            return true;
+        });
+        EXPECT_EQ(delivered, result == MoqRequestStream::Result::Ok ? 1u : 0u);
+        return result;
+    }
+
     void updateRequest(const std::shared_ptr<Session>& session, StreamId stream, uint64_t id, moq::Parameters parameters)
     {
         uint8_t bytes[256];
@@ -2036,7 +2052,7 @@ TEST_F(StandaloneRelayTest, FetchPriorityUpdateUsesBoundStreamAndCoalescesUntilA
     const moq::Message ok{T::FETCH_OK, moq::FetchOk{0, {1, 9}, {}}};
     MoqRequestStream parser;
     parser.locallyInitiated = true;
-    ASSERT_TRUE(parser.accept(ok));
+    ASSERT_EQ(processRequestMessage(parser, ok), MoqRequestStream::Result::Ok);
     other->onMoqMessage(stream, ok);
     service_.writes.clear();
     updateRequest(subscriber, 106, 8, {{P::SUBSCRIBER_PRIORITY, uint64_t{0}}});
@@ -2052,7 +2068,7 @@ TEST_F(StandaloneRelayTest, FetchPriorityUpdateUsesBoundStreamAndCoalescesUntilA
     auto updates = outgoingSignals(other);
     ASSERT_EQ(1u, updates.size());
     const moq::Message ack{T::REQUEST_OK, moq::RequestOk{}};
-    ASSERT_TRUE(parser.accept(ack));
+    ASSERT_EQ(processRequestMessage(parser, ack), MoqRequestStream::Result::Ok);
     other->onMoqMessage(stream, ack);
     updates = outgoingSignals(other);
     ASSERT_EQ(2u, updates.size());
@@ -2180,19 +2196,47 @@ TEST_F(StandaloneRelayTest, FetchUsesLocalPublisherAndDisconnectClearsIt)
     EXPECT_TRUE(track->fetchers_.empty());
 }
 
+TEST(MoqRequestStreamTest, DistinguishesTruncatedFrameFromMissingResponseAtFin)
+{
+    using Result = MoqRequestStream::Result;
+    uint8_t bytes[64];
+    const auto n = moq::encodeMessage(bytes, sizeof(bytes), {moq::Type::GOAWAY, moq::GoAway{"", 50}});
+    ASSERT_GT(n, 1u);
+    size_t delivered = 0;
+    const auto deliver = [&](moq::Message&& message, size_t wireSize) {
+        EXPECT_EQ(message.type, moq::Type::GOAWAY);
+        EXPECT_EQ(wireSize, n);
+        ++delivered;
+        return true;
+    };
+
+    MoqRequestStream truncated;
+    truncated.locallyInitiated = true;
+    EXPECT_EQ(truncated.process(bytes, n - 1, true, deliver), Result::InvalidFrame);
+    EXPECT_EQ(delivered, 0u);
+
+    MoqRequestStream stream;
+    stream.locallyInitiated = true;
+    EXPECT_EQ(stream.process(bytes, 1, false, deliver), Result::Ok);
+    EXPECT_EQ(delivered, 0u);
+    EXPECT_EQ(stream.process(bytes + 1, n - 1, true, deliver), Result::ResetStream);
+    EXPECT_EQ(delivered, 1u);
+}
+
 TEST_F(StandaloneRelayTest, RequestGoAwayAcceptsOnlyOneClientHintPerStream)
 {
     const moq::Message hint{moq::Type::GOAWAY, moq::GoAway{"", 50}};
     MoqRequestStream local;
     local.locallyInitiated = true;
-    EXPECT_TRUE(local.accept(hint));
-    EXPECT_FALSE(local.accept(hint));
+    using Result = MoqRequestStream::Result;
+    EXPECT_EQ(processRequestMessage(local, hint), Result::Ok);
+    EXPECT_EQ(processRequestMessage(local, hint), Result::InvalidGoAway);
     MoqRequestStream remote;
-    EXPECT_FALSE(remote.accept(hint));
-    ASSERT_TRUE(remote.accept({moq::Type::SUBSCRIBE, moq::TrackRequest{}}));
-    EXPECT_FALSE(remote.accept({moq::Type::GOAWAY, moq::GoAway{"moqt://other.example", 0}}));
-    EXPECT_TRUE(remote.accept(hint));
-    EXPECT_FALSE(remote.accept(hint));
+    EXPECT_EQ(processRequestMessage(remote, hint), Result::InvalidGoAway);
+    ASSERT_EQ(processRequestMessage(remote, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {}}}), Result::Ok);
+    EXPECT_EQ(processRequestMessage(remote, {moq::Type::GOAWAY, moq::GoAway{"moqt://other.example", 0}}), Result::InvalidGoAway);
+    EXPECT_EQ(processRequestMessage(remote, hint), Result::Ok);
+    EXPECT_EQ(processRequestMessage(remote, hint), Result::InvalidGoAway);
 }
 
 TEST_F(StandaloneRelayTest, RequestGoAwayResetsOnlyItsLiveStream)

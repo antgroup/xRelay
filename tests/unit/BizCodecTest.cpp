@@ -75,10 +75,18 @@ TEST(BizCodecTest, SetupBidiCapabilityRoundTrips)
         const auto length = moq::encodeMessage(encoded.data(), encoded.size(), {moq::Type::SETUP, setup});
         ASSERT_GT(length, 0u);
 
-        moq::ControlStream stream;
-        const auto result =
-            stream.decoder.process(encoded.data(), length, false, [&](moq::Message&& message, size_t) { return stream.accept(message); });
-        EXPECT_EQ(result, moq::MessageDecoder::Result::NeedInput);
+        MoqControlStream stream;
+        size_t delivered = 0;
+        const auto deliver = [&](moq::Message&& message, size_t wireSize) {
+            EXPECT_EQ(message.type, moq::Type::SETUP);
+            EXPECT_EQ(wireSize, length);
+            ++delivered;
+            return true;
+        };
+        EXPECT_EQ(stream.process(encoded.data(), 1, false, true, deliver), MoqControlStream::Result::Ok);
+        EXPECT_EQ(delivered, 0u);
+        EXPECT_EQ(stream.process(encoded.data() + 1, length - 1, false, true, deliver), MoqControlStream::Result::Ok);
+        EXPECT_EQ(delivered, 1u);
         EXPECT_TRUE(stream.setupReceived);
         EXPECT_EQ(stream.businessEnabled, version == BIDI_CHANNEL_VERSION);
     }

@@ -4,32 +4,55 @@
 #include "protocol/MediaCallback.h"
 #include "protocol/MoqCode.h"
 #include "protocol/MoqCodec.h"
+#include <functional>
 #include <optional>
 #include <variant>
 
+using MoqMessageCallback = std::function<bool(moq::Message&&, size_t)>;
+
 // Each peer owns a unidirectional control stream. The SETUP type is also
 // the stream discriminator, so it is included in the first decoded frame.
-namespace moq {
-class ControlStream {
+class MoqControlStream {
 public:
-    MessageDecoder decoder;
+    enum class Result { Ok, Closed, InvalidFrame, InvalidMessage, DataAfterSetup };
+
+    Result process(const uint8_t* data, size_t size, bool fin, bool setupOnly, const MoqMessageCallback& deliver);
+
     bool setupReceived = false;
     bool businessEnabled = false;
-    bool goAwayReceived = false;
-    bool accept(const Message& message);
+
+private:
+    bool accept(const moq::Message& message);
+
+    moq::MessageDecoder decoder_;
+    bool goAwayReceived_ = false;
 };
-}  // namespace moq
 
 class MoqRequestStream {
 public:
-    moq::MessageDecoder decoder;
-    std::optional<moq::Type> request;
-    bool goAwayReceived = false;
+    enum class Result { Ok, ResetStream, InvalidFrame, InvalidMessage, InvalidGoAway };
+
+    Result process(const uint8_t* data, size_t size, bool fin, const MoqMessageCallback& deliver);
+    bool canStartBiz() const
+    {
+        return !locallyInitiated && !request_ && !business;
+    }
+
     bool locallyInitiated = false;
     bool business = false;
     bool pendingBizPrefix = false;
-    bool terminalReceived = false;
+
+private:
     bool accept(const moq::Message& message);
+    bool peerPublishes() const
+    {
+        return request_ == (locallyInitiated ? moq::Type::SUBSCRIBE : moq::Type::PUBLISH);
+    }
+
+    moq::MessageDecoder decoder_;
+    std::optional<moq::Type> request_;
+    bool goAwayReceived_ = false;
+    bool terminalReceived_ = false;
 };
 
 #define MEDIA_BUFFER_NAX_LEN (1024 * 64)

@@ -29,8 +29,11 @@ On Linux the UDP intake in `io/UdpServer` reads up to 32 packets per `recvmmsg` 
 a peer changes its UDP address. All engines of one service instance share the
 TLS ticket key generated at startup.
 
-`Connection` parses draft-22 control and request messages, subgroup and FETCH
-streams, and object datagrams on the transport owner. `TransportImpl` queues
+On the transport owner, `Connection` routes stream bytes to
+`MoqControlStream::process`, `MoqRequestStream::process` or `MoqMediaStream::process`.
+Control and request streams each use a `MessageDecoder` and check message order.
+Media streams use `SubgroupDecoder` or `FetchDecoder`. `Connection` decodes object
+datagrams directly. `TransportImpl` queues
 each decoded message with its stream ID and copies borrowed payloads. The
 queue charges each event against its budget.
 
