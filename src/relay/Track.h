@@ -99,12 +99,14 @@ struct SubscribeExtInfo
 {
     bool viaNamespace = false;
     uint64_t seqTimestamp = 0;
+    std::optional<TrackAlias> downstreamAlias;
 };
 
 struct TrackSubscriber
 {
     Session* session = nullptr;
     uint64_t requestId = 0;
+    std::optional<TrackAlias> downstreamAlias;
     moq::Filters rangeFilters;
     GroupOrder groupOrder = GroupOrder::Default;
     moq::DeliveryTimeouts timeouts;

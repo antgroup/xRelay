@@ -202,15 +202,15 @@ void Relay::onPublishOk(Session* session, const Publish& publish, const PublishO
     subscribe.endGroup = publishOk.endGroup.value_or(0);
     subscribe.tiid = relay::hash6(subscribe.fullTrackName.describe());
 
-    if (!namespaceTree_.addTrackSubscriber(subscribe, session, SubscribeExtInfo{true, publisherSeqTimestamp})) {
+    if (!namespaceTree_.addTrackSubscriber(subscribe, session, SubscribeExtInfo{true, publisherSeqTimestamp, publish.trackAlias})) {
         MOQ_LOG_WARN("[Relay][onPublishOk] add namespace track subscriber failed, ftn:{}, requestId:{}, publisherSeqTimestamp:{}, session:{}",
                      subscribe.fullTrackName.describe(), subscribe.requestId, publisherSeqTimestamp, session->logPrefix_);
         PublishDone publishDone;
         publishDone.requestId = subscribe.requestId;
         publishDone.statusCode = PublishDoneStatusCode::TRACK_ENDED;
         publishDone.reasonPhrase = "publisher changed before subscriber bind";
-        session->sendPublishDone(subscribe.fullTrackName, publish.trackAlias, publishDone);
-        session->clearSubscription(subscribe.fullTrackName.describe(), subscribe.requestId);
+        session->sendPublishDone(subscribe.fullTrackName, publishDone);
+        session->clearSubscription(subscribe.requestId);
         namespaceTree_.publishExistingTracks(fullTrackName.trackNamespace, session);
         return;
     }
@@ -551,7 +551,7 @@ void Relay::onSessionClosing(Session* session)
         return;
     }
     std::map<uint64_t, PubSubInfo>& pub = session->pubTracks();
-    std::map<uint64_t, PubSubInfo>& sub = session->subTracks();
+    const auto& sub = session->subTracks();
     const auto& fetch = session->fetchContexts();
     std::map<uint64_t, PubSubInfo>& namespacePub = session->pubNamespaces();
     std::map<uint64_t, PubSubInfo>& namespaceSub = session->subNamespaces();

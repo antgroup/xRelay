@@ -1339,7 +1339,13 @@ TEST_F(StandaloneRelayTest, RendezvousAcceptsLatePublisherAndIgnoresStaleTimer)
     };
     nativeRequest(waiting, 8, {moq::Type::SUBSCRIBE, moq::TrackRequest{0, name_, {{moq::ParameterType::RENDEZVOUS_TIMEOUT, uint64_t{60000}}}}});
     ASSERT_TRUE(expire);
+    auto track = relay_->namespaceTree_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(1u, track->subscribers_.size());
+    EXPECT_FALSE(track->subscribers_.front().downstreamAlias);
     publish(publisher);
+    ASSERT_TRUE(track->subscribers_.front().downstreamAlias);
+    EXPECT_EQ(track->subscribers_.front().downstreamAlias, waiting->subTracks().at(0).downstreamAlias);
     expire();
     const auto replies = outgoingSignals(waiting);
     ASSERT_EQ(1u, replies.size());
@@ -1845,6 +1851,50 @@ TEST_F(StandaloneRelayTest, NamespaceSubscriberReceivesLaterLocalPublisher)
     EXPECT_TRUE(track->subscribers_[0].viaNamespace);
 }
 
+TEST_F(StandaloneRelayTest, DatagramUsesEachSubscribersAdvertisedAlias)
+{
+    auto publisher = connect();
+    auto direct = connect();
+    auto viaNamespace = connect();
+    viaNamespace->nextTrackAlias_ = 17;
+    SubscribeNamespace ns{};
+    ns.requestId = 6;
+    ns.trackNamespacePrefix = name_.trackNamespace;
+    viaNamespace->onSubscribeNamespace(ns);
+    service_.writes.clear();
+    publish(publisher);
+    const auto offers = outgoingSignals(viaNamespace);
+    ASSERT_EQ(1u, offers.size());
+    const auto& offer = std::get<moq::Publish>(offers.front().content);
+    PublishOk ok{};
+    ok.requestId = offer.requestId;
+    ok.forward = true;
+    viaNamespace->onPublishOk(ok);
+    subscribeTrack(direct, subscription());
+    const auto replies = outgoingSignals(direct);
+    ASSERT_EQ(1u, replies.size());
+    const auto alias = std::get<moq::SubscribeOk>(replies.front().content).alias;
+    ASSERT_EQ(0u, alias.value);
+    ASSERT_EQ(17u, offer.alias.value);
+
+    DatagramObjectHeader header{};
+    header.trackAlias = TrackAlias(3);
+    header.length = 1;
+    const uint8_t payload = 42;
+    auto track = relay_->namespaceTree_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->onDatagram(header, &payload, 1);
+    const auto checkAlias = [&](size_t index, TrackAlias expected) {
+        const auto& bytes = connections_.at(index)->lastDatagram;
+        ASSERT_FALSE(bytes.empty());
+        DatagramObjectHeader actual;
+        ASSERT_GT(moq::decodeDatagram(bytes.data(), bytes.size(), actual), 0u);
+        EXPECT_EQ(expected, actual.trackAlias);
+    };
+    checkAlias(1, alias);
+    checkAlias(2, offer.alias);
+}
+
 TEST_F(StandaloneRelayTest, LateNamespacePublishOkPreservesExplicitSubscription)
 {
     auto subscriber = connect();
@@ -1856,14 +1906,18 @@ TEST_F(StandaloneRelayTest, LateNamespacePublishOkPreservesExplicitSubscription)
     publish(publisher);
     const auto pending = subscriber->requests_.nextId_ - 2;
     subscribeTrack(subscriber, subscription());
-    const auto alias = subscriber->trackChannels_.at(name_.describe()).downstreamAlias;
+    const auto alias = subscriber->subTracks().at(subscription().requestId).downstreamAlias;
+    ASSERT_TRUE(alias);
+    ASSERT_EQ(*alias, std::get<RequestManager::PublishContext>(subscriber->requests_.findPending(pending)->context).publish.trackAlias);
     service_.writes.clear();
     PublishOk ok{};
     ok.requestId = pending;
     subscriber->onPublishOk(ok);
-    const auto& channel = subscriber->trackChannels_.at(name_.describe());
-    EXPECT_EQ(channel.requestId, subscription().requestId);
-    EXPECT_EQ(channel.downstreamAlias, alias);
+    EXPECT_EQ(subscriber->subTracks().at(subscription().requestId).downstreamAlias, alias);
+    auto track = relay_->namespaceTree_.findTrack(name_);
+    ASSERT_TRUE(track);
+    ASSERT_EQ(1u, track->subscribers_.size());
+    EXPECT_EQ(track->subscribers_.front().downstreamAlias, alias);
     EXPECT_EQ(subscriber->subTracks().count(pending), 0u);
     const auto signals = outgoingSignals(subscriber);
     ASSERT_EQ(signals.size(), 1u);
@@ -1925,8 +1979,6 @@ TEST_F(StandaloneRelayTest, PublisherReplacementEndsBothSubscriptionKindsAndAllo
     EXPECT_TRUE(track->subscribers_.empty());
     EXPECT_TRUE(directSubscriber->subTracks().empty());
     EXPECT_TRUE(namespaceSubscriber->subTracks().empty());
-    EXPECT_TRUE(directSubscriber->trackChannels_.empty());
-    EXPECT_TRUE(namespaceSubscriber->trackChannels_.empty());
     EXPECT_EQ(1u, namespaceSubscriber->subNamespaces().size());
 
     service_.writes.clear();
@@ -2962,9 +3014,10 @@ TEST_F(StandaloneRelayTest, DirectDatachannelFragmentsAreForwardedWithoutInspect
     auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
-    auto& channel = subscriber->trackChannels_.at(name_.describe());
+    const auto alias = track->subscribers_.at(0).downstreamAlias;
+    ASSERT_TRUE(alias);
     auto& outgoing = connections_.back()->subgroups_;
-    const SubgroupKey key{channel.downstreamAlias.value, 1, 0};
+    const SubgroupKey key{alias->value, 1, 0};
     outgoing[key] = 5;
     connections_.back()->responseStream_.subgroupKey_ = key;
     SubgroupHeader subgroup{};
@@ -3259,13 +3312,13 @@ TEST_F(StandaloneRelayTest, NativeCancellationOnlyDetachesItsRequest)
     subscriber->onStreamClose(subscriber->connId(), 8, {});
     EXPECT_TRUE(track->subscribers_.empty());
     EXPECT_TRUE(subscriber->hasConnection());
-    EXPECT_TRUE(subscriber->trackChannels_.empty());
+    EXPECT_TRUE(subscriber->subTracks().empty());
     nativeRequest(subscriber, 10, {moq::Type::SUBSCRIBE, moq::TrackRequest{2, name_, {}}});
     ASSERT_EQ(track->subscribers_.size(), 1u);
     publisher->onStreamClose(publisher->connId(), 8, {});
     EXPECT_TRUE(publisher->hasConnection());
     EXPECT_TRUE(publisher->pubByAlias_.empty());
-    EXPECT_TRUE(subscriber->trackChannels_.empty());
+    EXPECT_TRUE(subscriber->subTracks().empty());
     ASSERT_FALSE(service_.writes.empty());
     const auto& last = service_.writes.back();
     EXPECT_EQ(last.streamId, 10u);
@@ -3582,7 +3635,7 @@ TEST_F(StandaloneRelayTest, DatagramUsesApplicationAliasBeforeTheOwnerReceivesTh
     ASSERT_GT(headerLength, 0u);
     ASSERT_EQ(encoded.size(), headerLength + sizeof(payload));
     EXPECT_TRUE(std::equal(std::begin(payload), std::end(payload), encoded.begin() + headerLength));
-    EXPECT_EQ(subscriber->trackChannels_.at(name_.describe()).downstreamAlias.value, actual.trackAlias.value);
+    EXPECT_EQ(subscriber->subTracks().at(subscription().requestId).downstreamAlias, actual.trackAlias);
     EXPECT_EQ(sourceHeader.groupId, actual.groupId);
     EXPECT_EQ(sourceHeader.objectId, actual.objectId);
 
@@ -3727,9 +3780,10 @@ TEST_F(StandaloneRelayTest, PendingQueueOverflowClosesTruncatedMediaStream)
     auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->subscribers_.size());
-    auto& channel = subscriber->trackChannels_.at(name_.describe());
+    const auto alias = track->subscribers_.at(0).downstreamAlias;
+    ASSERT_TRUE(alias);
     auto& outgoing = connections_.back()->subgroups_;
-    const SubgroupKey key{channel.downstreamAlias.value, 1, 0};
+    const SubgroupKey key{alias->value, 1, 0};
     outgoing[key] = 5;
     connections_.back()->responseStream_.subgroupKey_ = key;
     auto& stream = connections_.back()->responseStream_;
@@ -3768,9 +3822,10 @@ TEST_F(StandaloneRelayTest, TerminalStatusQueueOverflowClosesUnfinishedStream)
     subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
-    auto& channel = subscriber->trackChannels_.at(name_.describe());
+    const auto alias = track->subscribers_.at(0).downstreamAlias;
+    ASSERT_TRUE(alias);
     auto& outgoing = connections_.back()->subgroups_;
-    const SubgroupKey key{channel.downstreamAlias.value, 1, 0};
+    const SubgroupKey key{alias->value, 1, 0};
     outgoing[key] = 5;
     connections_.back()->responseStream_.subgroupKey_ = key;
     auto& stream = connections_.back()->responseStream_;
@@ -3799,9 +3854,10 @@ TEST_F(StandaloneRelayTest, FailedEmptyFinClosesUnfinishedStreamExactlyOnce)
     subscribeTrack(subscriber, subscription());
     auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
-    auto& channel = subscriber->trackChannels_.at(name_.describe());
+    const auto alias = track->subscribers_.at(0).downstreamAlias;
+    ASSERT_TRUE(alias);
     auto& outgoing = connections_.back()->subgroups_;
-    const SubgroupKey key{channel.downstreamAlias.value, 1, 0};
+    const SubgroupKey key{alias->value, 1, 0};
     outgoing[key] = 5;
     connections_.back()->responseStream_.subgroupKey_ = key;
     connections_.back()->responseStream_.markClosedFromCallback();

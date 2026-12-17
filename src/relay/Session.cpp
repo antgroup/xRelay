@@ -112,7 +112,6 @@ Session::~Session()
 {
     MOQ_LOG_INFO("{}[~Session] deconstructor begin", logPrefix_);
     signalObserver_ = nullptr;
-    trackChannels_.clear();
     mediaStreams_.clear();
 
     // Connections are closed by the xquic onConnectionDestroy callback or an explicit session closeConnection call.
@@ -1230,9 +1229,16 @@ uint64_t Session::sendPublish(Publish publish)
         publish.forward = sub.forward;
         break;
     }
-    for (const auto& [id, sub] : subTracks_)
-        if (sub.passive && sub.fullTrackName == publish.fullTrackName)
+    const auto sourceSeqTimestamp = relay::extractSeqTimestamp(publish.params).value_or(relay::currentTimeMillis());
+    std::optional<TrackAlias> existingAlias;
+    for (const auto& [id, sub] : subTracks_) {
+        if (!(sub.fullTrackName == publish.fullTrackName))
+            continue;
+        if (sub.passive)
             return 0;
+        if (sub.seqTimestamp == sourceSeqTimestamp)
+            existingAlias = sub.downstreamAlias;
+    }
     auto skip = [&]() -> uint64_t {
         sendPublishSkipped(publish.fullTrackName);
         return 0;
@@ -1244,13 +1250,9 @@ uint64_t Session::sendPublish(Publish publish)
         MOQ_LOG_INFO("{}[sendPublish] duplicate pending publish, skip, ftn:{}", logPrefix_, publish.fullTrackName.describe());
         return 0;
     }
-    auto sourceSeqTimestampOpt = relay::extractSeqTimestamp(publish.params);
-    uint64_t sourceSeqTimestamp = sourceSeqTimestampOpt.value_or(relay::currentTimeMillis());
-    TrackAlias sourceAlias = publish.trackAlias;
-    TrackAlias assignedAlias = downstreamAlias(publish.fullTrackName, sourceSeqTimestamp);
-
+    const auto sourceAlias = publish.trackAlias;
     publish.requestId = requests_.allocateId();
-    publish.trackAlias = assignedAlias;
+    publish.trackAlias = existingAlias ? *existingAlias : TrackAlias(nextTrackAlias_++);
     publish.groupOrder = GroupOrder::OldestFirst;
     const uint64_t requestId = publish.requestId;
 
@@ -1292,24 +1294,25 @@ void Session::onPublishOk(const PublishOk& publishOk)
 
     const Publish& publish = context->publish;
     // A namespace offer may be acknowledged after an explicit SUBSCRIBE for the same track.
-    const bool explicitlySubscribed = std::any_of(subTracks_.begin(), subTracks_.end(), [&](const auto& entry) {
-        return entry.second.passive && entry.second.fullTrackName == publish.fullTrackName;
-    });
-    if (explicitlySubscribed ||
-        !bindAliasChannel(publish.fullTrackName, context->sourceAlias, publish.trackAlias, publishOk.requestId, context->seqTimestamp)) {
-        PublishDone done{};
-        done.requestId = publishOk.requestId;
-        done.statusCode = PublishDoneStatusCode::TRACK_ENDED;
-        done.reasonPhrase = explicitlySubscribed ? "track already subscribed" : "publisher changed before subscriber bind";
-        sendPublishDone(publish.fullTrackName, publish.trackAlias, done);
-        return;
+    auto existing =
+        std::find_if(subTracks_.begin(), subTracks_.end(), [&](const auto& entry) { return entry.second.fullTrackName == publish.fullTrackName; });
+    if (existing != subTracks_.end()) {
+        const auto& sub = existing->second;
+        if (sub.passive || sub.downstreamAlias != publish.trackAlias) {
+            PublishDone done{};
+            done.requestId = publishOk.requestId;
+            done.statusCode = PublishDoneStatusCode::TRACK_ENDED;
+            done.reasonPhrase = sub.passive ? "track already subscribed" : "publisher changed before subscriber bind";
+            sendPublishDone(publish.fullTrackName, done);
+            return;
+        }
+        // A reissued offer takes over the same alias without releasing its streams.
+        subTracks_.erase(existing);
     }
-    auto existingIt = subTracks_.find(publishOk.requestId);
-    if (existingIt != subTracks_.end()) {
-        MOQ_LOG_WARN("{}[onPublishOk] overwrite publish context, requestId:{} old ftn:{} new ftn:{}", logPrefix_, publishOk.requestId,
-                     existingIt->second.fullTrackName.describe(), publish.fullTrackName.describe());
-    }
-    subTracks_.insert_or_assign(publishOk.requestId, PubSubInfo{publish.fullTrackName, false, false, publish.filters});
+    TrackSubscription sub{publish.fullTrackName, false, publish.filters};
+    sub.downstreamAlias = publish.trackAlias;
+    sub.seqTimestamp = context->seqTimestamp;
+    subTracks_.insert_or_assign(publishOk.requestId, std::move(sub));
     if (signalObserver_) {
         signalObserver_->onPublishOk(this, publish, publishOk);
     }
@@ -1358,7 +1361,7 @@ void Session::onPublishDone(PublishDone publishDone)
     }
 }
 
-void Session::sendPublishDone(const FullTrackName& fullTrackName, const TrackAlias& alias, PublishDone publishDone)
+void Session::sendPublishDone(const FullTrackName& fullTrackName, PublishDone publishDone)
 {
     MOQ_LOG_INFO("{}[sendPublishDone] begin send publishDone, code:{}, ftn:{}", logPrefix_, static_cast<int>(publishDone.statusCode),
                  fullTrackName.describe());
@@ -1367,10 +1370,10 @@ void Session::sendPublishDone(const FullTrackName& fullTrackName, const TrackAli
         return;
     }
 
-    auto ait = trackChannels_.find(fullTrackName.describe());
     publishDone.streamCount = 0;
-    if (ait != trackChannels_.end() && ait->second.requestId == publishDone.requestId) {
-        auto count = transport_->subgroupCount(connId_, ait->second.downstreamAlias.value);
+    auto sub = subTracks_.find(publishDone.requestId);
+    if (sub != subTracks_.end() && sub->second.downstreamAlias) {
+        auto count = transport_->subgroupCount(connId_, sub->second.downstreamAlias->value);
         if (!count) {
             closeConnection("subgroup_count_unavailable");
             return;
@@ -1382,48 +1385,25 @@ void Session::sendPublishDone(const FullTrackName& fullTrackName, const TrackAli
     reply(publishDone.requestId, {moq::Type::PUBLISH_DONE, std::move(done)}, true);
 }
 
-TrackAlias Session::downstreamAlias(const FullTrackName& name, uint64_t seqTimestamp)
+std::optional<TrackAlias> Session::bindDownstreamAlias(uint64_t requestId, uint64_t seqTimestamp)
 {
-    auto channel = trackChannels_.find(name.describe());
-    if (channel != trackChannels_.end() && channel->second.seqTimestamp == seqTimestamp)
-        return channel->second.downstreamAlias;
-    auto pending = requests_.findPending(makeUserTrackRequestKey(name));
-    if (pending) {
-        auto* publish = std::get_if<RequestManager::PublishContext>(&pending->context);
-        if (publish && publish->seqTimestamp == seqTimestamp)
-            return publish->publish.trackAlias;
-    }
-    return TrackAlias(nextTrackAlias_++);
-}
+    auto it = subTracks_.find(requestId);
+    if (it == subTracks_.end())
+        return std::nullopt;
+    auto& sub = it->second;
+    if (sub.downstreamAlias)
+        return sub.downstreamAlias;
 
-bool Session::bindAliasChannel(const FullTrackName& fullTrackName,
-                               const TrackAlias& sourceAlias,
-                               const TrackAlias& assignedAlias,
-                               uint64_t requestId,
-                               uint64_t seqTimestamp)
-{
-    std::string channelKey = fullTrackName.describe();
-    auto channelIt = trackChannels_.find(channelKey);
-    if (channelIt != trackChannels_.end() && channelIt->second.downstreamAlias != assignedAlias) {
-        MOQ_LOG_WARN("{}[bindAliasChannel] keep stable alias ftn:{} sourceAlias:{} oldDownstreamAlias:{} newDownstreamAlias:{} requestId:{}",
-                     logPrefix_, channelKey, sourceAlias.value, channelIt->second.downstreamAlias.value, assignedAlias.value, requestId);
-        return false;
+    // An explicit SUBSCRIBE can arrive while a namespace PUBLISH is still pending.
+    sub.seqTimestamp = seqTimestamp;
+    if (auto pending = requests_.findPending(makeUserTrackRequestKey(sub.fullTrackName))) {
+        const auto* offer = std::get_if<RequestManager::PublishContext>(&pending->context);
+        if (offer && offer->seqTimestamp == seqTimestamp)
+            sub.downstreamAlias = offer->publish.trackAlias;
     }
-
-    if (channelIt == trackChannels_.end()) {
-        channelIt = trackChannels_.emplace(channelKey, TrackChannel{}).first;
-    }
-    else if (channelIt->second.requestId != requestId) {
-        subTracks_.erase(channelIt->second.requestId);
-    }
-    channelIt->second.seqTimestamp = seqTimestamp;
-    channelIt->second.requestId = requestId;
-    channelIt->second.downstreamAlias = assignedAlias;
-    channelIt->second.trackName = fullTrackName.trackName;
-    channelIt->second.tiid = relay::hash6(channelKey);
-    MOQ_LOG_INFO("{}[bindAliasChannel] ftn:{} sourceAlias:{} downstreamAlias:{} trackName:{} requestId:{} trackChannels size:{}", logPrefix_,
-                 channelKey, sourceAlias.value, assignedAlias.value, fullTrackName.trackName, requestId, trackChannels_.size());
-    return true;
+    if (!sub.downstreamAlias)
+        sub.downstreamAlias = TrackAlias(nextTrackAlias_++);
+    return sub.downstreamAlias;
 }
 
 bool Session::ownsInboundAlias(uint64_t alias, uint64_t publicationId) const
@@ -1470,8 +1450,7 @@ void Session::onSubscribe(const Subscribe& subscribe)
             relay::upsertSeqTimestamp(normalizedSubscribe.params, relay::currentTimeMillis());
         }
         const auto id = subscribe.requestId;
-        PubSubInfo info{normalizedSubscribe.fullTrackName, true};
-        info.filters = subscribe.filters;
+        TrackSubscription info{normalizedSubscribe.fullTrackName, true, subscribe.filters};
         info.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
         subTracks_.insert_or_assign(id, std::move(info));
         const auto result = signalObserver_->onSubscribe(this, normalizedSubscribe);
@@ -1619,7 +1598,7 @@ void Session::onUnsubscribe(const UnSubscribe& unSubscribe)
     MOQ_LOG_INFO("{}[onUnsubscribe] unsubscribe ftn:{}", logPrefix_, fullTrackName.describe());
     RequestErrorCode code = signalObserver_->onUnsubscribe(this, fullTrackName, unSubscribe.requestId);
     if (code == RequestErrorCode::NO_ERROR) {
-        clearSubscription(fullTrackName.describe(), unSubscribe.requestId);
+        clearSubscription(unSubscribe.requestId);
     }
 }
 
@@ -1780,7 +1759,7 @@ void Session::handleRequestUpdate(uint64_t id, StreamId stream, const moq::Updat
             PublishDone done{};
             done.requestId = id;
             done.statusCode = PublishDoneStatusCode::UPDATE_FAILED;
-            sendPublishDone(sub->second.fullTrackName, TrackAlias(0), done);
+            sendPublishDone(sub->second.fullTrackName, done);
             onUnsubscribe(UnSubscribe{id});
         }
         else {
@@ -1804,7 +1783,7 @@ void Session::handleRequestUpdate(uint64_t id, StreamId stream, const moq::Updat
     reject(Error::NOT_SUPPORTED);
 }
 
-void Session::updateSubscription(uint64_t id, const moq::Update& wire, PubSubInfo& state, const RejectRequest& reject)
+void Session::updateSubscription(uint64_t id, const moq::Update& wire, TrackSubscription& state, const RejectRequest& reject)
 {
     TrackOptions options;
     options.filters = state.filters;
@@ -2033,56 +2012,36 @@ void Session::finishPublishIfReady(uint64_t alias, bool expire)
         pubTracks_.erase(done.requestId);
 }
 
-std::optional<SubgroupHeader> Session::downstreamSubgroup(const std::string& name, SubgroupHeader subgroup)
+int Session::relaySubgroupBegin(const SubgroupHeader& subgroup)
 {
-    const auto channel = trackChannels_.find(name);
-    if (!hasConnection() || channel == trackChannels_.end())
-        return std::nullopt;
-    subgroup.trackAlias = channel->second.downstreamAlias;
-    return subgroup;
+    return hasConnection() ? std::max<ssize_t>(0, transport_->relaySubgroupBegin(connId_, subgroup)) : 0;
 }
 
-int Session::relaySubgroupBegin(const std::string& name, const SubgroupHeader& subgroup, const SubgroupOptions&)
+int Session::relayObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
 {
-    const auto sink = downstreamSubgroup(name, subgroup);
-    return sink ? std::max<ssize_t>(0, transport_->relaySubgroupBegin(connId_, *sink)) : 0;
+    return hasConnection() ? std::max<ssize_t>(0, transport_->relayObjectHeader(connId_, subgroup, object)) : 0;
 }
 
-int Session::relayObjectHeader(const std::string& name, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+int Session::relayObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
 {
-    const auto sink = downstreamSubgroup(name, subgroup);
-    return sink ? std::max<ssize_t>(0, transport_->relayObjectHeader(connId_, *sink, object)) : 0;
+    return hasConnection() ? std::max<ssize_t>(0, transport_->relayObjectStatus(connId_, subgroup, object)) : 0;
 }
 
-int Session::relayObjectStatus(const std::string& name, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+int Session::relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* bytes, size_t size, bool fin)
 {
-    const auto sink = downstreamSubgroup(name, subgroup);
-    return sink ? std::max<ssize_t>(0, transport_->relayObjectStatus(connId_, *sink, object)) : 0;
+    return hasConnection() ? std::max<ssize_t>(0, transport_->relayObjectPayload(connId_, subgroup, bytes, size, fin)) : 0;
 }
 
-int Session::relayObjectPayload(const std::string& name,
-                                const SubgroupHeader& subgroup,
-                                const SubgroupObjectHeader&,
-                                const uint8_t* bytes,
-                                size_t size,
-                                bool,
-                                bool fin)
+int Session::relayEndOfStream(const SubgroupHeader& subgroup)
 {
-    const auto sink = downstreamSubgroup(name, subgroup);
-    return sink ? std::max<ssize_t>(0, transport_->relayObjectPayload(connId_, *sink, bytes, size, fin)) : 0;
-}
-
-int Session::relayEndOfStream(const std::string& name, const SubgroupHeader& subgroup)
-{
-    const auto sink = downstreamSubgroup(name, subgroup);
-    if (!sink)
+    if (!hasConnection())
         return 0;
-    const auto sent = transport_->relayEndOfStream(connId_, *sink);
-    if (sink->deadline != moq::Clock::time_point::max()) {
-        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(sink->deadline - moq::Clock::now());
-        const auto expire = [group = *sink](Session& session) {
+    const auto sent = transport_->relayEndOfStream(connId_, subgroup);
+    if (subgroup.deadline != moq::Clock::time_point::max()) {
+        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(subgroup.deadline - moq::Clock::now());
+        const auto expire = [subgroup](Session& session) {
             if (session.hasConnection())
-                session.transport_->expireSubgroup(session.connId_, group);
+                session.transport_->expireSubgroup(session.connId_, subgroup);
         };
         if (delay.count() <= 0 || !scheduleOnReactor(delay, expire))
             expire(*this);
@@ -2090,19 +2049,9 @@ int Session::relayEndOfStream(const std::string& name, const SubgroupHeader& sub
     return std::max<ssize_t>(0, sent);
 }
 
-int Session::relayDatagram(const std::string& fullTrackName, const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
+int Session::relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
 {
-    if (!hasConnection()) {
-        return 0;
-    }
-    auto channel = trackChannels_.find(fullTrackName);
-    if (channel == trackChannels_.end()) {
-        MOQ_LOG_WARN("{}[relayDatagram] fullTrackName:{} not found in trackChannels", logPrefix_, fullTrackName);
-        return 0;
-    }
-    DatagramObjectHeader sinkHeader = header;
-    sinkHeader.trackAlias = channel->second.downstreamAlias;
-    return transport_->relayDatagram(connId_, sinkHeader, payload, size) > 0 ? size : 0;
+    return hasConnection() && transport_->relayDatagram(connId_, header, payload, size) > 0 ? size : 0;
 }
 
 bool Session::bindFetchTrack(uint64_t requestId, const FullTrackName& name, std::weak_ptr<Track> track, FetchDirection direction)
@@ -2257,29 +2206,15 @@ void Session::abortFetchStream(uint64_t requestId, ResetStreamErrorCode reason)
         transport_->relayFetchAbort(connId_, requestId, static_cast<uint64_t>(reason));
 }
 
-void Session::clearSubscription(const std::string& fullTrackName, uint64_t requestId)
+void Session::clearSubscription(uint64_t requestId)
 {
-    MOQ_LOG_INFO("{}[clearSubscription] fullTrackName:{} requestId:{}", logPrefix_, fullTrackName, requestId);
-
     requests_.unbind(requestId);
-
-    auto subIt = subTracks_.find(requestId);
-    if (subIt != subTracks_.end()) {
-        subTracks_.erase(subIt);
-        MOQ_LOG_INFO("{}[clearSubscription] subTracks after erase size:{}", logPrefix_, subTracks_.size());
-    }
-
-    for (auto ait = trackChannels_.begin(); ait != trackChannels_.end();) {
-        if (ait->first == fullTrackName && ait->second.requestId == requestId) {
-            if (connectionAlive_)
-                transport_->releaseSubgroups(connId_, ait->second.downstreamAlias.value);
-            ait = trackChannels_.erase(ait);
-            MOQ_LOG_INFO("{}[clearSubscription] trackChannels after erase size:{}", logPrefix_, trackChannels_.size());
-        }
-        else {
-            ++ait;
-        }
-    }
+    auto sub = subTracks_.find(requestId);
+    if (sub == subTracks_.end())
+        return;
+    if (connectionAlive_ && sub->second.downstreamAlias)
+        transport_->releaseSubgroups(connId_, sub->second.downstreamAlias->value);
+    subTracks_.erase(sub);
 }
 
 void Session::clearResources()

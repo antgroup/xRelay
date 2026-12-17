@@ -76,7 +76,6 @@ struct PubSubInfo
     bool discoveryOnly = false;
     moq::Filters filters;
     bool forward = true;
-    bool waitingForPublisher = false;
     GroupOrder groupOrder = GroupOrder::Default;
 };
 class Session : public ConnectionObserver, public std::enable_shared_from_this<Session> {
@@ -87,13 +86,14 @@ public:
         SessionStatusSetupOk,
         SessionStatusClosed,
     } SessionStatus;
-    struct TrackChannel
+    struct TrackSubscription
     {
+        FullTrackName fullTrackName;
+        bool passive = true;
+        moq::Filters filters;
+        bool waitingForPublisher = false;
+        std::optional<TrackAlias> downstreamAlias;
         uint64_t seqTimestamp = 0;
-        uint64_t requestId = 0;  // subscribe requestId for lifecycle cleanup
-        TrackAlias downstreamAlias;
-        std::string trackName;  // track name for diagnostics
-        std::string tiid;       // FIXME: The Relay layer could use this as the key for its core forwarding data structure.
     };
     struct PublishAliasInstance
     {
@@ -183,13 +183,8 @@ public:
     uint64_t sendPublish(Publish publish);
     void onPublishOk(const PublishOk& publishOk);
     void onPublishDone(PublishDone publishDone);
-    virtual void sendPublishDone(const FullTrackName& fullTrackName, const TrackAlias& alias, PublishDone publishDone);
-    TrackAlias downstreamAlias(const FullTrackName& name, uint64_t seqTimestamp);
-    bool bindAliasChannel(const FullTrackName& fullTrackName,
-                          const TrackAlias& sourceAlias,
-                          const TrackAlias& assignedAlias,
-                          uint64_t requestId,
-                          uint64_t seqTimestamp);
+    virtual void sendPublishDone(const FullTrackName& fullTrackName, PublishDone publishDone);
+    std::optional<TrackAlias> bindDownstreamAlias(uint64_t requestId, uint64_t seqTimestamp);
     bool ownsInboundAlias(uint64_t alias, uint64_t publicationId) const;
     void unbindTrackAlias(TrackAlias alias, uint64_t requestId);
 
@@ -229,19 +224,12 @@ public:
                           std::optional<uint64_t> publicationId,
                           bool before) override;
     // from relay
-    int relaySubgroupBegin(const std::string& fullTrackName, const SubgroupHeader& header, const SubgroupOptions& options);
-
-    int relayObjectHeader(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader);
-    int relayObjectStatus(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader);
-    int relayObjectPayload(const std::string& fullTrackName,
-                           const SubgroupHeader& subGroupHeader,
-                           const SubgroupObjectHeader& objectHeader,
-                           const uint8_t* payload,
-                           size_t size,
-                           bool objectComplete,
-                           bool streamEof);
-    int relayEndOfStream(const std::string& fullTrackName, const SubgroupHeader& subGroupHeader);
-    int relayDatagram(const std::string& fullTrackName, const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
+    int relaySubgroupBegin(const SubgroupHeader& header);
+    int relayObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
+    int relayObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
+    int relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* payload, size_t size, bool fin);
+    int relayEndOfStream(const SubgroupHeader& subgroup);
+    int relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
 
     bool bindFetchTrack(uint64_t requestId, const FullTrackName& name, std::weak_ptr<Track> track, FetchDirection direction);
     void clearFetchContext(uint64_t requestId, FetchDirection direction);
@@ -291,7 +279,7 @@ public:
     {
         return pubTracks_;
     }
-    std::map<uint64_t, PubSubInfo>& subTracks()
+    std::map<uint64_t, TrackSubscription>& subTracks()
     {
         return subTracks_;
     }
@@ -327,7 +315,7 @@ public:
         logPrefix_ = "[S" + std::to_string(sessionId_) + "_" + roleStr(localRole_) + ":" + roleStr(remoteRole_) + "]";
     }
 
-    void clearSubscription(const std::string& fullTrackName, uint64_t requestId);
+    void clearSubscription(uint64_t requestId);
     void clearResources();
 
 private:
@@ -375,7 +363,7 @@ private:
     void bindTrackAlias(TrackAlias alias, uint64_t requestId, const std::string& tiid, std::shared_ptr<Track> track);
 
     void handleRequestUpdate(uint64_t id, StreamId stream, const moq::Update& update);
-    void updateSubscription(uint64_t id, const moq::Update& wire, PubSubInfo& state, const RejectRequest& reject);
+    void updateSubscription(uint64_t id, const moq::Update& wire, TrackSubscription& state, const RejectRequest& reject);
     void updateNamespace(uint64_t id, const moq::Parameters& parameters, PubSubInfo& state, const RejectRequest& reject);
     void updateFetch(uint64_t id, const moq::Parameters& parameters, const FullTrackName& name, const RejectRequest& reject);
 
@@ -384,7 +372,6 @@ private:
     std::shared_ptr<Track> findTrackByAlias(TrackAlias alias, const ReceivedMedia* stream);
     void retireMediaStream(const ReceivedMedia& stream);
     void finishPublishIfReady(uint64_t alias, bool expire = false);
-    std::optional<SubgroupHeader> downstreamSubgroup(const std::string& name, SubgroupHeader subgroup);
 
     const FetchContext* findFetchContext(uint64_t requestId, FetchDirection direction) const;
     std::shared_ptr<Track> findTrackByFetchRequestId(uint64_t requestId, FetchDirection direction);
@@ -425,10 +412,9 @@ public:
     std::map<uint64_t, PubSubInfo> pubNamespaces_;  // requestId -> ftn: namespaces published by this session
     std::map<uint64_t, PubSubInfo> subNamespaces_;  // requestId -> ftn: namespaces subscribed to by this session
     std::map<uint64_t, PubSubInfo> pubTracks_;      // requestId -> ftn: tracks published by this session
-    std::map<uint64_t, PubSubInfo> subTracks_;      // requestId -> ftn: tracks subscribed to by this session
+    std::map<uint64_t, TrackSubscription> subTracks_;  // requestId -> ftn: tracks subscribed to by this session
     std::map<uint64_t, FetchContext> fetches_;
 
-    std::map<std::string, TrackChannel> trackChannels_;  // fullTrackName -> downstream channel
     uint64_t nextTrackAlias_ = 0;
     uint64_t nextInboundPublication_ = 0;
     std::map<uint64_t, PublishAliasInstance> pubByAlias_;  // trackAlias -> inbound publication
