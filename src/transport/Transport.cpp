@@ -469,7 +469,7 @@ public:
                 conn.sendStream(stream, payload.data(), payload.size(), end);
             }
         };
-        return dispatchWrite(id, stream, data, size, write);
+        return postWrite(id, stream, data, size, write);
     }
 
     void expireSubgroup(uint64_t id, const SubgroupHeader& subgroup) override
@@ -495,17 +495,17 @@ public:
     }
     ssize_t relaySubgroupBegin(uint64_t id, const SubgroupHeader& subgroup) override
     {
-        return dispatchSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relaySubgroupBegin(subgroup); });
+        return writeSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relaySubgroupBegin(subgroup); });
     }
     ssize_t relayObjectHeader(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
-        return dispatchSubgroup(
+        return writeSubgroup(
             id, nullptr, 0, [subgroup, object](Connection& conn, const auto&) { return conn.relayObjectHeader(subgroup, object); },
             propertyBytes(object.properties));
     }
     ssize_t relayObjectStatus(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
-        return dispatchSubgroup(
+        return writeSubgroup(
             id, nullptr, 0, [subgroup, object](Connection& conn, const auto&) { return conn.relayObjectStatus(subgroup, object); },
             propertyBytes(object.properties));
     }
@@ -515,13 +515,13 @@ public:
             return 0;
         if (size > static_cast<size_t>(config_.websocket.maxPendingBytes) && webSocket(id))
             return -1;
-        return dispatchSubgroup(id, data, size, [subgroup, fin](Connection& conn, const auto& bytes) {
+        return writeSubgroup(id, data, size, [subgroup, fin](Connection& conn, const auto& bytes) {
             return conn.relayObjectPayload(subgroup, bytes.data(), bytes.size(), fin);
         });
     }
     ssize_t relayEndOfStream(uint64_t id, const SubgroupHeader& subgroup) override
     {
-        return dispatchSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relayEndOfStream(subgroup); });
+        return writeSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relayEndOfStream(subgroup); });
     }
 
     void setFetchDescending(uint64_t id, uint64_t request, bool enabled) override
@@ -530,29 +530,29 @@ public:
     }
     ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId) override
     {
-        return dispatchFetch(id, requestId, nullptr, 0, [requestId](Connection& conn, const auto&) { return conn.relayFetchStreamBegin(requestId); });
+        return writeFetch(id, requestId, nullptr, 0, [requestId](Connection& conn, const auto&) { return conn.relayFetchStreamBegin(requestId); });
     }
     ssize_t relayFetchObjectHeader(uint64_t id, uint64_t requestId, const FetchObjectHeader& object) override
     {
-        return dispatchFetch(
+        return writeFetch(
             id, requestId, nullptr, 0, [requestId, object](Connection& conn, const auto&) { return conn.relayFetchObjectHeader(requestId, object); },
             propertyBytes(object.properties) + object.wireHeader.size());
     }
     ssize_t relayFetchObjectPayload(uint64_t id, uint64_t requestId, const uint8_t* data, size_t size, bool fin) override
     {
-        return dispatchFetch(id, requestId, data, size, [requestId, fin](Connection& conn, const auto& bytes) {
+        return writeFetch(id, requestId, data, size, [requestId, fin](Connection& conn, const auto& bytes) {
             return conn.relayFetchObjectPayload(requestId, bytes.data(), bytes.size(), fin);
         });
     }
     ssize_t relayFetchStreamEnd(uint64_t id, uint64_t requestId) override
     {
-        return dispatchFetch(
+        return writeFetch(
             id, requestId, nullptr, 0, [requestId](Connection& conn, const auto&) { return conn.relayFetchStreamEnd(requestId); }, 0, true);
     }
     void relayFetchAbort(uint64_t id, uint64_t requestId, uint64_t reason) override
     {
         const auto ret =
-            dispatchWrite(id, 0, nullptr, 0, [requestId, reason](Connection& conn, const auto&) { conn.relayFetchAbort(requestId, reason); });
+            postWrite(id, 0, nullptr, 0, [requestId, reason](Connection& conn, const auto&) { conn.relayFetchAbort(requestId, reason); });
         if (ret < 0)
             closeConnection(id);
     }
@@ -561,7 +561,7 @@ public:
     {
         if ((!size || size >= static_cast<size_t>(config_.websocket.maxMessageBytes)) && webSocket(id))
             return static_cast<DatagramId>(-1);
-        const auto accepted = dispatchWrite(id, 0, data, size, [](Connection& conn, const auto& payload) {
+        const auto accepted = postWrite(id, 0, data, size, [](Connection& conn, const auto& payload) {
             if (conn.sendDatagram(payload.data(), payload.size()) == static_cast<DatagramId>(-1) && conn.transType() == QuicConnTypeWebSocket)
                 conn.close();
         });
@@ -571,7 +571,7 @@ public:
     {
         if (size >= static_cast<size_t>(config_.websocket.maxMessageBytes) && webSocket(id))
             return -1;
-        return dispatchWrite(
+        return postWrite(
             id, 0, payload, size,
             [header](Connection& conn, const auto& bytes) {
                 if (conn.relayDatagram(header, bytes.data(), bytes.size()) < 0 && conn.transType() == QuicConnTypeWebSocket)
@@ -581,9 +581,9 @@ public:
     }
 
     template <class Write>
-    ssize_t dispatchSubgroup(uint64_t id, const uint8_t* data, size_t size, Write write, size_t extra = 0)
+    ssize_t writeSubgroup(uint64_t id, const uint8_t* data, size_t size, Write write, size_t extra = 0)
     {
-        const auto ret = dispatchWrite(
+        const auto ret = postWrite(
             id, 0, data, size,
             [write = std::move(write)](Connection& conn, const auto& bytes) {
                 if (write(conn, bytes) == -ENOSPC) {
@@ -599,9 +599,9 @@ public:
         return ret;
     }
     template <class Write>
-    ssize_t dispatchFetch(uint64_t id, uint64_t requestId, const uint8_t* data, size_t size, Write write, size_t extra = 0, bool terminal = false)
+    ssize_t writeFetch(uint64_t id, uint64_t requestId, const uint8_t* data, size_t size, Write write, size_t extra = 0, bool terminal = false)
     {
-        return dispatchWrite(
+        return postWrite(
             id, 0, data, size,
             [this, requestId, write = std::move(write), terminal](Connection& conn, const auto& bytes) {
                 const bool success = write(conn, bytes) > 0;
@@ -614,7 +614,7 @@ public:
             extra);
     }
     template <class Write>
-    ssize_t dispatchWrite(uint64_t id, StreamId stream, const uint8_t* data, size_t size, Write write, size_t extra = 0)
+    ssize_t postWrite(uint64_t id, StreamId stream, const uint8_t* data, size_t size, Write write, size_t extra = 0)
     {
         if ((!data && size) || extra > queueLimit - taskCharge || size > queueLimit - taskCharge - extra)
             return -1;
