@@ -761,7 +761,7 @@ ErrorCode MessageDecoder::next(const uint8_t*& data, size_t& size, Message& mess
     return code;
 }
 
-size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header)
+size_t encodeSubgroupHeader(uint8_t* data, size_t capacity, const SubgroupHeader& header)
 {
     Writer out{data, capacity};
     if (!out.number(header.type) || !out.number(header.trackAlias.value) || !out.number(header.groupId) ||

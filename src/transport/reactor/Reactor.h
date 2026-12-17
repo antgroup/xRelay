@@ -29,7 +29,7 @@ public:
     virtual ~ReactorObserver() {}
     virtual bool onFdEvent(int fd, uint32_t events, void* arg) {
         if ((events & (1u | 4u | 8u)) && !onReadable(fd, arg)) return false;
-        return !(events & 2u) || onWriteable(fd, arg);
+        return !(events & 2u) || onWritable(fd, arg);
     }
 
     /**
@@ -65,13 +65,16 @@ public:
      * Note:
      * - Enable write events only when needed to avoid a busy loop.
      */
-    virtual bool onWriteable(int fd, void* arg) { return true; }
+    virtual bool onWritable(int fd, void* arg)
+    {
+        return true;
+    }
 
     /**
      * @brief Cross-thread queue callback triggered by PushQueue.
      *
      * @param data Pointer posted through PushQueue().
-     * @param arg Context supplied when registering with EnableQsynQueue().
+     * @param arg Context supplied when registering with enableQueue().
      * @return Processing result; false may disable queue callbacks or signal an error (implementation-defined).
      *
      * Memory ownership contract (must be consistent across the project):
@@ -166,7 +169,7 @@ public:
      *
      * @param fd File descriptor.
      * @param obs Callback receiver.
-     * @param context Application context passed through to onReadable/onWriteable.
+     * @param context Application context passed through to onReadable/onWritable.
      * @return true on success; false on failure.
      *
      * Contract:
@@ -191,11 +194,11 @@ public:
      * @return true on success; false on failure.
      *
      * Notes:
-     * - EnableQsynQueue typically creates an eventfd/pipe and registers it with the Reactor loop;
+     * - enableQueue typically creates an eventfd/pipe and registers it with the Reactor loop;
      *   PushQueue() enqueues data and wakes the loop.
      */
     enum class QueueType { EventFd, CondVar };
-    virtual bool enableQsynQueue(ReactorObserver* obs, void* context, QueueType type = QueueType::EventFd) = 0;
+    virtual bool enableQueue(ReactorObserver* obs, void* context, QueueType type = QueueType::EventFd) = 0;
 
     /**
      * @brief Post data/a task to the Reactor's cross-thread queue and wake the event loop.

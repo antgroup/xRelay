@@ -185,7 +185,7 @@ TEST(ReactorQueueTest, SustainedTasksYieldToTimer)
 {
     Observer observer;
     std::unique_ptr<Reactor> reactor(Reactor::create());
-    ASSERT_TRUE(reactor->enableQsynQueue(&observer, nullptr));
+    ASSERT_TRUE(reactor->enableQueue(&observer, nullptr));
     std::promise<void> complete;
     auto future = complete.get_future();
     std::atomic<bool> running{true};

@@ -48,15 +48,15 @@ public:
     };
     bool bind(uint64_t id, StreamId stream, bool includeProperties = true);
     Binding* binding(uint64_t id);
-    Binding* forStream(StreamId stream);
+    Binding* bindingForStream(StreamId stream);
     bool includeProperties(uint64_t id) const;
     std::optional<Binding> unbind(uint64_t id);
-    std::optional<Binding> takeForStream(StreamId stream);
+    std::optional<Binding> unbindStream(StreamId stream);
     bool streamsEmpty() const;
     void clearStreams();
     // Peer IDs are even and can arrive out of order on different streams.
     // Remember completed, rejected and update IDs until the session ends.
-    bool rememberPeerId(uint64_t id);
+    bool acceptPeerId(uint64_t id);
     size_t peerRangeCount() const;
 
     enum class AddResult {
@@ -84,13 +84,10 @@ public:
     AddResult addPending(uint64_t requestId, const RequestKey& dedupKey, RequestContext context);
     AddResult addDeferred(const RequestKey& dedupKey, RequestContext context);
     std::vector<DeferredEntry> takeDeferred();
-    std::optional<Entry> take(uint64_t requestId);
-    // A late timeout must leave an already accepted request stream alive.
-    std::optional<Cancelled> cancelPending(uint64_t requestId);
-
+    std::optional<Entry> takePending(uint64_t requestId);
     // A mismatched response must leave the request and its deduplication key intact.
     template <typename T>
-    std::optional<T> takeAs(uint64_t requestId)
+    std::optional<T> takePending(uint64_t requestId)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = pendingById_.find(requestId);
@@ -114,8 +111,11 @@ public:
         return taken;
     }
 
-    std::optional<Entry> find(uint64_t requestId) const;
-    std::optional<Entry> findByKey(const RequestKey& key) const;
+    // A late timeout must leave an already accepted request stream alive.
+    std::optional<Cancelled> cancelPending(uint64_t requestId);
+
+    std::optional<Entry> findPending(uint64_t requestId) const;
+    std::optional<Entry> findPending(const RequestKey& key) const;
     bool contains(const RequestKey& dedupKey) const;
     size_t size() const;
 

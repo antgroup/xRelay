@@ -35,9 +35,9 @@ public:
     static void deleteTmpFile(const std::string& path, uint64_t lasttime);
     // static void DeleteTmpFileBySpace(const std::string& path, uint64_t spaceLeft);
     static int getProcessNum(const std::string& name);
-    static bool isDigital(const std::string& value);
-    static uint64_t getDiskFreeSpace(const std::string& path);
-    static std::vector<std::string> getLocalIp();
+    static bool isDigits(const std::string& value);
+    static uint64_t diskFreeMiB(const std::string& path);
+    static std::vector<std::string> localIps();
     static bool getSha1(const uint8_t* buffer, int len, uint8_t* out);
     // static std::vector<string> splitString(const std::string& str, const std::string& splitStr);
 };

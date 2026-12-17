@@ -7,7 +7,7 @@
 
 BizSession::BizSession(Session& session) : session_(session) {}
 
-void BizSession::handleStreamCreate(StreamId streamId)
+void BizSession::ensureChannel(StreamId streamId)
 {
     if (closing_ || channels_.count(streamId)) {
         return;
@@ -18,7 +18,7 @@ void BizSession::handleStreamCreate(StreamId streamId)
     }
 }
 
-void BizSession::handleStreamData(StreamId streamId, const uint8_t* data, size_t length, bool fin)
+void BizSession::onStreamData(StreamId streamId, const uint8_t* data, size_t length, bool fin)
 {
     const auto it = channels_.find(streamId);
     if (closing_ || it == channels_.end()) {
@@ -26,7 +26,7 @@ void BizSession::handleStreamData(StreamId streamId, const uint8_t* data, size_t
     }
     auto& channel = *it->second;
     const bool wasClosing = channel.isClosing();
-    const auto result = channel.process(data, length, fin);
+    const auto result = channel.onStreamData(data, length, fin);
     if (result != ErrorCode::NO_ERROR) {
         resetChannel(channel);
     }
@@ -36,7 +36,7 @@ void BizSession::handleStreamData(StreamId streamId, const uint8_t* data, size_t
     }
 }
 
-void BizSession::handleStreamClose(StreamId streamId)
+void BizSession::onStreamClose(StreamId streamId)
 {
     auto entry = channels_.extract(streamId);
     if (!entry.empty()) {
@@ -55,7 +55,7 @@ void BizSession::onSessionClosing()
     }
 }
 
-void BizSession::onDetached()
+void BizSession::onSessionDetached()
 {
     onSessionClosing();
     channels_.clear();
@@ -119,7 +119,7 @@ BidiErrorCode BizSession::onBizData(BizChannel& channel, const BizMessage& messa
     if (!track) {
         return BidiErrorCode::PROTOCOL_VIOLATION;
     }
-    return track->onBizData(session_, channel.streamId_, message);
+    return track->relayData(session_, channel.streamId_, message);
 }
 
 void BizSession::onChannelClosing(BizChannel& channel)

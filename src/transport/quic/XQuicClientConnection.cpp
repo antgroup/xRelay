@@ -78,7 +78,7 @@ std::string XQuicClientConnection::getCidString()
     return std::string((char*)id);
 }
 
-DatagramId XQuicClientConnection::sendDataGram(const uint8_t* data, size_t size)
+DatagramId XQuicClientConnection::sendDatagram(const uint8_t* data, size_t size)
 {
     if (!conn_ || closed_.load(std::memory_order_acquire)) {
         return (DatagramId)-1;

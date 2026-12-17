@@ -337,7 +337,7 @@ bool cmp(pair<uint64_t, std::string> a, pair<uint64_t, std::string> b)
 
 // void Util::DeleteTmpFileBySpace(const std::string& path, uint64_t spaceLeft)
 // {
-//     uint64_t left = getDiskFreeSpace("/");
+//     uint64_t left = diskFreeMiB("/");
 //     if (left < spaceLeft) {
 //         // MINFO("left space:" << left << " < config left space: " << spaceLeft << " now remove file!");
 //     }
@@ -370,7 +370,7 @@ bool cmp(pair<uint64_t, std::string> a, pair<uint64_t, std::string> b)
 //     if (v.size() > 0) {
 //         sort(v.begin(), v.end(), cmp);
 //         do {
-//             uint64_t left = getDiskFreeSpace("/");
+//             uint64_t left = diskFreeMiB("/");
 //             if (left < spaceLeft) {
 //                 vector<pair<uint64_t, std::string>>::iterator it = v.begin();
 //                 if (it != v.end()) {
@@ -410,7 +410,7 @@ int Util::getProcessNum(const string& name)
         int n = fread(buffer, 1, 100, fp);
         if (n > 1) {
             buffer[n - 1] = '\0';
-            if (Util::isDigital(buffer)) {
+            if (Util::isDigits(buffer)) {
                 int num = atoi(buffer);
                 if (num > 1) {
                     return (num - 2);
@@ -421,7 +421,7 @@ int Util::getProcessNum(const string& name)
     }
     return 0;
 }
-bool Util::isDigital(const string& value)
+bool Util::isDigits(const string& value)
 {
     if (value.empty())
         return false;
@@ -432,7 +432,7 @@ bool Util::isDigital(const string& value)
     return true;
 }
 
-uint64_t Util::getDiskFreeSpace(const std::string& path)
+uint64_t Util::diskFreeMiB(const std::string& path)
 {
     struct statfs diskInfo;
     if (statfs(path.c_str(), &diskInfo) != 0)
@@ -443,7 +443,7 @@ uint64_t Util::getDiskFreeSpace(const std::string& path)
     return freeSize >> 20;
 }
 
-std::vector<std::string> Util::getLocalIp()
+std::vector<std::string> Util::localIps()
 {
     struct ifaddrs *ifaddr, *ifa;
     int family, s, n;

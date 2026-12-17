@@ -161,7 +161,7 @@ protected:
     void SetUp() override
     {
         reactor.reset(Reactor::create());
-        ASSERT_TRUE(reactor->enableQsynQueue(this, nullptr));
+        ASSERT_TRUE(reactor->enableQueue(this, nullptr));
         ASSERT_TRUE(reactor->start("ws-protocol"));
         resetConnection();
     }
@@ -395,7 +395,7 @@ TEST_F(WebSocketProtocol, MultipleBidiAndDatagramsAreTransportNeutral)
         EXPECT_NE(created[0], created[1]);
         EXPECT_TRUE(receive(Type::Datagram, 0, "whole"));
         EXPECT_EQ(datagrams.back(), "whole");
-        EXPECT_NE(connection->sendDataGram(reinterpret_cast<const uint8_t*>("reply"), 5), 0u);
+        EXPECT_NE(connection->sendDatagram(reinterpret_cast<const uint8_t*>("reply"), 5), 0u);
         EXPECT_EQ(sent.back(), encode(Type::Datagram, 0, "reply"));
     });
 }

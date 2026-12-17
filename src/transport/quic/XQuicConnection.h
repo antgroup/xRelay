@@ -141,7 +141,7 @@ public:
         return std::string((char*)id);
     }
 
-    DatagramId sendDataGram(const uint8_t* data, size_t size) override
+    DatagramId sendDatagram(const uint8_t* data, size_t size) override
     {
         uint64_t dgramId = 0;
         xqc_int_t ret = xqc_datagram_send(conn_, (void*)data, size, &dgramId, XQC_DATA_QOS_HIGHEST);

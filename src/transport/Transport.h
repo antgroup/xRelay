@@ -240,7 +240,7 @@ public:
     virtual ssize_t relayFetchStreamEnd(uint64_t conn, uint64_t requestId) = 0;
     virtual void relayFetchAbort(uint64_t conn, uint64_t requestId, uint64_t reason) = 0;
 
-    virtual DatagramId sendDataGram(uint64_t connId, const uint8_t* data, size_t size) = 0;
+    virtual DatagramId sendDatagram(uint64_t connId, const uint8_t* data, size_t size) = 0;
     virtual ssize_t relayDatagram(uint64_t conn, const DatagramObjectHeader& header, const uint8_t* payload, size_t size) = 0;
 
     /**

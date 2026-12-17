@@ -20,7 +20,7 @@ void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, i
     expected.priority = 42;
 
     std::array<uint8_t, 64> encoded{};
-    const int length = moq::encodeSubgroup(encoded.data(), encoded.size(), expected);
+    const int length = moq::encodeSubgroupHeader(encoded.data(), encoded.size(), expected);
     ASSERT_EQ(expectedLength, length);
 
     uint64_t wireType = 0;
@@ -126,7 +126,7 @@ TEST(MediaObjectCodecTest, FirstObjectSubgroupIdIsResolvedBeforeCallbacks)
     object.payloadLength = 1;
 
     std::array<uint8_t, 64> encoded{};
-    int length = moq::encodeSubgroup(encoded.data(), encoded.size(), subgroup);
+    int length = moq::encodeSubgroupHeader(encoded.data(), encoded.size(), subgroup);
     ASSERT_GT(length, 0);
     const int objectHeaderLength = moq::encodeObjectHeader(encoded.data() + length, encoded.size() - length, subgroup, object);
     ASSERT_GT(objectHeaderLength, 0);

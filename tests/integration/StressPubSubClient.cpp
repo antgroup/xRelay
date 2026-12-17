@@ -741,7 +741,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     uint8_t buf[128];
     auto open = [&] {
         auto* stream = publisher.openStream(false);
-        int n = moq::encodeSubgroup(buf, sizeof(buf), header);
+        int n = moq::encodeSubgroupHeader(buf, sizeof(buf), header);
         if (n <= 0)
             fail("subgroup encode");
         else
@@ -772,7 +772,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     explicitHeader.type = static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::Present, false, false));
     explicitHeader.trackAlias = TrackAlias(early.aliases[0]);
     explicitHeader.subGroupId = 11;
-    size_t prefix = moq::encodeSubgroup(buf, sizeof(buf), explicitHeader);
+    size_t prefix = moq::encodeSubgroupHeader(buf, sizeof(buf), explicitHeader);
     if (!wait("first forwarded object", [&] { return hasBytes(early, prefix + 3); }))
         return false;
     late.request(ns, "lifecycle", 0, 1);
@@ -949,7 +949,7 @@ int main(int argc, char** argv)
                 headers[track] = {static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::Present, false, false)), TrackAlias(track + 1),
                                   0, 0, 128};
                 uint8_t buffer[128];
-                int length = moq::encodeSubgroup(buffer, sizeof(buffer), headers[track]);
+                int length = moq::encodeSubgroupHeader(buffer, sizeof(buffer), headers[track]);
                 media[track]->outgoing.insert(media[track]->outgoing.end(), buffer, buffer + length);
             }
         }

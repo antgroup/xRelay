@@ -80,7 +80,7 @@ public:
     bool create(Reactor::QueueType type = Reactor::QueueType::EventFd)
     {
         reactor.reset(Reactor::create());
-        return reactor && reactor->enableQsynQueue(this, this, type);
+        return reactor && reactor->enableQueue(this, this, type);
     }
     bool post(std::function<void()> operation, size_t bytes = 0)
     {
@@ -123,7 +123,7 @@ public:
     {
         return true;
     }
-    bool onWriteable(int, void*) override
+    bool onWritable(int, void*) override
     {
         return true;
     }
@@ -557,12 +557,12 @@ public:
             closeConnection(id);
     }
 
-    DatagramId sendDataGram(uint64_t id, const uint8_t* data, size_t size) override
+    DatagramId sendDatagram(uint64_t id, const uint8_t* data, size_t size) override
     {
         if ((!size || size >= static_cast<size_t>(config_.websocket.maxMessageBytes)) && webSocket(id))
             return static_cast<DatagramId>(-1);
         const auto accepted = dispatchWrite(id, 0, data, size, [](Connection& conn, const auto& payload) {
-            if (conn.sendDataGram(payload.data(), payload.size()) == static_cast<DatagramId>(-1) && conn.transType() == QuicConnTypeWebSocket)
+            if (conn.sendDatagram(payload.data(), payload.size()) == static_cast<DatagramId>(-1) && conn.transType() == QuicConnTypeWebSocket)
                 conn.close();
         });
         return accepted < 0 ? static_cast<DatagramId>(-1) : size;
@@ -701,7 +701,7 @@ public:
                 closed.swap(websocketIds_);
             }
             for (auto& entry : closed)
-                emitDestroy(entry.first, std::move(entry.second));
+                notifyConnectionDestroy(entry.first, std::move(entry.second));
         }
         for (auto& owner : owners_)
             owner->stop();
@@ -722,7 +722,7 @@ public:
         reactor.reset();
     }
 
-    void created(Owner* owner, Connection* conn)
+    void registerConnection(Owner* owner, Connection* conn)
     {
         auto entry = std::make_shared<ConnectionEntry>();
         entry->conn = conn;
@@ -775,7 +775,7 @@ public:
                     websocketIds_.erase(it);
                 }
             }
-            emitDestroy(id, std::move(ticket), websocket_);
+            notifyConnectionDestroy(id, std::move(ticket), websocket_);
             return;
         }
         Owner* owner = ownerOf(id);
@@ -797,13 +797,13 @@ public:
             owner->onError("connection closed before handshake", id);
         }
         else if (lifecycle) {
-            emitDestroy(id, std::move(lifecycle), nullptr, owner);
+            notifyConnectionDestroy(id, std::move(lifecycle), nullptr, owner);
         }
         else {
             owner->ids.release(id);
         }
     }
-    void connectFailed(Owner* owner, uint64_t id, const std::string& error)
+    void onConnectFailed(Owner* owner, uint64_t id, const std::string& error)
     {
         // The reserved client ID bounds this terminal notification even if the data queue is full.
         auto* task = new std::function<void()>([this, owner, id, error] {
@@ -987,7 +987,7 @@ private:
             counter->fetch_sub(2 * taskCharge);
         });
     }
-    void emitDestroy(uint64_t id, std::shared_ptr<void> ticket, std::shared_ptr<WebSocketServer> socket = nullptr, Owner* owner = nullptr)
+    void notifyConnectionDestroy(uint64_t id, std::shared_ptr<void> ticket, std::shared_ptr<WebSocketServer> socket = nullptr, Owner* owner = nullptr)
     {
         if (!ticket) {
             if (socket)
@@ -1147,7 +1147,7 @@ bool TransportImpl::startWebSocket()
 }
 void Owner::onConnectionCreate(Connection* conn)
 {
-    service->created(this, conn);
+    service->registerConnection(this, conn);
 }
 void Owner::onConnectionDestroy(Connection* conn)
 {
@@ -1155,7 +1155,7 @@ void Owner::onConnectionDestroy(Connection* conn)
 }
 void Owner::onError(const std::string& error, uint64_t id)
 {
-    service->connectFailed(this, id, error);
+    service->onConnectFailed(this, id, error);
 }
 void Owner::onStreamCreate(Connection* conn, StreamId stream)
 {

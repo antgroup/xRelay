@@ -22,7 +22,7 @@ private:
     enum class ParseState { MESSAGE_TYPE, MESSAGE_LENGTH, MESSAGE_PAYLOAD, STREAM_FIN_DELIVERED };
     enum class Status { CREATED, OPENED, CLOSING, CLOSED, FAILED };
 
-    ErrorCode process(const uint8_t* data, size_t length, bool fin);
+    ErrorCode onStreamData(const uint8_t* data, size_t length, bool fin);
     ErrorCode handleMessage(BizMessage message);
     ErrorCode handleOpen(BizMessage message);
     ErrorCode rejectOpen(BidiErrorCode errorCode);

@@ -121,7 +121,7 @@ public:
         return reinterpret_cast<const char*>(xqc_dcid_str(engine_, &cid_));
     }
 
-    DatagramId sendDataGram(const uint8_t* data, size_t size) override
+    DatagramId sendDatagram(const uint8_t* data, size_t size) override
     {
         uint64_t id = 0;
         if (isClosed() || xqc_wt_session_datagram_send(session_, data, size, &id) < 0) {

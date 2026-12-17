@@ -31,7 +31,7 @@ BizChannel::~BizChannel()
     clearReceiveBuffer();
 }
 
-ErrorCode BizChannel::process(const uint8_t* data, size_t length, bool end)
+ErrorCode BizChannel::onStreamData(const uint8_t* data, size_t length, bool end)
 {
     if ((!data && length > 0) || parseState_ == ParseState::STREAM_FIN_DELIVERED) {
         return failProtocol("data after stream FIN");

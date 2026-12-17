@@ -247,7 +247,7 @@ public:
     ssize_t relayFetchStreamEnd(uint64_t requestId);
     void relayFetchAbort(uint64_t requestId, uint64_t reason = 0);
 
-    virtual DatagramId sendDataGram(const uint8_t* data, size_t size) = 0;
+    virtual DatagramId sendDatagram(const uint8_t* data, size_t size) = 0;
     virtual size_t getDatagramMss() = 0;
     ssize_t relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
 
@@ -310,7 +310,7 @@ protected:
     virtual bool doActivateStream(Stream* shell) = 0;
     virtual void doCloseStream(Stream* stream) = 0;
 
-    Stream* getStreamInternal(StreamId streamId);
+    Stream* findStream(StreamId streamId);
 
 private:
     struct NativeIngress;
@@ -329,7 +329,7 @@ private:
     };
 
     bool ingressViolation(StreamId id, bool before, const char* reason, uint16_t code);
-    bool ingressNative(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
+    bool routeStreamData(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
     bool ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before);
     bool canStartSubgroup(const SubgroupHeader& subgroup) const override;
     bool ownsInboundSubgroup(const SubgroupHeader& header) const;
@@ -361,11 +361,11 @@ private:
     ssize_t relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin);
 
     // Execute CloseStream on the Reactor thread.
-    void doCloseStreamInternal(StreamId streamId, uint64_t reason = 0);
+    void closeStreamOnReactor(StreamId streamId, uint64_t reason = 0);
     // Execute SendStream on the Reactor thread.
-    ssize_t doSendStreamInternal(StreamId streamId, const uint8_t* data, size_t len, bool end);
+    ssize_t sendStreamOnReactor(StreamId streamId, const uint8_t* data, size_t len, bool end);
     // Execute SetStreamObserver on the Reactor thread.
-    void doSetStreamObserverInternal(StreamId streamId, QuicStreamObserver* observer);
+    void setObserverOnReactor(StreamId streamId, QuicStreamObserver* observer);
 
     uint64_t id_;
     void* userData_ = nullptr;

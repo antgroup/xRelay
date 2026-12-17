@@ -51,7 +51,7 @@ public:
     // accounts for this payload until consumed, rejected, or transferred to wire.
     std::shared_ptr<void> reservePending(StreamId id, size_t bytes);
     void sendApplicationStream(StreamId stream, const uint8_t* data, size_t size, bool fin);
-    DatagramId sendDataGram(const uint8_t* data, size_t size) override;
+    DatagramId sendDatagram(const uint8_t* data, size_t size) override;
     size_t getDatagramMss() override
     {
         return maxMessageBytes_ - 1;
@@ -91,12 +91,12 @@ protected:
 
 private:
     friend class WebSocketStream;
-    std::shared_ptr<WebSocketStream> find(StreamId id);
-    bool commitStream(const std::shared_ptr<WebSocketStream>& stream,
-                      const uint8_t* data,
-                      size_t size,
-                      bool fin,
-                      const std::shared_ptr<void>& reservation = {});
+    std::shared_ptr<WebSocketStream> findOwnedStream(StreamId id);
+    bool openWireStream(const std::shared_ptr<WebSocketStream>& stream,
+                        const uint8_t* data,
+                        size_t size,
+                        bool fin,
+                        const std::shared_ptr<void>& reservation = {});
     std::shared_ptr<std::atomic<size_t>> pendingCounter(StreamId id);
     bool sendEnvelope(const WebSocketCodec::Envelope& envelope,
                       const std::shared_ptr<void>& reservation = {},
@@ -104,8 +104,8 @@ private:
                       bool firstStream = false);
     ssize_t sendBytes(StreamId id, const uint8_t* data, size_t size, bool fin);
 
-    void maybeFinish(const std::shared_ptr<WebSocketStream>& stream);
-    void finish(std::shared_ptr<WebSocketStream> stream);
+    void finishStreamIfReady(const std::shared_ptr<WebSocketStream>& stream);
+    void finishStream(std::shared_ptr<WebSocketStream> stream);
     bool fail(uint16_t code, const char* reason);
 
     TransportConnectionObserver* observer_ = nullptr;

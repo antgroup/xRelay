@@ -129,7 +129,7 @@ public:
         }
         if (localFin_)
             return end && !len ? 1 : -XQC_CLOSING;
-        const auto sent = pending_ ? (enqueuePendingSend(data, len, end) ? acceptedReturn(len) : -XQC_ENOBUF) : dosend(data, len, end);
+        const auto sent = pending_ ? (enqueuePendingSend(data, len, end) ? acceptedReturn(len) : -XQC_ENOBUF) : writeOrQueue(data, len, end);
         if (end && sent > 0) {
             localFin_ = true;
             markCloseInitiated();
@@ -211,7 +211,7 @@ public:
             auto item = std::move(pendingSends_.front());
             pendingSends_.pop_front();
             pendingBytes_ -= item.data.size();
-            if (dosend(item.data.data(), item.data.size(), item.end) < 0) {
+            if (writeOrQueue(item.data.data(), item.data.size(), item.end) < 0) {
                 return false;
             }
         }
@@ -354,7 +354,7 @@ private:
     }
 
 public:
-    ssize_t dosend(const uint8_t* data, size_t len, int fin)
+    ssize_t writeOrQueue(const uint8_t* data, size_t len, int fin)
     {
         if (closed_.load(std::memory_order_acquire) || !valid()) {
             return -XQC_CLOSING;

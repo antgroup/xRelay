@@ -181,7 +181,7 @@ namespace {
     {
         SubgroupHeader subgroup{0x35, 128, 99, 256, std::nullopt};
         Bytes out(256);
-        ASSERT_EQ(encodeSubgroup(out.data(), out.size(), subgroup), 6u);
+        ASSERT_EQ(encodeSubgroupHeader(out.data(), out.size(), subgroup), 6u);
         EXPECT_EQ(Bytes(out.begin(), out.begin() + 6), (Bytes{0x35, 0x80, 0x80, 99, 0x81, 0}));
         SubgroupObjectHeader object{};
         object.objectIdDelta = 128;

@@ -172,7 +172,7 @@ public:
         if (envelope.type == Type::Pong)
             return;
         if (envelope.type == Type::Datagram) {
-            if (service->sendDataGram(connection_, envelope.payload, envelope.payloadSize) == static_cast<DatagramId>(-1))
+            if (service->sendDatagram(connection_, envelope.payload, envelope.payloadSize) == static_cast<DatagramId>(-1))
                 fail("native QUIC datagram send rejected");
             return;
         }

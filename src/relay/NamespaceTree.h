@@ -16,7 +16,7 @@ public:
     ~NamespaceTree();
 
     bool eraseNode(const NamespacePath& path);
-    bool pruneEmptyUpwards(const NamespacePath& path);
+    bool pruneEmptyPath(const NamespacePath& path);
 
     std::shared_ptr<Track> findTrack(const FullTrackName& fullTrackName) const;
     std::shared_ptr<Track> ensureTrack(const FullTrackName& fullTrackName);
@@ -26,11 +26,11 @@ public:
 
     std::shared_ptr<Track> setTrackPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo);
     size_t removePublishers(const FullTrackName& fullTrackName, const PublisherFilter& filter, const PublisherRemoveEvent& event);
-    Session* queryPublisher(const FullTrackName& fullTrackName, const PublisherFilter& filter = {});
+    Session* findTrackPublisher(const FullTrackName& fullTrackName, const PublisherFilter& filter = {});
     RequestErrorCode addNamespacePublisher(const PublishNamespace& publishNamespace, Session* publisher);
     bool removeNamespacePublisher(const TrackNamespace& trackNamespace, Session* publisher, uint64_t requestId);
-    Session* queryNamespacePublisher(const TrackNamespace& trackNamespace) const;
-    std::vector<Session*> queryNamespacePublishers(const TrackNamespace& trackNamespace) const;
+    Session* findNamespacePublisher(const TrackNamespace& trackNamespace) const;
+    std::vector<Session*> findNamespacePublishers(const TrackNamespace& trackNamespace) const;
 
     bool addTrackSubscriber(const Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo);
     bool updateTrackSubscriber(const FullTrackName& fullTrackName, Session* sub, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
@@ -43,9 +43,9 @@ public:
     bool notifyFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk);
     size_t removeFetchers(const FullTrackName& fullTrackName, const FetcherFilter& filter, const FetcherRemoveEvent& event);
 
-    void publishExistingTracksToSubscriber(const TrackNamespace& trackNamespace, Session* session, bool forward = true);
+    void publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, bool forward = true);
     void sendExistingNamespaces(const TrackNamespace& prefix, Session* session, uint64_t requestId);
-    void publishNewTrackToSubscribers(const std::shared_ptr<Track>& track, const Publish& publish);
+    void publishNewTrack(const std::shared_ptr<Track>& track, const Publish& publish);
 
     std::shared_ptr<BizTrack> addBizEndpoint(const FullTrackName& name, Session& session, StreamId streamId);
     void removeBizEndpoint(const FullTrackName& name, Session& session, StreamId streamId);
@@ -54,7 +54,7 @@ private:
     class Node;
     Node* findNodeUnlocked(const NamespacePath& path) const;
     Node& ensureNodeUnlocked(const NamespacePath& path);
-    bool pruneEmptyUpwardsUnlock(const NamespacePath& path);
+    bool pruneEmptyPathUnlocked(const NamespacePath& path);
     void notifyNamespaceUnlocked(const TrackNamespace& name, bool done);
 
     std::unique_ptr<Node> root_;

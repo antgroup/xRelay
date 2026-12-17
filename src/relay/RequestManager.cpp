@@ -22,7 +22,7 @@ RequestManager::Binding* RequestManager::binding(uint64_t id)
     return it == byId_.end() ? nullptr : &it->second;
 }
 
-RequestManager::Binding* RequestManager::forStream(StreamId stream)
+RequestManager::Binding* RequestManager::bindingForStream(StreamId stream)
 {
     auto it = byStream_.find(stream);
     return it == byStream_.end() ? nullptr : binding(it->second);
@@ -43,7 +43,7 @@ std::optional<RequestManager::Binding> RequestManager::unbind(uint64_t id)
     return std::move(node.mapped());
 }
 
-std::optional<RequestManager::Binding> RequestManager::takeForStream(StreamId stream)
+std::optional<RequestManager::Binding> RequestManager::unbindStream(StreamId stream)
 {
     auto it = byStream_.find(stream);
     return it == byStream_.end() ? std::nullopt : unbind(it->second);
@@ -61,7 +61,7 @@ void RequestManager::clearStreams()
     peerRanges_.clear();
 }
 
-bool RequestManager::rememberPeerId(uint64_t id)
+bool RequestManager::acceptPeerId(uint64_t id)
 {
     const auto sequence = id >> 1;
     auto next = peerRanges_.upper_bound(sequence);
@@ -117,7 +117,7 @@ std::vector<RequestManager::DeferredEntry> RequestManager::takeDeferred()
     return deferred;
 }
 
-std::optional<RequestManager::Entry> RequestManager::take(uint64_t requestId)
+std::optional<RequestManager::Entry> RequestManager::takePending(uint64_t requestId)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = pendingById_.find(requestId);
@@ -130,14 +130,14 @@ std::optional<RequestManager::Entry> RequestManager::take(uint64_t requestId)
 
 std::optional<RequestManager::Cancelled> RequestManager::cancelPending(uint64_t requestId)
 {
-    auto pending = take(requestId);
+    auto pending = takePending(requestId);
     if (!pending)
         return std::nullopt;
     auto binding = unbind(requestId);
     return Cancelled{std::move(*pending), binding ? std::optional<StreamId>{binding->streamId} : std::nullopt};
 }
 
-std::optional<RequestManager::Entry> RequestManager::find(uint64_t requestId) const
+std::optional<RequestManager::Entry> RequestManager::findPending(uint64_t requestId) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = pendingById_.find(requestId);
@@ -147,7 +147,7 @@ std::optional<RequestManager::Entry> RequestManager::find(uint64_t requestId) co
     return it->second;
 }
 
-std::optional<RequestManager::Entry> RequestManager::findByKey(const RequestKey& key) const
+std::optional<RequestManager::Entry> RequestManager::findPending(const RequestKey& key) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto id = requestIdByKey_.find(key);

@@ -53,7 +53,7 @@ bool WebSocketServer::start()
         if (!owner->reactor)
             return fail();
         owner->adapter = std::make_unique<LwsReactorAdapter>(*owner->reactor, tsi);
-        if (!owner->reactor->enableQsynQueue(this, owner.get()))
+        if (!owner->reactor->enableQueue(this, owner.get()))
             return fail();
         owners_.push_back(std::move(owner));
     }

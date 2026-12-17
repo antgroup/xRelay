@@ -20,7 +20,7 @@ bool BizTrack::removeEndpoint(Session& session, StreamId streamId)
     return true;
 }
 
-BidiErrorCode BizTrack::onBizData(Session& source, StreamId streamId, const BizMessage& message)
+BidiErrorCode BizTrack::relayData(Session& source, StreamId streamId, const BizMessage& message)
 {
     const auto sender = endpoints_.find(&source);
     const auto& from = source.bizSession().member();

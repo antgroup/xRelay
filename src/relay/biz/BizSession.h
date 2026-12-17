@@ -11,11 +11,11 @@ class BizSession {
 public:
     explicit BizSession(Session& session);
 
-    void handleStreamCreate(StreamId streamId);
-    void handleStreamData(StreamId streamId, const uint8_t* data, size_t length, bool fin);
-    void handleStreamClose(StreamId streamId);
+    void ensureChannel(StreamId streamId);
+    void onStreamData(StreamId streamId, const uint8_t* data, size_t length, bool fin);
+    void onStreamClose(StreamId streamId);
     void onSessionClosing();
-    void onDetached();
+    void onSessionDetached();
 
     size_t streamCount() const
     {

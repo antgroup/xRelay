@@ -304,8 +304,8 @@ public:
     {
         publisher_.outstandingGroup = group;
     }
-    // Notify all subscribers that a new publisher has arrived.
-    void onUpdatePublisher();
+    // Notify waiting subscribers and start pending fetches.
+    void onPublisherReady();
     void removePublisher(const PublisherRemoveEvent& event);
     void setPublishParamsCache(const RelayParameters& params)
     {
@@ -329,8 +329,8 @@ public:
     void rejectPendingSubscribers(RequestErrorCode error);
     void clearSubscribers();
 
-    std::optional<bool> subscriberForward() const;
-    void notifyPublisherForward();
+    // Combine subscribers' forward and newGroup requests into a single REQUEST_UPDATE when needed.
+    void sendUpdateToPublisher();
 
     virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options) override;
     virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader) override;
@@ -345,22 +345,22 @@ public:
     virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
 
     bool addFetcher(Session* session, const Fetch& fetch);
-    void setFetchPublisher(Session* session);
+    void startPendingFetches(Session* session);
     bool updateFetchPriority(Session* session, uint64_t id, uint8_t priority);
     void migrateFetch(Session* session, uint64_t requestId, uint64_t timeoutMs);
     bool notifyFetchOk(Session* session, const FetchOk& fetchOk);
-    void receiveFetchStreamBegin(Session* source, uint64_t requestId, uint64_t streamId);
-    void receiveFetchObjectHeader(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
-    void receiveFetchObjectStatus(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
-    void receiveFetchObjectPayload(Session* source,
-                                   uint64_t requestId,
-                                   uint64_t streamId,
-                                   const FetchObjectHeader& objectHeader,
-                                   const uint8_t* payload,
-                                   size_t size,
-                                   bool objectComplete,
-                                   bool streamEof);
-    void receiveFetchStreamEnd(Session* source, uint64_t requestId, uint64_t streamId);
+    void onFetchStreamBegin(Session* source, uint64_t requestId, uint64_t streamId);
+    void onFetchObjectHeader(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
+    void onFetchObjectStatus(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
+    void onFetchObjectPayload(Session* source,
+                              uint64_t requestId,
+                              uint64_t streamId,
+                              const FetchObjectHeader& objectHeader,
+                              const uint8_t* payload,
+                              size_t size,
+                              bool objectComplete,
+                              bool streamEof);
+    void onFetchStreamEnd(Session* source, uint64_t requestId, uint64_t streamId);
     void onFetchSendResult(Session* session, uint64_t requestId, bool success);
     size_t removeFetchers(const FetcherFilter& filter, const FetcherRemoveEvent& event);
 
@@ -392,7 +392,7 @@ private:
     bool beginFetcherStream(TrackFetcher& fetcher);
     void finishFetchIfReady(FetcherIt fetcher);
     void failFetchRelay(FetcherIt fetcher, const char* reason);
-    void expireFetch(Session* session, uint64_t requestId);
+    void onFetchTimeout(Session* session, uint64_t requestId);
     void reportFetchFailure(TrackFetcher& fetcher, RequestErrorCode code, const std::string& reason);
     void removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& event);
 

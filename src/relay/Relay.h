@@ -52,9 +52,9 @@ public:
     virtual RequestErrorCode onPublishNamespace(Session* session, const PublishNamespace& publishNamespace) override;
     virtual void onPublishNamespaceDone(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) override;
     virtual RequestErrorCode onSubscribeNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) override;
-    virtual void sendExistingTracks(Session* session, const SubscribeNamespace& subscribeNamespace) override;
+    virtual void syncNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) override;
     virtual RequestErrorCode
-    onUnSubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) override;
+    onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) override;
 
     virtual std::shared_ptr<Track> onPublish(Session* session, const Publish& publish) override;
     virtual void onPublishOk(Session* session, const Publish& publish, const PublishOk& publishOk) override;
@@ -67,11 +67,11 @@ public:
     void onSubscribeError(Session* session, const FullTrackName& fullTrackName, RequestErrorCode error) override;
     void onPublisherLocation(Session*, const FullTrackName&, uint64_t, AbsoluteLocation) override;
     virtual void onSubscribeUpdate(Session* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) override;
-    virtual RequestErrorCode onUnSubscribe(Session* session, const FullTrackName& fullTrackName, uint64_t requestId) override;
+    virtual RequestErrorCode onUnsubscribe(Session* session, const FullTrackName& fullTrackName, uint64_t requestId) override;
     virtual std::optional<moq::RequestOk> trackStatus(const FullTrackName& name) override;
 
     virtual void onFetch(Session* session, const Fetch& fetch) override;
-    void onFetchTrackEmpty(const std::shared_ptr<Track>& track) override;
+    void onTrackEmpty(const std::shared_ptr<Track>& track) override;
     bool onFetchPriority(Session* session, const FullTrackName& name, uint64_t id, uint8_t priority) override;
     virtual void onFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk) override;
     virtual void onFetchError(Session* session, const FullTrackName& fullTrackName, const RequestError& error) override;
@@ -80,7 +80,7 @@ public:
     BidiErrorCode onBizOpen(Session* session, StreamId streamId, const FullTrackName& fullTrackName, std::shared_ptr<BizTrack>& track) override;
     virtual void onBizClose(Session* session, StreamId streamId, const FullTrackName& fullTrackName) override;
     virtual void onRequestGoAway(Session* session, const FullTrackName& name, uint64_t id, uint64_t timeoutMs) override;
-    void clearTrack(Session* session) override;
+    void onSessionClosing(Session* session) override;
 
 private:
     void scheduleIdleStreamScan(Transport& transport);

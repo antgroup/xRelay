@@ -290,7 +290,7 @@ private:
     std::vector<uint8_t> partial_;
 };
 
-size_t encodeSubgroup(uint8_t* data, size_t capacity, const SubgroupHeader& header);
+size_t encodeSubgroupHeader(uint8_t* data, size_t capacity, const SubgroupHeader& header);
 size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
 class SubgroupDecoder {
 public:

@@ -61,7 +61,7 @@ public:
 
     virtual std::string getCidString() override;
 
-    virtual DatagramId sendDataGram(const uint8_t* data, size_t size) override;
+    virtual DatagramId sendDatagram(const uint8_t* data, size_t size) override;
 
     virtual size_t getDatagramMss() override;
 

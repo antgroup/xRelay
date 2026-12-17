@@ -17,7 +17,7 @@ public:
         return endpoints_.empty();
     }
 
-    BidiErrorCode onBizData(Session& source, StreamId streamId, const BizMessage& message);
+    BidiErrorCode relayData(Session& source, StreamId streamId, const BizMessage& message);
 
 private:
     std::unordered_map<Session*, StreamId> endpoints_;

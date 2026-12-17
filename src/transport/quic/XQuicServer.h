@@ -307,7 +307,7 @@ public:
     {
         return true;
     }
-    bool onWriteable(int fd, void* arg)
+    bool onWritable(int fd, void* arg)
     {
         return true;
     }

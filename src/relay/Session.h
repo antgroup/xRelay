@@ -38,9 +38,9 @@ public:
     virtual RequestErrorCode onPublishNamespace(Session* session, const PublishNamespace& publishNamespace) = 0;
     virtual void onPublishNamespaceDone(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) = 0;
     virtual RequestErrorCode onSubscribeNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) = 0;
-    virtual void sendExistingTracks(Session* session, const SubscribeNamespace& subscribeNamespace) = 0;
+    virtual void syncNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) = 0;
     virtual RequestErrorCode
-    onUnSubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) = 0;
+    onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) = 0;
 
     virtual std::shared_ptr<Track> onPublish(Session* session, const Publish& publish) = 0;
     virtual void onPublishOk(Session* session, const Publish& publish, const PublishOk& publishOk) = 0;
@@ -53,11 +53,11 @@ public:
     virtual void onSubscribeError(Session* session, const FullTrackName& fullTrackName, RequestErrorCode error) = 0;
     virtual void onPublisherLocation(Session*, const FullTrackName&, uint64_t, AbsoluteLocation) = 0;
     virtual void onSubscribeUpdate(Session* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) = 0;
-    virtual RequestErrorCode onUnSubscribe(Session* session, const FullTrackName& fullTrackName, uint64_t requestId) = 0;
+    virtual RequestErrorCode onUnsubscribe(Session* session, const FullTrackName& fullTrackName, uint64_t requestId) = 0;
     virtual std::optional<moq::RequestOk> trackStatus(const FullTrackName& name) = 0;
 
     virtual void onFetch(Session* session, const Fetch& fetch) = 0;
-    virtual void onFetchTrackEmpty(const std::shared_ptr<Track>& track) = 0;
+    virtual void onTrackEmpty(const std::shared_ptr<Track>& track) = 0;
     virtual bool onFetchPriority(Session* session, const FullTrackName& name, uint64_t id, uint8_t priority) = 0;
     virtual void onFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk) = 0;
     virtual void onFetchError(Session* session, const FullTrackName& fullTrackName, const RequestError& error) = 0;
@@ -67,7 +67,7 @@ public:
     virtual void onBizClose(Session* session, StreamId streamId, const FullTrackName& fullTrackName) = 0;
 
     virtual void onRequestGoAway(Session* session, const FullTrackName& name, uint64_t id, uint64_t timeoutMs) = 0;
-    virtual void clearTrack(Session* session) = 0;
+    virtual void onSessionClosing(Session* session) = 0;
 };
 struct PubSubInfo
 {
@@ -144,10 +144,6 @@ public:
     void attachConnection(Transport* service, uint64_t connId, ConnectionType type);
     void detachConnection();
     void closeConnection(const std::string& reason, uint16_t closeCode = 1000);
-    std::weak_ptr<Session> getWeakPtr()
-    {
-        return weak_from_this();
-    }
 
     bool hasConnection() const
     {
@@ -204,7 +200,7 @@ public:
     void sendSubscribeOk(SubscribeOk subscribeOk);
     void onSubscribeUpdate(const SubscribeUpdate& subscribeUpdate);
     void cancelPendingSubscribe(const FullTrackName& name);
-    void onUnSubscribe(const UnSubscribe& unSubscribe);
+    void onUnsubscribe(const UnSubscribe& unSubscribe);
     void sendUnSubscribe(const FullTrackName& fullTrackName, const UnSubscribe& unSubscribe);
 
     void onFetch(const Fetch& fetch);
@@ -212,7 +208,7 @@ public:
     void onFetchOk(const FetchOk& fetchOk);
     bool sendFetchOk(const FetchOk& fetchOk);
     void onFetchCancel(const FetchCancel& fetchCancel);
-    void sendFetchCancel(const FetchCancel& fetchCancel);
+    void cancelFetch(const FetchCancel& fetchCancel);
 
     bool sendRequestUpdate(SubscribeUpdate subscribeUpdate);
 
@@ -288,29 +284,25 @@ public:
     {
         return closeReasonCode_;
     }
-    std::map<uint64_t, PubSubInfo>& getPubTrack()
+    std::map<uint64_t, PubSubInfo>& pubTracks()
     {
         return pubNodeMap_;
     }
-    std::map<uint64_t, PubSubInfo>& getSubTrack()
+    std::map<uint64_t, PubSubInfo>& subTracks()
     {
         return subNodeMap_;
     }
-    std::map<uint64_t, PubSubInfo>& getPubNamespace()
+    std::map<uint64_t, PubSubInfo>& pubNamespaces()
     {
         return pubNamespaceMap_;
     }
-    std::map<uint64_t, PubSubInfo>& getSubNamespace()
+    std::map<uint64_t, PubSubInfo>& subNamespaces()
     {
         return subNamespaceMap_;
     }
-    uint64_t getConnId() const
+    uint64_t connId() const
     {
         return connectionAlive_ ? connId_ : 0;
-    }
-    bool isConnectOk()
-    {
-        return status_ == SessionStatusSetupOk || status_ == SessionStatusConnected;
     }
     bool isSetupOk()
     {
@@ -332,14 +324,14 @@ public:
         logPreffix_ = "[S" + std::to_string(sessionId_) + "_" + roleStr(localRole_) + ":" + roleStr(remoteRole_) + "]";
     }
 
-    void clearSubContext(const std::string& fullTrackName, uint64_t requestId);
-    void clearTrack();
+    void clearSubscription(const std::string& fullTrackName, uint64_t requestId);
+    void clearResources();
 
 private:
     using RejectRequest = std::function<void(moq::RequestErrorCode)>;
     struct TrackOptions;
 
-    void handleNativeRequest(StreamId stream, const moq::Message& message);
+    void handleRequest(StreamId stream, const moq::Message& message);
     void handleTrackRequest(StreamId stream,
                             moq::Type type,
                             const moq::TrackRequest& request,
@@ -351,8 +343,8 @@ private:
                                 const moq::NamespaceRequest& request,
                                 const TrackOptions& options,
                                 const RejectRequest& reject);
-    void handleNativeFollowup(StreamId stream, const moq::Message& message);
-    void handleNativeResponse(uint64_t id, const moq::Message& message);
+    void handleFollowup(StreamId stream, const moq::Message& message);
+    void handleResponse(uint64_t id, const moq::Message& message);
     void handlePublisherState(uint64_t id, const moq::Parameters& parameters, bool updateAccepted);
     bool readTrackOptions(moq::Type type, const moq::Parameters& parameters, TrackOptions& options, const RejectRequest& reject);
     bool checkTokens(const moq::Parameters& parameters, const RejectRequest& reject);
@@ -364,16 +356,16 @@ private:
     RequestKey makeFetchRequestKey(uint64_t requestId) const;
     bool admitResource(std::optional<uint64_t> requestId = std::nullopt);
     bool acceptPeerRequest(uint64_t requestId);
-    bool openNativeRequest(uint64_t id, const moq::Message& message);
+    bool openRequest(uint64_t id, const moq::Message& message);
     bool bindRequest(uint64_t id, StreamId stream, bool withProperties = true);
-    bool sendNative(StreamId stream, const moq::Message& message, bool fin);
-    bool replyNative(uint64_t requestId, const moq::Message& message, bool fin = false);
+    bool sendMessage(StreamId stream, const moq::Message& message, bool fin);
+    bool reply(uint64_t requestId, const moq::Message& message, bool fin = false);
 
     bool scheduleRequestTimeout(uint64_t requestId, std::chrono::milliseconds timeout);
     void onRequestTimeout(uint64_t requestId);
     std::optional<RequestManager::Entry> cancelPendingRequest(uint64_t id);
-    void abortNativeRequest(uint64_t id);
-    void closeNativeRequest(StreamId stream);
+    void abortRequest(uint64_t id);
+    void endRequest(StreamId stream);
 
     void registerNamespaceSubscription(const SubscribeNamespace& subscribeNamespace);
     bool overlapsNamespace(const TrackNamespace& prefix, bool discovery, uint64_t id) const;
@@ -388,7 +380,7 @@ private:
     PublishAliasInstance* findPublication(uint64_t alias, std::optional<uint64_t> publication);
     std::shared_ptr<Track> findTrackByAlias(TrackAlias alias, const ReceivedMedia* stream);
     void retireMediaStream(const ReceivedMedia& stream);
-    void advancePublication(uint64_t alias, bool expire = false);
+    void finishPublishIfReady(uint64_t alias, bool expire = false);
     std::optional<SubgroupHeader> downstreamSubgroup(const std::string& name, SubgroupHeader subgroup);
 
     const FetchContext* findFetchContext(uint64_t requestId, FetchDirection direction) const;

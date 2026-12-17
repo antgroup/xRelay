@@ -86,7 +86,7 @@ bool Connection::openStreamWithId(StreamId streamId, MCStreamType type)
 
     // Post stream activation to the Reactor thread.
     auto activate = [this, streamId]() {
-        auto* s = getStreamInternal(streamId);
+        auto* s = findStream(streamId);
         if (!s || !s->isPending()) {
             return false;
         }
@@ -99,7 +99,7 @@ bool Connection::openStreamWithId(StreamId streamId, MCStreamType type)
 
         // Activate: flush buffered data and apply the pending observer.
         if (!s->markActive()) {
-            doCloseStreamInternal(streamId);
+            closeStreamOnReactor(streamId);
             return false;
         }
 
@@ -122,10 +122,10 @@ void Connection::closeStream(StreamId streamId, uint64_t reason)
 {
     // Post to the Reactor thread when called from another thread.
     if (reactor_ && !reactor_->isOnReactorThread()) {
-        runInReactor([this, streamId, reason]() { doCloseStreamInternal(streamId, reason); });
+        runInReactor([this, streamId, reason]() { closeStreamOnReactor(streamId, reason); });
         return;
     }
-    doCloseStreamInternal(streamId, reason);
+    closeStreamOnReactor(streamId, reason);
 }
 
 void Connection::registerStream(Stream* stream)
@@ -165,10 +165,10 @@ void Connection::setStreamObserver(StreamId streamId, QuicStreamObserver* observ
 {
     // Post to the Reactor thread when called from another thread.
     if (reactor_ && !reactor_->isOnReactorThread()) {
-        runInReactor([this, streamId, observer]() { doSetStreamObserverInternal(streamId, observer); });
+        runInReactor([this, streamId, observer]() { setObserverOnReactor(streamId, observer); });
         return;
     }
-    doSetStreamObserverInternal(streamId, observer);
+    setObserverOnReactor(streamId, observer);
 }
 
 MCStreamType Connection::getStreamType(StreamId streamId)
@@ -191,7 +191,7 @@ CreateDir Connection::getStreamCreateDir(StreamId streamId)
     return it->second->getCreateDirection();
 }
 
-Stream* Connection::getStreamInternal(StreamId streamId)
+Stream* Connection::findStream(StreamId streamId)
 {
     std::lock_guard<std::mutex> lk(streamMtx_);
     auto it = streams_.find(streamId);
@@ -320,10 +320,10 @@ bool Connection::ingressData(StreamId id, const uint8_t* bytes, size_t size, boo
         return true;
     if (transType() == QuicConnTypeWebSocket && before && native_ && (native_->control.setupReceived || native_->requests.count(id)))
         return ingressViolation(id, true, "websocket_before_setup", 4001);
-    return ingressNative(id, bytes, size, fin, before);
+    return routeStreamData(id, bytes, size, fin, before);
 }
 
-bool Connection::ingressNative(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)
+bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)
 {
     if (incomingMedia_.count(id))
         return ingressMedia(id, bytes, size, fin, false);
@@ -624,7 +624,7 @@ ssize_t Connection::sendStream(StreamId streamId, const uint8_t* data, size_t le
     TRANSPORT_LOG_DEBUG("[Connection][SendStream] conn:%lu streamId:%lu len:%zu fin:%d", id_, streamId, len, end);
     // Execute directly on the Reactor thread.
     if (!reactor_ || reactor_->isOnReactorThread()) {
-        return doSendStreamInternal(streamId, data, len, end);
+        return sendStreamOnReactor(streamId, data, len, end);
     }
 
     constexpr size_t kMaxQueuedSendBytes = 16 * 1024 * 1024;
@@ -649,7 +649,7 @@ ssize_t Connection::sendStream(StreamId streamId, const uint8_t* data, size_t le
         dataCopy.assign(data, data + len);
     }
     bool ok = runInReactor([this, streamId, dataCopy = std::move(dataCopy), end, reservation]() {
-        doSendStreamInternal(streamId, dataCopy.data(), dataCopy.size(), end);
+        sendStreamOnReactor(streamId, dataCopy.data(), dataCopy.size(), end);
     });
     return ok ? static_cast<ssize_t>(len) : -1;
 }
@@ -669,7 +669,7 @@ void Connection::expireSubgroup(const SubgroupHeader& subgroup)
         }
     }
     if (id)
-        doCloseStreamInternal(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
+        closeStreamOnReactor(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
 }
 
 uint64_t Connection::subgroupCount(uint64_t alias) const
@@ -685,7 +685,7 @@ void Connection::releaseSubgroups(uint64_t alias)
         const auto id = it->second;
         it = subgroups_.erase(it);
         if (id)
-            doCloseStreamInternal(id);
+            closeStreamOnReactor(id);
     }
     subgroupCounts_.erase(alias);
 }
@@ -703,18 +703,18 @@ ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
             moq::getSubgroupStreamType(SubgroupIDFormat::Present, options.hasProperties, options.hasEndOfGroup, options.priorityPresent));
     }
     uint8_t bytes[32];
-    const int encoded = moq::encodeSubgroup(bytes, sizeof(bytes), header);
+    const int encoded = moq::encodeSubgroupHeader(bytes, sizeof(bytes), header);
     if (encoded <= 0)
         return -1;
     const auto id = openStream(MCUniStream);
-    auto* stream = getStreamInternal(id);
+    auto* stream = findStream(id);
     if (!stream)
         return -ENOSPC;
     stream->subgroupKey_ = key;
     subgroups_.emplace(key, id);
-    const auto sent = doSendStreamInternal(id, bytes, encoded, false);
+    const auto sent = sendStreamOnReactor(id, bytes, encoded, false);
     if (sent <= 0) {
-        doCloseStreamInternal(id);
+        closeStreamOnReactor(id);
         return -1;
     }
     ++subgroupCounts_[header.trackAlias.value];
@@ -728,14 +728,14 @@ ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, Subgroup
     if (it == subgroups_.end())
         return 0;
     const auto id = it->second;
-    auto* stream = getStreamInternal(id);
+    auto* stream = findStream(id);
     if (!stream || (stream->lastObjectId_ && object.objectId <= *stream->lastObjectId_)) {
-        doCloseStreamInternal(id);
+        closeStreamOnReactor(id);
         return -1;
     }
     stream->objectDeadline_ = subgroup.deadline;
     if (stream->objectDeadline_ != moq::Clock::time_point::max() && moq::Clock::now() >= stream->objectDeadline_) {
-        doCloseStreamInternal(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
+        closeStreamOnReactor(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
         subgroups_[key] = 0;
         return 0;
     }
@@ -747,14 +747,14 @@ ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, Subgroup
         expanded.resize(MEDIA_BUFFER_NAX_LEN + 16);
         encoded = moq::encodeObjectHeader(expanded.data(), expanded.size(), subgroup, object);
     }
-    const auto sent = encoded > 0 ? doSendStreamInternal(id, expanded.empty() ? bytes : expanded.data(), encoded, fin) : -1;
+    const auto sent = encoded > 0 ? sendStreamOnReactor(id, expanded.empty() ? bytes : expanded.data(), encoded, fin) : -1;
     if (sent <= 0) {
-        doCloseStreamInternal(id);
+        closeStreamOnReactor(id);
         return -1;
     }
     if (fin)
         subgroups_.erase(key);
-    else if (auto* live = getStreamInternal(id))
+    else if (auto* live = findStream(id))
         live->lastObjectId_ = object.objectId;
     return sent;
 }
@@ -790,16 +790,16 @@ ssize_t Connection::relayObjectPayload(const SubgroupHeader& subgroup, const uin
             subgroups_.erase(it);
         return 0;
     }
-    auto* stream = getStreamInternal(id);
+    auto* stream = findStream(id);
     if (size && stream && stream->objectDeadline_ != moq::Clock::time_point::max() && moq::Clock::now() >= stream->objectDeadline_) {
-        doCloseStreamInternal(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
+        closeStreamOnReactor(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
         if (!fin)
             subgroups_[key] = 0;
         return 0;
     }
-    const auto sent = doSendStreamInternal(id, data, size, fin);
+    const auto sent = sendStreamOnReactor(id, data, size, fin);
     if (sent <= 0) {
-        doCloseStreamInternal(id);
+        closeStreamOnReactor(id);
         return -1;
     }
     if (fin)
@@ -822,7 +822,7 @@ ssize_t Connection::relayFetchStreamBegin(uint64_t requestId)
     if (encoded <= 0)
         return -1;
     const auto id = openStream(MCUniStream);
-    auto* stream = getStreamInternal(id);
+    auto* stream = findStream(id);
     if (!stream)
         return -1;
     stream->fetchSendRequestId_ = requestId;
@@ -843,9 +843,9 @@ ssize_t Connection::relayFetchObjectPayload(uint64_t requestId, const uint8_t* d
     if (!size && !fin)
         return 1;
     const auto id = it->second;
-    const auto sent = doSendStreamInternal(id, data, size, fin);
+    const auto sent = sendStreamOnReactor(id, data, size, fin);
     if (sent <= 0) {
-        doCloseStreamInternal(id);
+        closeStreamOnReactor(id);
         return -1;
     }
     // The parser also emits a stream-end event. Preserve the accepted FIN
@@ -873,7 +873,7 @@ void Connection::relayFetchAbort(uint64_t requestId, uint64_t reason)
     const auto id = it->second;
     fetchSendStreams_.erase(it);
     if (id)
-        doCloseStreamInternal(id, reason);
+        closeStreamOnReactor(id, reason);
 }
 
 ssize_t Connection::relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
@@ -882,7 +882,7 @@ ssize_t Connection::relayDatagram(const DatagramObjectHeader& header, const uint
         return 0;
     uint8_t bytes[kRelayHeaderBufferSize];
     const int encoded = moq::encodeDatagram(bytes, sizeof(bytes), header, payload, size);
-    if (encoded <= 0 || sendDataGram(bytes, static_cast<size_t>(encoded)) == static_cast<DatagramId>(-1))
+    if (encoded <= 0 || sendDatagram(bytes, static_cast<size_t>(encoded)) == static_cast<DatagramId>(-1))
         return -1;
     return encoded;
 }
@@ -903,9 +903,9 @@ bool Connection::runInReactor(std::function<void()> task)
 
 // ---- Private methods executed on the Reactor thread ----
 
-void Connection::doCloseStreamInternal(StreamId streamId, uint64_t reason)
+void Connection::closeStreamOnReactor(StreamId streamId, uint64_t reason)
 {
-    auto* stream = getStreamInternal(streamId);
+    auto* stream = findStream(streamId);
     if (stream) {
         stream->resetCode_ = reason;
         unregisterStream(stream);
@@ -913,22 +913,22 @@ void Connection::doCloseStreamInternal(StreamId streamId, uint64_t reason)
     }
 }
 
-ssize_t Connection::doSendStreamInternal(StreamId streamId, const uint8_t* data, size_t len, bool end)
+ssize_t Connection::sendStreamOnReactor(StreamId streamId, const uint8_t* data, size_t len, bool end)
 {
-    auto* stream = getStreamInternal(streamId);
+    auto* stream = findStream(streamId);
     if (!stream)
         return -1;
     ssize_t ret = stream->send(data, len, end);
     if (ret < 0) {
         // An earlier partial write cannot be rolled back. Never continue after a gap.
-        doCloseStreamInternal(streamId);
+        closeStreamOnReactor(streamId);
     }
     return ret;
 }
 
-void Connection::doSetStreamObserverInternal(StreamId streamId, QuicStreamObserver* observer)
+void Connection::setObserverOnReactor(StreamId streamId, QuicStreamObserver* observer)
 {
-    auto* stream = getStreamInternal(streamId);
+    auto* stream = findStream(streamId);
     if (stream) {
         stream->setObserver(observer);
     }

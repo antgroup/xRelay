@@ -13,7 +13,7 @@ namespace {
 using SendFetchSignature = std::optional<uint64_t> (Session::*)(Fetch, std::weak_ptr<Track>);
 using SendFetchOkSignature = bool (Session::*)(const FetchOk&);
 using AddFetcherSignature = bool (Track::*)(Session*, const Fetch&);
-using SetFetchPublisherSignature = void (Track::*)(Session*);
+using StartPendingFetchesSignature = void (Track::*)(Session*);
 using NotifyFetchOkSignature = bool (Track::*)(Session*, const FetchOk&);
 using RemoveFetchersSignature = size_t (Track::*)(const FetcherFilter&, const FetcherRemoveEvent&);
 using FetchContextsSignature = const std::map<uint64_t, Session::FetchContext>& (Session::*)() const;
@@ -21,7 +21,7 @@ using FetchContextsSignature = const std::map<uint64_t, Session::FetchContext>& 
 static_assert(std::is_same_v<decltype(&Session::sendFetch), SendFetchSignature>);
 static_assert(std::is_same_v<decltype(&Session::sendFetchOk), SendFetchOkSignature>);
 static_assert(std::is_same_v<decltype(&Track::addFetcher), AddFetcherSignature>);
-static_assert(std::is_same_v<decltype(&Track::setFetchPublisher), SetFetchPublisherSignature>);
+static_assert(std::is_same_v<decltype(&Track::startPendingFetches), StartPendingFetchesSignature>);
 static_assert(std::is_same_v<decltype(&Track::notifyFetchOk), NotifyFetchOkSignature>);
 static_assert(std::is_same_v<decltype(&Track::removeFetchers), RemoveFetchersSignature>);
 static_assert(std::is_same_v<decltype(&Session::fetchContexts), FetchContextsSignature>);
@@ -54,11 +54,11 @@ struct HasOnFetchError<T, std::void_t<decltype(&T::onFetchError)>> : std::true_t
 };
 
 template <typename T, typename = void>
-struct HasSendFetchCancel : std::false_type
+struct HasCancelFetch : std::false_type
 {
 };
 template <typename T>
-struct HasSendFetchCancel<T, std::void_t<decltype(&T::sendFetchCancel)>> : std::true_type
+struct HasCancelFetch<T, std::void_t<decltype(&T::cancelFetch)>> : std::true_type
 {
 };
 
@@ -137,7 +137,7 @@ struct HasCancelFetcher<T, std::void_t<decltype(&T::cancel_fetcher)>> : std::tru
 static_assert(!HasSendFetch<TrackFetcher>::value);
 static_assert(!HasOnFetchOk<TrackFetcher>::value);
 static_assert(!HasOnFetchError<TrackFetcher>::value);
-static_assert(!HasSendFetchCancel<TrackFetcher>::value);
+static_assert(!HasCancelFetch<TrackFetcher>::value);
 static_assert(!HasFail<TrackFetcher>::value);
 static_assert(!HasFinish<TrackFetcher>::value);
 static_assert(!HasSourceSession<TrackPublisher>::value);
@@ -200,9 +200,9 @@ TEST(FetchControlTest, SupportsMultipleRangesWithSessionLocalRequestIds)
     EXPECT_TRUE(firstSessionRequests.addPending(4, RequestManager::FetchRequestContext{secondFetch}) == RequestManager::AddResult::Added);
     EXPECT_TRUE(secondSessionRequests.addPending(2, RequestManager::FetchRequestContext{firstFetch}) == RequestManager::AddResult::Added);
 
-    const auto first = firstSessionRequests.take(2);
-    const auto second = firstSessionRequests.take(4);
-    const auto sameRequestIdInSecondSession = secondSessionRequests.take(2);
+    const auto first = firstSessionRequests.takePending(2);
+    const auto second = firstSessionRequests.takePending(4);
+    const auto sameRequestIdInSecondSession = secondSessionRequests.takePending(2);
     EXPECT_TRUE(first.has_value());
     EXPECT_TRUE(second.has_value());
     EXPECT_TRUE(sameRequestIdInSecondSession.has_value());

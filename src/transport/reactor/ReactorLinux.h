@@ -276,7 +276,7 @@ public:
         delFd(fd, obs, context);
     }
 
-    bool enableQsynQueue(ReactorObserver* obs, void* context, QueueType type) override
+    bool enableQueue(ReactorObserver* obs, void* context, QueueType type) override
     {
         if (!obs || queueEnabled_)
             return false;

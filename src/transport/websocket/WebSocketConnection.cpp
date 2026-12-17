@@ -33,7 +33,7 @@ public:
     {
         pending_ = false;
         if (direction_ == CreateDir::Positive && connection_.callbacks_.streamCreate) {
-            auto keepAlive = connection_.find(streamId_);
+            auto keepAlive = connection_.findOwnedStream(streamId_);
             connection_.callbacks_.streamCreate(streamId_, type_, direction_);
         }
         return true;
@@ -77,7 +77,7 @@ WebSocketConnection::~WebSocketConnection()
     shutdown();
 }
 
-std::shared_ptr<WebSocketStream> WebSocketConnection::find(StreamId id)
+std::shared_ptr<WebSocketStream> WebSocketConnection::findOwnedStream(StreamId id)
 {
     auto it = streams_.find(id);
     return it == streams_.end() ? nullptr : it->second;
@@ -108,9 +108,9 @@ bool WebSocketConnection::doActivateStream(Stream* shell)
     auto weak = weak_from_this();
     auto* task = new std::function<void()>([weak, id = stream->getStreamId()] {
         if (auto connection = weak.lock()) {
-            auto pending = connection->find(id);
+            auto pending = connection->findOwnedStream(id);
             if (pending && !pending->wireOpened_ && !connection->isClosed())
-                connection->commitStream(pending, nullptr, 0, false);
+                connection->openWireStream(pending, nullptr, 0, false);
         }
     });
     if (getReactor()->pushQueue(task) != 0) {
@@ -122,11 +122,11 @@ bool WebSocketConnection::doActivateStream(Stream* shell)
     return true;
 }
 
-bool WebSocketConnection::commitStream(const std::shared_ptr<WebSocketStream>& stream,
-                                       const uint8_t* data,
-                                       size_t size,
-                                       bool fin,
-                                       const std::shared_ptr<void>& reservation)
+bool WebSocketConnection::openWireStream(const std::shared_ptr<WebSocketStream>& stream,
+                                         const uint8_t* data,
+                                         size_t size,
+                                         bool fin,
+                                         const std::shared_ptr<void>& reservation)
 {
     if (isClosed() || stream->terminal_ || stream->wireOpened_)
         return false;
@@ -191,11 +191,11 @@ bool WebSocketConnection::sendEnvelope(const Envelope& envelope,
             std::shared_ptr<void>(stream.get(), [weak = weak_from_this(), id = stream->getStreamId(), guard = reservation](void*) mutable {
                 guard.reset();
                 if (auto connection = weak.lock()) {
-                    auto active = connection->find(id);
+                    auto active = connection->findOwnedStream(id);
                     if (active) {
                         --active->queuedMessages_;
                         if (!connection->isClosed())
-                            connection->maybeFinish(active);
+                            connection->finishStreamIfReady(active);
                     }
                 }
             });
@@ -217,7 +217,7 @@ void WebSocketConnection::sendApplicationStream(StreamId id, const uint8_t* data
 
 ssize_t WebSocketConnection::sendBytes(StreamId id, const uint8_t* data, size_t size, bool fin)
 {
-    auto stream = find(id);
+    auto stream = findOwnedStream(id);
     if (!stream || isClosed() || stream->terminal_ || (size && !data) || (stream->type_ == MCUniStream && stream->direction_ != CreateDir::Positive))
         return -1;
     // Payload+FIN may be followed by the parser's separate EOS notification.
@@ -235,11 +235,11 @@ ssize_t WebSocketConnection::sendBytes(StreamId id, const uint8_t* data, size_t 
         const uint64_t next = nextLocalId_[stream->type_ == MCUniStream];
         const size_t capacity = std::min(maxMessageBytes_, WebSocketCodec::kStreamChunkBytes) - 1 - WebSocketCodec::varintSize(next);
         const size_t first = std::min(size, capacity);
-        if (!commitStream(stream, data, first, fin && first == size, reservation))
+        if (!openWireStream(stream, data, first, fin && first == size, reservation))
             return -1;
         offset = first;
         if (first == size) {
-            maybeFinish(stream);
+            finishStreamIfReady(stream);
             return size ? static_cast<ssize_t>(size) : 1;
         }
     }
@@ -259,11 +259,11 @@ ssize_t WebSocketConnection::sendBytes(StreamId id, const uint8_t* data, size_t 
         if (last)
             break;
     }
-    maybeFinish(stream);
+    finishStreamIfReady(stream);
     return size ? static_cast<ssize_t>(size) : 1;
 }
 
-DatagramId WebSocketConnection::sendDataGram(const uint8_t* data, size_t size)
+DatagramId WebSocketConnection::sendDatagram(const uint8_t* data, size_t size)
 {
     if (!data || !size || size > getDatagramMss() || isClosed())
         return static_cast<DatagramId>(-1);
@@ -319,7 +319,7 @@ bool WebSocketConnection::receive(const uint8_t* data, size_t size)
     if (mapping == wireStreams_.end()) {
         return fail(4001, "stream is not active");
     }
-    auto stream = find(mapping->second);
+    auto stream = findOwnedStream(mapping->second);
     if (!stream)
         return fail(4006, "missing stream mapping");
     if (envelope.type == Type::Reset) {
@@ -327,7 +327,7 @@ bool WebSocketConnection::receive(const uint8_t* data, size_t size)
                             static_cast<unsigned long>(envelope.reason));
         if (callbacks_.discardPending)
             callbacks_.discardPending(stream->wireId_);
-        finish(stream);
+        finishStream(stream);
         return !isClosed();
     }
     if ((stream->type_ == MCUniStream && stream->direction_ == CreateDir::Positive) || stream->peerFin_)
@@ -338,19 +338,19 @@ bool WebSocketConnection::receive(const uint8_t* data, size_t size)
     if ((envelope.payloadSize || fin) && callbacks_.streamData)
         callbacks_.streamData(stream->getStreamId(), envelope.payload, envelope.payloadSize, fin);
     if (fin)
-        maybeFinish(stream);
+        finishStreamIfReady(stream);
     return !isClosed();
 }
 
-void WebSocketConnection::maybeFinish(const std::shared_ptr<WebSocketStream>& stream)
+void WebSocketConnection::finishStreamIfReady(const std::shared_ptr<WebSocketStream>& stream)
 {
     const bool finished = stream->type_ == MCUniStream ? (stream->direction_ == CreateDir::Positive ? stream->localFin_ : stream->peerFin_) :
                                                          (stream->localFin_ && stream->peerFin_);
     if (finished && !stream->terminal_ && stream->queuedMessages_ == 0)
-        finish(stream);
+        finishStream(stream);
 }
 
-void WebSocketConnection::finish(std::shared_ptr<WebSocketStream> stream)
+void WebSocketConnection::finishStream(std::shared_ptr<WebSocketStream> stream)
 {
     if (stream->terminal_)
         return;
@@ -372,7 +372,7 @@ void WebSocketConnection::finish(std::shared_ptr<WebSocketStream> stream)
 void WebSocketConnection::doCloseStream(Stream* value)
 {
     auto* raw = static_cast<WebSocketStream*>(value);
-    auto stream = find(raw->getStreamId());
+    auto stream = findOwnedStream(raw->getStreamId());
     if (!stream) {
         // A shell rejected before activation has not entered our owning map.
         delete raw;
@@ -383,7 +383,7 @@ void WebSocketConnection::doCloseStream(Stream* value)
 
 void WebSocketConnection::resetStream(StreamId id, uint64_t reason)
 {
-    auto stream = find(id);
+    auto stream = findOwnedStream(id);
     if (!stream || stream->terminal_)
         return;
     if (reason > WebSocketCodec::kMaxVarint) {
@@ -394,7 +394,7 @@ void WebSocketConnection::resetStream(StreamId id, uint64_t reason)
         callbacks_.discardPending(stream->wireId_);
     if (!isClosed() && stream->wireOpened_)
         sendEnvelope({Type::Reset, stream->wireId_, reason, nullptr, 0});
-    finish(stream);
+    finishStream(stream);
 }
 
 bool WebSocketConnection::fail(uint16_t code, const char* reason)
@@ -422,5 +422,5 @@ void WebSocketConnection::shutdown()
     shutdown_ = true;
     closed_.store(true);
     while (!streams_.empty())
-        finish(streams_.begin()->second);
+        finishStream(streams_.begin()->second);
 }

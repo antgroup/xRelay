@@ -62,7 +62,7 @@ using it asynchronously.
 | `connect(connCfg)` | Start a connection and return its ID. An observer callback reports the result. |
 | `openStream(connId, type)` | Reserve an ID and queue the open operation. Stream callbacks report the outcome. |
 | `sendStream(connId, streamId, data, size, end)` | Send stream data. Set `end` to finish the send direction. |
-| `sendDataGram(connId, data, size)` | Send a datagram. |
+| `sendDatagram(connId, data, size)` | Send a datagram. |
 | `getConnStats(connId, callback)` | Take a snapshot on the connection owner and post it to the application Reactor. |
 | `runInReactor(task)` | Run a business task on the application Reactor using the application queue budget for cross-thread work. |
 | `closeStream(connId, streamId)`, `closeConnection(connId)` | Request closure of a stream or connection. |

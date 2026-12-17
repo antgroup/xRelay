@@ -617,7 +617,7 @@ TEST_F(NativeQuicTest, NativePublishSubscribeAndForwardOverQuic)
     ASSERT_TRUE(sub->wait(
         [&] { return std::any_of(sub->finished.begin(), sub->finished.end(), [&](StreamId id) { return sub->received[id] == expected; }); }));
     const Bytes datagram{0x0c, 0x80, 0x80, 100, 'd'};
-    ASSERT_NE(pub->endpoint->sendDataGram(pub->conn, datagram.data(), datagram.size()), static_cast<DatagramId>(-1));
+    ASSERT_NE(pub->endpoint->sendDatagram(pub->conn, datagram.data(), datagram.size()), static_cast<DatagramId>(-1));
     ASSERT_TRUE(sub->wait([&] { return sub->datagram == Bytes{0x0c, 0, 100, 'd'}; }));
 
     pub->send(p, {0xb, 0, 3, 2, 2, 0}, true);

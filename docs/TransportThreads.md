@@ -32,7 +32,7 @@ and releases the connection ID after the callback returns.
 For example, an incoming `SUBSCRIBE` follows this path on the application Reactor.
 
 ```text
-Session::onMoqMessage → handleNativeRequest → handleTrackRequest
+Session::onMoqMessage → handleRequest → handleTrackRequest
   → Session::onSubscribe → Relay::onSubscribe → NamespaceTree::addTrackSubscriber
 ```
 
