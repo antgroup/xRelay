@@ -296,7 +296,7 @@ size_t NamespaceTree::removePublishers(const FullTrackName& fullTrackName, const
     }
     track->removePublisher(resolvedEvent);
     if (event.clearSessionContext && publisherSession) {
-        publisherSession->pubTracks().erase(requestId);
+        publisherSession->clearPublication(requestId);
     }
     if (track->empty()) {
         node->eraseTrack(fullTrackName.trackName);
@@ -328,7 +328,7 @@ RequestErrorCode NamespaceTree::addNamespacePublisher(const PublishNamespace& pu
         }
         MOQ_LOG_WARN(
             "[Namespace][add_namespace_publisher] session already published namespace, ns:{} existingRequestId:{} incomingRequestId:{} session:{}",
-            publishNamespace.trackNamespace.describe(), current->requestId, publishNamespace.requestId, publisher->logPrefix_);
+            publishNamespace.trackNamespace.describe(), current->requestId, publishNamespace.requestId, publisher->logPrefix());
         return RequestErrorCode::UNINTERESTED;
     }
 
@@ -336,7 +336,7 @@ RequestErrorCode NamespaceTree::addNamespacePublisher(const PublishNamespace& pu
     if (publishers.size() == 1)
         notifyNamespaceUnlocked(publishNamespace.trackNamespace, false);
     MOQ_LOG_INFO("[Namespace][add_namespace_publisher] ns:{} requestId:{} session:{}", publishNamespace.trackNamespace.describe(),
-                 publishNamespace.requestId, publisher->logPrefix_);
+                 publishNamespace.requestId, publisher->logPrefix());
     return RequestErrorCode::NO_ERROR;
 }
 
@@ -366,7 +366,7 @@ bool NamespaceTree::removeNamespacePublisher(const TrackNamespace& trackNamespac
         notifyNamespaceUnlocked(trackNamespace, true);
     pruneEmptyPathUnlocked(trackNamespace.segments);
     MOQ_LOG_INFO("[Namespace][remove_namespace_publisher] ns:{} requestId:{} session:{}", trackNamespace.describe(), requestId,
-                 publisher->logPrefix_);
+                 publisher->logPrefix());
     return true;
 }
 
@@ -476,7 +476,7 @@ size_t NamespaceTree::removeSubscribers(const FullTrackName& fullTrackName, cons
 
         for (const auto& subscriber : removedNamespaceSubscribers) {
             if (event.shouldClearSessionContext() && subscriber.session) {
-                subscriber.session->subNamespaces().erase(subscriber.requestId);
+                subscriber.session->clearNamespaceSubscription(subscriber.requestId);
             }
         }
     }
@@ -611,7 +611,7 @@ void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, 
                                              [session](const TrackSubscriber& subscriber) { return subscriber.session == session; });
             if (subscriberIt != track->subscribers().end()) {
                 MOQ_LOG_INFO("[Namespace][publish_existing_tracks_to_subscriber] skip existing subscriber, ftn:{}, session:{}",
-                             FullTrackName{track->trackNamespace_, track->trackName_}.describe(), session->logPrefix_);
+                             FullTrackName{track->trackNamespace_, track->trackName_}.describe(), session->logPrefix());
                 continue;
             }
             session->sendPublish(track->makePublish(forward), track->publisher().seqTimestamp);

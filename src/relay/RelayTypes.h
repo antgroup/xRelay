@@ -38,9 +38,6 @@ struct PublishDone
     PublishDoneStatusCode statusCode;
     uint64_t streamCount{0};
     std::string reasonPhrase;
-
-    // Nonstandard; used only to pass parameters to the Relay.
-    std::optional<FullTrackName> fullTrackName;
 };
 
 struct UnSubscribe
@@ -86,9 +83,6 @@ struct SubscribeUpdate
 {
     uint64_t requestId{0};
     uint64_t subscriptionRequestId{0};
-    std::optional<AbsoluteLocation> start;
-    std::optional<uint64_t> endGroup;
-    uint8_t priority{128};
     std::optional<bool> forward;
     moq::Filters filters;
     bool changeFilters = false;
@@ -97,6 +91,11 @@ struct SubscribeUpdate
     std::optional<uint64_t> newGroup;
     std::optional<moq::Fill> fill;
     moq::DeliveryTimeouts timeouts;
+
+    bool hasPublisherUpdate() const
+    {
+        return forward.has_value() || newGroup.has_value() || subscriberPriority.has_value();
+    }
 };
 
 struct RequestOk

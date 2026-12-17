@@ -169,7 +169,7 @@ std::optional<SubscribeUpdate> RequestManager::acceptUpdateResponse(uint64_t id)
     if (it == bindingsById_.end() || !it->second.pendingUpdate)
         return std::nullopt;
     auto next = std::move(it->second.pendingUpdate);
-    if (!next->forward && !next->newGroup && !next->subscriberPriority)
+    if (!next->hasPublisherUpdate())
         return std::nullopt;
     return std::move(*next);
 }

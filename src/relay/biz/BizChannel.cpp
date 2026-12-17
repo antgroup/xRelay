@@ -179,8 +179,7 @@ ErrorCode BizChannel::handleMessage(BizMessage message)
             return failProtocol("CLOSE_OK final message count mismatch");
         }
         status_ = Status::CLOSED;
-        auto& connection = session_.session_;
-        if (!transportEndSent_ && connection.transport_->sendStream(connection.connId_, streamId_, nullptr, 0, true) <= 0) {
+        if (!transportEndSent_ && !session_.sendStream(streamId_, nullptr, 0, true)) {
             return ErrorCode::INTERNAL_ERROR;
         }
         transportEndSent_ = true;
@@ -240,7 +239,6 @@ ErrorCode BizChannel::handleData(BizMessage message)
 
 bool BizChannel::sendMessage(const BizMessage& message, bool fin)
 {
-    auto& connection = session_.session_;
     const size_t capacity = message.type == BizMsgType::DATA ?
                                 message.payloadLength + message.from.size() + message.to.size() + kMaxFrameHeaderLength :
                                 kControlBufferMaxLength;
@@ -267,7 +265,7 @@ bool BizChannel::sendMessage(const BizMessage& message, bool fin)
         default:
             return false;
     }
-    return length > 0 && connection.transport_->sendStream(connection.connId_, streamId_, encoded.data(), length, fin) > 0;
+    return length > 0 && session_.sendStream(streamId_, encoded.data(), length, fin);
 }
 
 bool BizChannel::isClosing() const
@@ -314,7 +312,7 @@ bool BizChannel::ensureReceiveCapacity(size_t required)
 
 ErrorCode BizChannel::failProtocol(const char* reason)
 {
-    MOQ_LOG_WARN("{}[BizChannel] streamId:{} protocol error: {}", session_.session_.logPrefix_, streamId_, reason);
+    MOQ_LOG_WARN("{}[BizChannel] streamId:{} protocol error: {}", session_.session_.logPrefix(), streamId_, reason);
     return ErrorCode::PROTOCOL_VIOLATION;
 }
 

@@ -35,6 +35,7 @@ private:
     void onBizReady(const FullTrackName& name);
     BidiErrorCode onBizData(BizChannel& channel, const BizMessage& message);
     void onChannelClosing(BizChannel& channel);
+    bool sendStream(StreamId streamId, const uint8_t* data, size_t length, bool fin);
     void resetChannel(BizChannel& channel);
     bool scheduleChannelTimeout(StreamId streamId, bool opening);
     void onChannelTimeout(StreamId streamId, bool opening);

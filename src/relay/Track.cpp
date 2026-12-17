@@ -258,7 +258,7 @@ void Track::removePublisher(const PublisherRemoveEvent& event)
     if (publisher_.session) {
         publisher_.session->unbindTrackAlias(sourceAlias_, removedRequestId);
         if (event.reason == PublisherRemoveReason::Replaced) {
-            publisher_.session->pubTracks().erase(removedRequestId);
+            publisher_.session->clearPublication(removedRequestId);
         }
     }
     if (!publisher_.publishDoneSent) {
@@ -303,7 +303,6 @@ bool Track::addSubscriber(Session* s, const moq::Subscribe& subscribe, const Sub
     subscriber.newGroup = subscribe.newGroup;
     subscriber.priority = subscribe.priority;
     subscriber.forward = subscribe.forward;
-    subscriber.sessionLogPrefix = s->logPrefix_;
     MOQ_LOG_DEBUG("[TRACE][SUB_ADD] ns:{} track:{} sub_session={} publisher.session={} existing_subs={} — BEFORE add subscriber",
                   trackNamespace_.describe(), trackName_, (void*)s, (void*)publisher_.session, subscribers_.size());
 
@@ -511,8 +510,6 @@ void Track::sendUpdateToPublisher()
     if (outgoing.newGroup && std::none_of(publisher_.properties.begin(), publisher_.properties.end(),
                                           [](const auto& p) { return p.type == moq::kDynamicGroups && std::get<uint64_t>(p.value) == 1; }))
         outgoing.newGroup.reset();
-    if (!outgoing.forward && !outgoing.newGroup)
-        return;
     if (publisher_.session->sendRequestUpdate(outgoing)) {
         if (outgoing.forward)
             publisher_.forward = true;
@@ -1088,6 +1085,6 @@ void Track::removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& e
         removed.publisherSession->clearFetchContext(*removed.publisherRequestId, Session::FetchDirection::Receive);
 
     // Namespace-routed FETCH can be the only owner of a track, even on timeout or stream failure.
-    if (empty() && removed.fetcherSession && removed.fetcherSession->signalObserver_)
-        removed.fetcherSession->signalObserver_->onTrackEmpty(shared_from_this());
+    if (empty() && removed.fetcherSession)
+        removed.fetcherSession->onTrackEmpty(shared_from_this());
 }

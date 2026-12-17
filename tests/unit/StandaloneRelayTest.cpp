@@ -1504,6 +1504,55 @@ TEST_F(StandaloneRelayTest, UpdateChangesOnlyOneFilterAndCompletesAnObjectInProg
     EXPECT_EQ(1u, track->subscribers_.size());
 }
 
+TEST_F(StandaloneRelayTest, PublisherUpdatesSkipLocalSettingsAndKeepExplicitZeroes)
+{
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    moq::Publish pub;
+    pub.requestId = 2;
+    pub.fullTrackName = name_;
+    pub.properties = {{moq::kDynamicGroups, uint64_t{1}}};
+    nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+    service_.writes.clear();
+
+    SubscribeUpdate update;
+    update.subscriptionRequestId = pub.requestId;
+    update.filter = moq::LocationFilter{moq::LocationFilter::Kind::NextObject};
+    update.timeouts.object = 100;
+    EXPECT_FALSE(publisher->sendRequestUpdate(update));
+    EXPECT_TRUE(outgoingSignals(publisher).empty());
+
+    update.forward = false;
+    ASSERT_TRUE(publisher->sendRequestUpdate(update));
+    update.forward.reset();
+    update.subscriberPriority = 0;
+    ASSERT_TRUE(publisher->sendRequestUpdate(update));
+    ASSERT_EQ(1u, outgoingSignals(publisher).size());
+
+    const moq::Message ack{moq::Type::REQUEST_OK, moq::RequestOk{}};
+    publisher->onMoqMessage(8, ack);
+    update.subscriberPriority.reset();
+    update.newGroup = 0;
+    ASSERT_TRUE(publisher->sendRequestUpdate(update));
+    ASSERT_EQ(2u, outgoingSignals(publisher).size());
+    publisher->onMoqMessage(8, ack);
+    publisher->onMoqMessage(8, ack);
+
+    const auto messages = outgoingSignals(publisher);
+    ASSERT_EQ(3u, messages.size());
+    size_t index = 0;
+    for (auto expected : {P::FORWARD, P::SUBSCRIBER_PRIORITY, P::NEW_GROUP_REQUEST}) {
+        const auto& message = messages[index++];
+        ASSERT_EQ(moq::Type::REQUEST_UPDATE, message.type);
+        EXPECT_EQ(8u, message.stream);
+        const auto& parameters = std::get<moq::Update>(message.content).parameters;
+        ASSERT_EQ(1u, parameters.size());
+        EXPECT_EQ(expected, parameters.front().type);
+        EXPECT_EQ(0u, std::get<uint64_t>(parameters.front().value));
+    }
+    EXPECT_TRUE(publisher->hasConnection());
+}
+
 TEST_F(StandaloneRelayTest, NewGroupRequiresDynamicGroupsAndCoalescesUntilGroupAdvances)
 {
     using P = moq::ParameterType;
@@ -1638,8 +1687,6 @@ TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
     SubscribeUpdate resume{};
     resume.requestId = subscribe.requestId + 2;
     resume.subscriptionRequestId = subscribe.requestId;
-    resume.start = AbsoluteLocation{0, 0};
-    resume.endGroup = 0;
     resume.forward = true;
     paused->onSubscribeUpdate(resume);
 

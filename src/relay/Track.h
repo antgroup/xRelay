@@ -116,7 +116,6 @@ struct TrackSubscriber
     uint8_t priority = 128;
     bool forward = true;
     std::shared_ptr<std::atomic<uint64_t>> payloadBytes = std::make_shared<std::atomic<uint64_t>>(0);
-    std::string sessionLogPrefix;  // cached copy of session->logPrefix_, safe for Worker thread reads
 };
 
 enum class TrackFetcherState {

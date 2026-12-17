@@ -68,9 +68,8 @@ std::weak_ptr<ConnectionObserver> Relay::onConnectionCreate(uint64_t connId, Con
     session->attachConnection(transport_, connId, type);
     session->setSignalObserver(this);
     sessionsByConnId_.emplace(connId, session);
-    session->status_ = Session::SessionStatusConnected;
     session->sendSetup();
-    MOQ_LOG_INFO("[Relay][onConnectionCreate] connected session:{}", session->logPrefix_);
+    MOQ_LOG_INFO("[Relay][onConnectionCreate] connected session:{}", session->logPrefix());
     return session;
 }
 
@@ -129,7 +128,7 @@ void Relay::onPublishNamespaceDone(Session* session, const TrackNamespace& track
     }
     if (!namespaceTree_.removeNamespacePublisher(trackNamespace, session, requestId)) {
         MOQ_LOG_WARN("[Relay][onPublishNamespaceDone] namespace registration not found, ns:{} requestId:{} session:{}", trackNamespace.describe(),
-                     requestId, session->logPrefix_);
+                     requestId, session->logPrefix());
     }
 }
 
@@ -157,7 +156,7 @@ void Relay::syncNamespace(Session* session, const SubscribeNamespace& subscribeN
 
 RequestErrorCode Relay::onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId)
 {
-    MOQ_LOG_INFO("[Relay][onUnsubscribeNamespace] ns:{}, session:{}", trackNamespace.describe(), session->logPrefix_);
+    MOQ_LOG_INFO("[Relay][onUnsubscribeNamespace] ns:{}, session:{}", trackNamespace.describe(), session->logPrefix());
     SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
     namespaceTree_.removeSubscribers({trackNamespace, ""},
                                      requestId ? SubscriberFilter::byRequest(session, *requestId) : SubscriberFilter::bySession(session), event);
@@ -178,7 +177,7 @@ std::shared_ptr<Track> Relay::onPublish(Session* session, const moq::Publish& pu
 void Relay::onPublishOk(Session* session, const moq::Publish& publish, const SubscribeExtInfo& info)
 {
     const FullTrackName& fullTrackName = publish.fullTrackName;
-    MOQ_LOG_INFO("[Relay][onPublishOk] ftn:{}, requestId:{}, session:{}", fullTrackName.describe(), publish.requestId, session->logPrefix_);
+    MOQ_LOG_INFO("[Relay][onPublishOk] ftn:{}, requestId:{}, session:{}", fullTrackName.describe(), publish.requestId, session->logPrefix());
 
     moq::Subscribe subscribe;
     subscribe.fullTrackName = fullTrackName;
@@ -189,7 +188,7 @@ void Relay::onPublishOk(Session* session, const moq::Publish& publish, const Sub
 
     if (!namespaceTree_.addTrackSubscriber(subscribe, session, info)) {
         MOQ_LOG_WARN("[Relay][onPublishOk] add namespace track subscriber failed, ftn:{}, requestId:{}, publisherSeqTimestamp:{}, session:{}",
-                     subscribe.fullTrackName.describe(), subscribe.requestId, info.seqTimestamp, session->logPrefix_);
+                     subscribe.fullTrackName.describe(), subscribe.requestId, info.seqTimestamp, session->logPrefix());
         PublishDone publishDone;
         publishDone.requestId = subscribe.requestId;
         publishDone.statusCode = PublishDoneStatusCode::TRACK_ENDED;
@@ -215,7 +214,7 @@ RequestErrorCode Relay::onPublishDone(Session* session, const FullTrackName& ful
     if (it == sessionsByConnId_.end()) {
         return RequestErrorCode::CONN_NOT_EXIST;
     }
-    MOQ_LOG_INFO("[Relay][onPublishDone] ftn:{}, session:{}", fullTrackName.describe(), session->logPrefix_);
+    MOQ_LOG_INFO("[Relay][onPublishDone] ftn:{}, session:{}", fullTrackName.describe(), session->logPrefix());
 
     PublisherRemoveEvent event(PublisherRemoveReason::Forward, publishDone);
     namespaceTree_.removePublishers(fullTrackName, PublisherFilter::byRequest(session, publishDone.requestId), event);
@@ -273,7 +272,7 @@ std::shared_ptr<Track> Relay::onSubscribeOk(Session* session,
             return nullptr;
         // A new upstream request for the same publication must preserve downstream subscriptions.
         session->unbindTrackAlias(track->sourceAlias_, *replacedRequestId);
-        session->pubTracks().erase(*replacedRequestId);
+        session->clearPublication(*replacedRequestId);
         track->rebindPublisher(subscribe, subscribeOk);
         return track;
     }
@@ -281,8 +280,8 @@ std::shared_ptr<Track> Relay::onSubscribeOk(Session* session,
     const auto pending = pendingSubscriptions_.find(fullTrackName);
     if (pending == pendingSubscriptions_.end() || !pending->second.publishers.count(session))
         return nullptr;
-    MOQ_LOG_INFO("[Relay][onSubscribeOk] ftn:{}, session:{}", fullTrackName.describe(), session->logPrefix_);
-    MOQ_LOG_DEBUG("[TRACE][SUB_OK->SET_PUB] session={} ftn:{} alias={} — SubscribeOk binds local publisher", session->logPrefix_,
+    MOQ_LOG_INFO("[Relay][onSubscribeOk] ftn:{}, session:{}", fullTrackName.describe(), session->logPrefix());
+    MOQ_LOG_DEBUG("[TRACE][SUB_OK->SET_PUB] session={} ftn:{} alias={} — SubscribeOk binds local publisher", session->logPrefix(),
                   fullTrackName.describe(), subscribeOk.trackAlias.value);
     moq::Publish publish;
     publish.requestId = subscribe.requestId;
@@ -330,13 +329,13 @@ void Relay::onSubscribeUpdate(Session* session, const FullTrackName& fullTrackNa
 {
     if (!namespaceTree_.updateTrackSubscriber(fullTrackName, session, subscribeUpdate.subscriptionRequestId, subscribeUpdate)) {
         MOQ_LOG_WARN("[Relay][onSubscribeUpdate] subscriber update ignored, ftn:{} subscriptionRequestId:{} session:{}", fullTrackName.describe(),
-                     subscribeUpdate.subscriptionRequestId, session ? session->logPrefix_ : "null");
+                     subscribeUpdate.subscriptionRequestId, session ? session->logPrefix() : "null");
     }
 }
 
 RequestErrorCode Relay::onUnsubscribe(Session* session, const FullTrackName& fullTrackName, uint64_t requestId)
 {
-    MOQ_LOG_INFO("[Relay][onUnsubscribe] ftn:{}, session:{}", fullTrackName.describe(), session->logPrefix_);
+    MOQ_LOG_INFO("[Relay][onUnsubscribe] ftn:{}, session:{}", fullTrackName.describe(), session->logPrefix());
     uint64_t connId = session->connId();
     if (sessionsByConnId_.find(connId) == sessionsByConnId_.end()) {
         return RequestErrorCode::CONN_NOT_EXIST;
@@ -517,14 +516,14 @@ void Relay::onSessionClosing(Session* session)
     if (!session) {
         return;
     }
-    std::map<uint64_t, PubSubInfo>& pub = session->pubTracks();
+    const auto& pub = session->pubTracks();
     const auto& sub = session->subTracks();
     const auto& fetch = session->fetchContexts();
-    std::map<uint64_t, PubSubInfo>& namespacePub = session->pubNamespaces();
-    std::map<uint64_t, PubSubInfo>& namespaceSub = session->subNamespaces();
+    const auto& namespacePub = session->pubNamespaces();
+    const auto& namespaceSub = session->subNamespaces();
 
     MOQ_LOG_INFO("[Relay][clearSessionTrack] begin session:{} sub size:{} pub size:{} fetch size:{} ns sub size:{} ns pub size:{}",
-                 session->logPrefix_, sub.size(), pub.size(), fetch.size(), namespaceSub.size(), namespacePub.size());
+                 session->logPrefix(), sub.size(), pub.size(), fetch.size(), namespaceSub.size(), namespacePub.size());
 
     SubscriberRemoveEvent subscriberRemoveEvent(SubscriberRemoveReason::SessionClosed);
     for (auto item : sub) {
@@ -545,7 +544,7 @@ void Relay::onSessionClosing(Session* session)
         namespaceTree_.removeNamespacePublisher(item.second.fullTrackName.trackNamespace, session, item.first);
     }
     clearFetchers(session);
-    MOQ_LOG_INFO("[Relay][clearSessionTrack] end session:{}", session->logPrefix_);
+    MOQ_LOG_INFO("[Relay][clearSessionTrack] end session:{}", session->logPrefix());
 }
 
 void Relay::clearFetchers(Session* session)

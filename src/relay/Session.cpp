@@ -120,6 +120,21 @@ Session::~Session()
     MOQ_LOG_INFO("{}[~Session] deconstructor end", logPrefix_);
 }
 
+void Session::updateLogPrefix()
+{
+    auto roleStr = [](SessionRole role) -> std::string {
+        switch (role) {
+            case SessionRole::Server:
+                return "S";
+            case SessionRole::SdkClient:
+                return "C";
+            default:
+                return "?";
+        }
+    };
+    logPrefix_ = "[S" + std::to_string(sessionId_) + "_" + roleStr(localRole_) + ":" + roleStr(remoteRole_) + "]";
+}
+
 void Session::setSignalObserver(SessionSignalObserver* obs)
 {
     signalObserver_ = obs;
@@ -131,6 +146,7 @@ void Session::attachConnection(Transport* service, uint64_t connId, ConnectionTy
     connId_ = connId;
     connectionType_ = type;
     connectionAlive_ = true;
+    status_ = SessionStatusConnected;
 }
 
 void Session::detachConnection()
@@ -466,8 +482,7 @@ void Session::handlePublisherState(uint64_t id, const std::optional<AbsoluteLoca
         if (status && status->largest && status->largest->group >= *next->newGroup)
             next->newGroup.reset();
     }
-    if (next->forward || next->newGroup || next->subscriberPriority)
-        sendRequestUpdate(std::move(*next));
+    sendRequestUpdate(*next);
 }
 
 bool Session::readSubscriptionUpdate(const moq::Parameters& parameters, SubscribeUpdate& update, const RejectRequest& reject)
@@ -576,7 +591,7 @@ void Session::onStreamClose(uint64_t, StreamId streamId, const StreamCloseStats&
 
 void Session::onStreamData(uint64_t, StreamId streamId, const uint8_t* data, size_t len, bool end, bool before)
 {
-    if (!acceptInput(streamId, before))
+    if (!acceptInput(before))
         return;
     if (!isSetupOk() || !isBidiChannelEnabled()) {
         transport_->closeStream(connId_, streamId);
@@ -592,7 +607,7 @@ void Session::onProtocolViolation(uint64_t, StreamId, bool, const char* reason, 
         closeConnection(reason, code);
 }
 
-bool Session::acceptInput(StreamId id, bool beforeSetup)
+bool Session::acceptInput(bool beforeSetup)
 {
     if (!connectionAlive_)
         return false;
@@ -1245,7 +1260,6 @@ void Session::onPublishDone(PublishDone publishDone)
     if (it == pubTracks_.end()) {
         return;
     }
-    publishDone.fullTrackName = it->second.fullTrackName;
     MOQ_LOG_INFO("{}[onPublishDone] ftn:{} status:{} reason:{}", logPrefix_, it->second.fullTrackName.describe(),
                  static_cast<int>(publishDone.statusCode), publishDone.reasonPhrase);
 
@@ -1265,7 +1279,7 @@ void Session::onPublishDone(PublishDone publishDone)
     }
     RequestErrorCode code = signalObserver_->onPublishDone(this, it->second.fullTrackName, publishDone);
     if (code == RequestErrorCode::NO_ERROR) {
-        pubTracks_.erase(publishDone.requestId);
+        clearPublication(publishDone.requestId);
     }
 }
 
@@ -1530,10 +1544,16 @@ void Session::cancelFetch(const FetchCancel& fetchCancel)
     clearFetchContext(fetchCancel.requestId, FetchDirection::Receive);
 }
 
-bool Session::sendRequestUpdate(SubscribeUpdate subscribeUpdate)
+void Session::onTrackEmpty(const std::shared_ptr<Track>& track)
+{
+    if (signalObserver_)
+        signalObserver_->onTrackEmpty(track);
+}
+
+bool Session::sendRequestUpdate(const SubscribeUpdate& subscribeUpdate)
 {
     const auto id = subscribeUpdate.subscriptionRequestId;
-    if (!subscribeUpdate.forward && !subscribeUpdate.newGroup && !subscribeUpdate.subscriberPriority)
+    if (!subscribeUpdate.hasPublisherUpdate())
         return false;
     const auto pending = requests_.beginUpdate(subscribeUpdate);
     if (!pending)
@@ -1670,7 +1690,7 @@ void Session::updateFetch(uint64_t id, const moq::Parameters& parameters, const 
 
 Session::ReceivedMedia* Session::acceptMediaStream(MediaStreamContext context)
 {
-    if (!acceptInput(context.id, context.beforeSetup))
+    if (!acceptInput(context.beforeSetup))
         return nullptr;
     auto& stream = mediaStreams_[context.id];
     return stream.state == ReceivedMedia::State::Receiving ? &stream : nullptr;
@@ -1800,7 +1820,7 @@ void Session::finishPublishIfReady(uint64_t alias, uint64_t publicationId)
         binding = findPublication(alias, publicationId);
     }
     if (binding && binding->canFinish() && signalObserver_->onPublishDone(this, name, done) == RequestErrorCode::NO_ERROR)
-        pubTracks_.erase(done.requestId);
+        clearPublication(done.requestId);
 }
 
 int Session::relaySubgroupBegin(const SubgroupHeader& subgroup)
@@ -1991,6 +2011,16 @@ void Session::abortFetchStream(uint64_t requestId, ResetStreamErrorCode reason)
 {
     if (connectionAlive_)
         transport_->relayFetchAbort(connId_, requestId, static_cast<uint64_t>(reason));
+}
+
+void Session::clearNamespaceSubscription(uint64_t requestId)
+{
+    subNamespaces_.erase(requestId);
+}
+
+void Session::clearPublication(uint64_t requestId)
+{
+    pubTracks_.erase(requestId);
 }
 
 void Session::clearSubscription(uint64_t requestId)

@@ -80,12 +80,6 @@ struct PubSubInfo
 };
 class Session : public ConnectionObserver, public std::enable_shared_from_this<Session> {
 public:
-    typedef enum SessionStatus {
-        SessionStatusCreated,
-        SessionStatusConnected,
-        SessionStatusSetupOk,
-        SessionStatusClosed,
-    } SessionStatus;
     struct TrackSubscription
     {
         FullTrackName fullTrackName;
@@ -95,26 +89,7 @@ public:
         std::optional<TrackAlias> downstreamAlias;
         uint64_t seqTimestamp = 0;
     };
-    struct PublishAliasInstance
-    {
-        std::shared_ptr<Track> track;
-        uint64_t requestId = 0;
-        uint64_t publicationId = 0;
-        uint64_t startedStreamCount = 0;
-        uint64_t openStreamCount = 0;
-        std::optional<PublishDone> publishDone;
-        bool draining = false;
 
-        bool hasStartedAllStreams() const
-        {
-            return publishDone && startedStreamCount >= publishDone->streamCount;
-        }
-
-        bool canFinish() const
-        {
-            return draining && openStreamCount == 0;
-        }
-    };
     using RequestScheduler = std::function<bool(std::chrono::milliseconds, std::function<void()>)>;
     using RequestExecutor = std::function<bool(std::function<void()>)>;
 
@@ -130,15 +105,6 @@ public:
         FullTrackName fullTrackName;
         std::weak_ptr<Track> track;
         FetchDirection direction;
-    };
-    // Forwarding information
-    struct ReceivedMedia
-    {
-        enum class State { Receiving, Ignored, Finished };
-
-        std::optional<uint64_t> publicationId;
-        uint64_t alias = 0;
-        State state = State::Receiving;
     };
 
     Session(uint64_t sessionId,
@@ -163,7 +129,6 @@ public:
     void onStreamClose(uint64_t, StreamId streamId, const StreamCloseStats& stats) override;
     void onStreamData(uint64_t, StreamId id, const uint8_t* data, size_t size, bool fin, bool before) override;
     void onProtocolViolation(uint64_t, StreamId, bool, const char* reason, uint16_t code) override;
-    bool acceptInput(StreamId id, bool beforeSetup);
 
     void sendSetup();
     void sendGoAway(const GoAway& goAway);
@@ -204,8 +169,9 @@ public:
     bool sendFetchOk(uint64_t requestId, moq::FetchOk fetchOk);
     void onFetchCancel(const FetchCancel& fetchCancel);
     void cancelFetch(const FetchCancel& fetchCancel);
+    void onTrackEmpty(const std::shared_ptr<Track>& track);
 
-    bool sendRequestUpdate(SubscribeUpdate subscribeUpdate);
+    bool sendRequestUpdate(const SubscribeUpdate& subscribeUpdate);
 
     void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publicationId) override;
     void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
@@ -271,56 +237,88 @@ public:
     {
         return fetches_;
     }
-    const std::string& closeReasonCode() const
-    {
-        return closeReasonCode_;
-    }
-    std::map<uint64_t, PubSubInfo>& pubTracks()
+    const std::map<uint64_t, PubSubInfo>& pubTracks() const
     {
         return pubTracks_;
     }
-    std::map<uint64_t, TrackSubscription>& subTracks()
+    const std::map<uint64_t, TrackSubscription>& subTracks() const
     {
         return subTracks_;
     }
-    std::map<uint64_t, PubSubInfo>& pubNamespaces()
+    const std::map<uint64_t, PubSubInfo>& pubNamespaces() const
     {
         return pubNamespaces_;
     }
-    std::map<uint64_t, PubSubInfo>& subNamespaces()
+    const std::map<uint64_t, PubSubInfo>& subNamespaces() const
     {
         return subNamespaces_;
+    }
+
+    const std::string& logPrefix() const
+    {
+        return logPrefix_;
+    }
+    const std::string& closeReasonCode() const
+    {
+        return closeReasonCode_;
     }
     uint64_t connId() const
     {
         return connectionAlive_ ? connId_ : 0;
     }
-    bool isSetupOk()
+    bool isSetupOk() const
     {
         return status_ == SessionStatusSetupOk;
     }
-    // Client-mode methods
-    void updateLogPrefix()
-    {
-        auto roleStr = [](SessionRole role) -> std::string {
-            switch (role) {
-                case SessionRole::Server:
-                    return "S";
-                case SessionRole::SdkClient:
-                    return "C";
-                default:
-                    return "?";
-            }
-        };
-        logPrefix_ = "[S" + std::to_string(sessionId_) + "_" + roleStr(localRole_) + ":" + roleStr(remoteRole_) + "]";
-    }
 
+    void clearNamespaceSubscription(uint64_t requestId);
+    void clearPublication(uint64_t requestId);
     void clearSubscription(uint64_t requestId);
     void clearResources();
 
 private:
+    friend class BizSession;
+
+    typedef enum SessionStatus {
+        SessionStatusCreated,
+        SessionStatusConnected,
+        SessionStatusSetupOk,
+        SessionStatusClosed,
+    } SessionStatus;
+
+    struct PublishAliasInstance
+    {
+        std::shared_ptr<Track> track;
+        uint64_t requestId = 0;
+        uint64_t publicationId = 0;
+        uint64_t startedStreamCount = 0;
+        uint64_t openStreamCount = 0;
+        std::optional<PublishDone> publishDone;
+        bool draining = false;
+
+        bool hasStartedAllStreams() const
+        {
+            return publishDone && startedStreamCount >= publishDone->streamCount;
+        }
+
+        bool canFinish() const
+        {
+            return draining && openStreamCount == 0;
+        }
+    };
+
+    struct ReceivedMedia
+    {
+        enum class State { Receiving, Ignored, Finished };
+
+        std::optional<uint64_t> publicationId;
+        uint64_t alias = 0;
+        State state = State::Receiving;
+    };
+
     using RejectRequest = std::function<void(moq::RequestErrorCode)>;
 
+    void updateLogPrefix();
     void handleRequest(StreamId stream, const moq::Message& message);
     void onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq::Filters filters, const RejectRequest& reject);
     void handlePublish(StreamId stream, const moq::Publish& publish, const RejectRequest& reject);
@@ -334,6 +332,7 @@ private:
     bool readFill(const std::string& bytes, const moq::Filters& filters, moq::Fill& fill, const RejectRequest& reject);
     bool checkTokens(const moq::Parameters& parameters, const RejectRequest& reject);
 
+    bool acceptInput(bool beforeSetup);
     void handleSetup(StreamId stream, const moq::Setup& setup);
     void handleGoAway(StreamId stream, const moq::GoAway& goAway);
     void handleRequestGoAway(uint64_t id, const moq::GoAway& goAway, std::optional<RequestManager::RequestContext> pending = std::nullopt);
@@ -370,13 +369,11 @@ private:
     std::shared_ptr<Track> findTrackByFetchRequestId(uint64_t requestId, FetchDirection direction);
     ReceivedMedia* acceptFetchStream(MediaStreamContext context);
 
-public:
     // Session information
     int sessionId_ = 0;
     SessionRole localRole_ = SessionRole::Server;      // Local role: Server (accepts connections).
     SessionRole remoteRole_ = SessionRole::SdkClient;  // Remote role: SdkClient.
     std::string logPrefix_;
-    std::string peerLogPrefix_;  // Peer log session identifier carried in SETUP.
 
     // Connection information
     Transport* transport_ = nullptr;
@@ -417,8 +414,6 @@ public:
     std::unique_ptr<uint8_t[]> sendBuffer_ = nullptr;
     size_t sendBufferSize_ = 1024 * 4;
 
-private:
-    friend class BizSession;
     BizSession bizSession_;
     std::string closeReasonCode_ = "transport_closed";
 };

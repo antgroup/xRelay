@@ -14,7 +14,7 @@ void BizSession::ensureChannel(StreamId streamId)
     }
     channels_.emplace(streamId, std::make_unique<BizChannel>(*this, streamId));
     if (!scheduleChannelTimeout(streamId, true)) {
-        MOQ_LOG_WARN("{}[BizSession] OPEN timeout could not be scheduled streamId:{}", session_.logPrefix_, streamId);
+        MOQ_LOG_WARN("{}[BizSession] OPEN timeout could not be scheduled streamId:{}", session_.logPrefix(), streamId);
     }
 }
 
@@ -129,6 +129,11 @@ void BizSession::onChannelClosing(BizChannel& channel)
     }
 }
 
+bool BizSession::sendStream(StreamId streamId, const uint8_t* data, size_t length, bool fin)
+{
+    return session_.transport_->sendStream(session_.connId_, streamId, data, length, fin) > 0;
+}
+
 void BizSession::resetChannel(BizChannel& channel)
 {
     const auto id = channel.streamId_;
@@ -141,20 +146,8 @@ void BizSession::resetChannel(BizChannel& channel)
 
 bool BizSession::scheduleChannelTimeout(StreamId streamId, bool opening)
 {
-    if (!session_.requestScheduler_ || !session_.requestExecutor_) {
-        return false;
-    }
-    constexpr auto timeout = std::chrono::seconds(5);
-    const auto weakSession = session_.weak_from_this();
-    return session_.requestScheduler_(timeout, [weakSession, streamId, opening]() {
-        if (auto session = weakSession.lock()) {
-            session->requestExecutor_([weakSession, streamId, opening]() {
-                if (auto current = weakSession.lock()) {
-                    current->bizSession().onChannelTimeout(streamId, opening);
-                }
-            });
-        }
-    });
+    return session_.scheduleOnReactor(std::chrono::seconds(5),
+                                      [streamId, opening](Session& session) { session.bizSession().onChannelTimeout(streamId, opening); });
 }
 
 void BizSession::onChannelTimeout(StreamId streamId, bool opening)
@@ -167,7 +160,7 @@ void BizSession::onChannelTimeout(StreamId streamId, bool opening)
     if ((opening && channel.status_ != BizChannel::Status::CREATED) || (!opening && !channel.isClosing())) {
         return;
     }
-    MOQ_LOG_WARN("{}[BizSession] {} timeout streamId:{}", session_.logPrefix_, opening ? "OPEN" : "CLOSE", streamId);
+    MOQ_LOG_WARN("{}[BizSession] {} timeout streamId:{}", session_.logPrefix(), opening ? "OPEN" : "CLOSE", streamId);
     resetChannel(channel);
 }
 
