@@ -109,6 +109,11 @@ private:
 public:
     struct NamespacePublisher
     {
+        bool isActive() const
+        {
+            return session && session->isSetupOk() && session->hasConnection();
+        }
+
         Session* session = nullptr;
         uint64_t requestId = 0;
     };
@@ -353,10 +358,21 @@ bool NamespaceTree::removeNamespacePublisher(const TrackNamespace& trackNamespac
 
 Session* NamespaceTree::findNamespacePublisher(const TrackNamespace& trackNamespace) const
 {
-    auto publishers = findNamespacePublishers(trackNamespace);
-    // Exact matches take precedence. Otherwise findNamespacePublishers()
-    // collects candidates from the root toward the requested namespace.
-    return publishers.empty() ? nullptr : publishers.back();
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    const Node* current = root_.get();
+    Session* publisher = nullptr;
+    for (const auto& segment : trackNamespace.segments) {
+        current = current->getChild(segment);
+        if (!current)
+            break;
+
+        // Keep the last active publisher at the deepest matching prefix.
+        for (const auto& entry : current->namespacePublishers_) {
+            if (entry.isActive())
+                publisher = entry.session;
+        }
+    }
+    return publisher;
 }
 
 std::vector<Session*> NamespaceTree::findNamespacePublishers(const TrackNamespace& trackNamespace) const
@@ -366,10 +382,7 @@ std::vector<Session*> NamespaceTree::findNamespacePublishers(const TrackNamespac
     std::vector<Session*> publishers;
     const auto appendPublishers = [&publishers](const Node* node) {
         for (const auto& entry : node->namespacePublishers_) {
-            if (!entry.session || !entry.session->isSetupOk() || !entry.session->hasConnection()) {
-                continue;
-            }
-            if (std::find(publishers.begin(), publishers.end(), entry.session) == publishers.end()) {
+            if (entry.isActive() && std::find(publishers.begin(), publishers.end(), entry.session) == publishers.end()) {
                 publishers.push_back(entry.session);
             }
         }

@@ -395,9 +395,9 @@ private:
     RequestExecutor requestExecutor_;
 
     // Resource records
-    std::map<uint64_t, PubSubInfo> pubNamespaces_;  // requestId -> ftn: namespaces published by this session
-    std::map<uint64_t, PubSubInfo> subNamespaces_;  // requestId -> ftn: namespaces subscribed to by this session
-    std::map<uint64_t, PubSubInfo> pubTracks_;      // requestId -> ftn: tracks published by this session
+    std::map<uint64_t, PubSubInfo> pubNamespaces_;     // requestId -> ftn: namespaces published by this session
+    std::map<uint64_t, PubSubInfo> subNamespaces_;     // requestId -> ftn: namespaces subscribed to by this session
+    std::map<uint64_t, PubSubInfo> pubTracks_;         // requestId -> ftn: tracks published by this session
     std::map<uint64_t, TrackSubscription> subTracks_;  // requestId -> ftn: tracks subscribed to by this session
     std::map<uint64_t, FetchContext> fetches_;
 

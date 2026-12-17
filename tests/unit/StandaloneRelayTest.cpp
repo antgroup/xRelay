@@ -2385,6 +2385,24 @@ TEST_F(StandaloneRelayTest, FetchRoutesToNamespaceWithoutCreatingLivePublication
     EXPECT_EQ(exact.get(), relay_->namespaceTree_.findNamespacePublisher(name_.trackNamespace));
 }
 
+TEST_F(StandaloneRelayTest, FetchUsesLongestPrefixWhenOnePublisherAnnouncesMultiplePrefixes)
+{
+    auto publisher = connect();
+    auto other = connect();
+    auto subscriber = connect();
+    publisher->onPublishNamespace({2, TrackNamespace({"tenant"})});
+    other->onPublishNamespace({2, TrackNamespace({"tenant", "app"})});
+    publisher->onPublishNamespace({4, TrackNamespace({"tenant", "app", "room"})});
+    service_.writes.clear();
+
+    ASSERT_TRUE(startFetch(subscriber));
+    EXPECT_TRUE(outgoingSignals(other).empty());
+    const auto requests = outgoingSignals(publisher);
+    ASSERT_EQ(1u, requests.size());
+    ASSERT_EQ(moq::Type::FETCH, requests.front().type);
+    EXPECT_EQ(name_, std::get<moq::Fetch>(requests.front().content).fullTrackName);
+}
+
 TEST_F(StandaloneRelayTest, NamespaceFetchTimeoutPrunesOnlyTheTemporaryTrack)
 {
     auto publisher = connect();

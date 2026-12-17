@@ -97,7 +97,7 @@ that announced the exact namespace, or falls back to matching prefixes if
 there is no exact match. By default the relay rejects the subscription when
 no publisher is available. Set `RENDEZVOUS_TIMEOUT` in milliseconds to wait
 for a publisher. The relay caps the wait at 10 seconds and returns `TIMEOUT`
-if no publisher accepts. A FETCH requires a known track publisher.
+if no publisher accepts.
 
 ## Draft-22 loopback test
 
@@ -119,7 +119,7 @@ All three paths use [MOQT draft-22](https://www.ietf.org/archive/id/draft-ietf-m
 
 - `SUBSCRIBE` supports all six location filter types, including relative starts, inclusive ranges and Next Object. Each subscriber filters live objects independently. A lower start does not replay earlier objects.
 - A subscription `REQUEST_UPDATE` can change forwarding, subscriber priority and the location filter together. The relay records priority without guaranteeing a scheduling order. Changes apply at object boundaries.
-- A standalone `FETCH` uses the current track publisher. If none is bound, the relay selects one publisher that announced the exact namespace or, failing that, the longest matching prefix. This does not establish a live subscription. A `REQUEST_UPDATE` can change `SUBSCRIBER_PRIORITY` on the same FETCH stream.
+- A standalone `FETCH` goes to one publisher. The relay prefers the current track publisher, then a publisher that announced the exact namespace, then one that announced the longest matching prefix. It considers all prefixes announced by each active session. A `FETCH` does not start a live subscription. A `REQUEST_UPDATE` can change `SUBSCRIBER_PRIORITY` on the same FETCH stream.
 - Use `TRACK_NAMESPACE_PREFIX` in a `REQUEST_UPDATE` to move a `SUBSCRIBE_NAMESPACE` or `SUBSCRIBE_TRACKS` request. The relay reports existing matches under the new prefix and keeps established track subscriptions open. Overlap with another request of the same type in the session ends the updated request with `PREFIX_OVERLAP`.
 - If a publisher is replaced while a `SUBSCRIBE_TRACKS` client is still deciding whether to accept a `PUBLISH`, xRelay cancels the old request and sends a new `PUBLISH` for the matching track. A late response cannot trigger other `PUBLISH` messages.
 - The relay passes `NEW_GROUP_REQUEST` upstream when subscribing. On an established track, it forwards new requests only when the publisher advertises `DYNAMIC_GROUPS=1` and suppresses redundant requests.

@@ -27,8 +27,10 @@ class ReactorObserver {
 public:
     ReactorObserver() {}
     virtual ~ReactorObserver() {}
-    virtual bool onFdEvent(int fd, uint32_t events, void* arg) {
-        if ((events & (1u | 4u | 8u)) && !onReadable(fd, arg)) return false;
+    virtual bool onFdEvent(int fd, uint32_t events, void* arg)
+    {
+        if ((events & (1u | 4u | 8u)) && !onReadable(fd, arg))
+            return false;
         return !(events & 2u) || onWritable(fd, arg);
     }
 
@@ -53,7 +55,10 @@ public:
      * Note:
      * - Readability does not guarantee that one read consumes all data; keep reading until EAGAIN.
      */
-    virtual bool onReadable(int fd, void* arg) { return true; }
+    virtual bool onReadable(int fd, void* arg)
+    {
+        return true;
+    }
 
     /**
      * @brief File descriptor writable callback.
