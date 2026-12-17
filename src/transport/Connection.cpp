@@ -610,7 +610,7 @@ ssize_t Connection::sendStream(StreamId streamId, const uint8_t* data, size_t le
     TRANSPORT_LOG_DEBUG("[Connection][SendStream] conn:%lu streamId:%lu len:%zu fin:%d", id_, streamId, len, end);
     // Execute directly on the Reactor thread.
     if (!reactor_ || reactor_->isOnReactorThread()) {
-        return sendStreamOnReactor(findStream(streamId), data, len, end);
+        return sendStreamOnReactor(findStream(streamId), {data, len}, end);
     }
 
     constexpr size_t kMaxQueuedSendBytes = 16 * 1024 * 1024;
@@ -635,7 +635,7 @@ ssize_t Connection::sendStream(StreamId streamId, const uint8_t* data, size_t le
         dataCopy.assign(data, data + len);
     }
     bool ok = runInReactor([this, streamId, dataCopy = std::move(dataCopy), end, reservation]() {
-        sendStreamOnReactor(findStream(streamId), dataCopy.data(), dataCopy.size(), end);
+        sendStreamOnReactor(findStream(streamId), {dataCopy.data(), dataCopy.size()}, end);
     });
     return ok ? static_cast<ssize_t>(len) : -1;
 }
@@ -698,7 +698,7 @@ ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
         return -ENOSPC;
     stream->subgroupKey_ = key;
     subgroups_.emplace(key, id);
-    const auto sent = sendStreamOnReactor(stream, bytes, encoded, false);
+    const auto sent = sendStreamOnReactor(stream, {bytes, static_cast<size_t>(encoded)}, false);
     if (sent <= 0) {
         closeStreamOnReactor(id);
         return -1;
@@ -733,7 +733,7 @@ ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, Subgroup
         expanded.resize(MEDIA_BUFFER_NAX_LEN + 16);
         encoded = moq::encodeObjectHeader(expanded.data(), expanded.size(), subgroup, object);
     }
-    const auto sent = encoded > 0 ? sendStreamOnReactor(stream, expanded.empty() ? bytes : expanded.data(), encoded, fin) : -1;
+    const auto sent = encoded > 0 ? sendStreamOnReactor(stream, {expanded.empty() ? bytes : expanded.data(), static_cast<size_t>(encoded)}, fin) : -1;
     if (sent <= 0) {
         closeStreamOnReactor(id);
         return -1;
@@ -764,8 +764,9 @@ ssize_t Connection::relayObjectStatus(const SubgroupHeader& subgroup, SubgroupOb
     return relaySubgroupObject(subgroup, object, fin);
 }
 
-ssize_t Connection::relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin)
+ssize_t Connection::relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin)
 {
+    const auto size = payload ? payload->size() : 0;
     const auto key = subgroupKey(subgroup);
     const auto it = subgroups_.find(key);
     if (it == subgroups_.end() || (!size && !fin))
@@ -783,7 +784,7 @@ ssize_t Connection::relayObjectPayload(const SubgroupHeader& subgroup, const uin
             subgroups_[key] = 0;
         return 0;
     }
-    const auto sent = sendStreamOnReactor(stream, data, size, fin);
+    const auto sent = sendStreamOnReactor(stream, StreamData(payload), fin);
     if (sent <= 0) {
         closeStreamOnReactor(id);
         return -1;
@@ -795,7 +796,7 @@ ssize_t Connection::relayObjectPayload(const SubgroupHeader& subgroup, const uin
 
 ssize_t Connection::relayEndOfStream(const SubgroupHeader& subgroup)
 {
-    return relayObjectPayload(subgroup, nullptr, 0, true);
+    return relayObjectPayload(subgroup, {}, true);
 }
 
 ssize_t Connection::relayFetchStreamBegin(uint64_t requestId)
@@ -813,7 +814,7 @@ ssize_t Connection::relayFetchStreamBegin(uint64_t requestId)
         return -1;
     stream->fetchSendRequestId_ = requestId;
     fetchSendStreams_.emplace(requestId, id);
-    const auto sent = sendStreamOnReactor(stream, bytes, encoded, false);
+    const auto sent = sendStreamOnReactor(stream, {bytes, static_cast<size_t>(encoded)}, false);
     if (sent <= 0) {
         closeStreamOnReactor(id);
         return -1;
@@ -834,7 +835,7 @@ ssize_t Connection::relayFetchObjectPayload(uint64_t requestId, const uint8_t* d
     if (!size && !fin)
         return 1;
     const auto id = it->second;
-    const auto sent = sendStreamOnReactor(findStream(id), data, size, fin);
+    const auto sent = sendStreamOnReactor(findStream(id), {data, size}, fin);
     if (sent <= 0) {
         closeStreamOnReactor(id);
         return -1;
@@ -904,13 +905,13 @@ void Connection::closeStreamOnReactor(StreamId streamId, uint64_t reason)
     }
 }
 
-ssize_t Connection::sendStreamOnReactor(Stream* stream, const uint8_t* data, size_t len, bool end)
+ssize_t Connection::sendStreamOnReactor(Stream* stream, const StreamData& data, bool end)
 {
     if (!stream)
         return -1;
     // send() can synchronously unregister the stream.
     const auto streamId = stream->getStreamId();
-    const auto ret = stream->send(data, len, end);
+    const auto ret = stream->send(data, end);
     if (ret < 0) {
         // An earlier partial write cannot be rolled back. Never continue after a gap.
         closeStreamOnReactor(streamId);

@@ -517,9 +517,8 @@ public:
         if (size > static_cast<size_t>(config_.websocket.maxPendingBytes) && webSocket(id))
             return -1;
         // Charge every subscriber for the full fragment even though the task only captures a reference.
-        const auto admitted = writeSubgroup(
-            id, [subgroup, payload, fin](Connection& conn) { return conn.relayObjectPayload(subgroup, payload->data(), payload->size(), fin); },
-            size);
+        const auto admitted =
+            writeSubgroup(id, [subgroup, payload, fin](Connection& conn) { return conn.relayObjectPayload(subgroup, payload, fin); }, size);
         return admitted > 0 && size ? static_cast<ssize_t>(size) : admitted;
     }
     ssize_t relayEndOfStream(uint64_t id, const SubgroupHeader& subgroup) override

@@ -38,9 +38,9 @@ public:
         }
         return true;
     }
-    ssize_t send(const uint8_t* data, size_t size, bool fin) override
+    ssize_t send(const StreamData& data, bool fin) override
     {
-        return connection_.sendBytes(streamId_, data, size, fin);
+        return connection_.sendBytes(streamId_, data.data, data.size, fin);
     }
     size_t bufferedBytes() const override
     {

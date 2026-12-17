@@ -21,6 +21,30 @@ public:
     }
 };
 
+class ScriptedStream : public QuicStreamImpl {
+public:
+    explicit ScriptedStream(Connection* connection) : QuicStreamImpl(connection, MCUniStream)
+    {
+        stream_ = reinterpret_cast<xqc_stream_t*>(this);
+    }
+
+    ssize_t writeTransport(const uint8_t* data, size_t size, int fin) override
+    {
+        const ssize_t ret = results.empty() ? static_cast<ssize_t>(size) : results.front();
+        if (!results.empty())
+            results.pop_front();
+        if (ret > 0)
+            written.insert(written.end(), data, data + ret);
+        if (fin && ret == static_cast<ssize_t>(size))
+            ++fins;
+        return ret;
+    }
+
+    std::deque<ssize_t> results;
+    std::vector<uint8_t> written;
+    int fins = 0;
+};
+
 class StandaloneTestConnection : public Connection {
 public:
     explicit StandaloneTestConnection(uint64_t id, QuicConnType type = QuicConnTypeWt)
@@ -286,12 +310,9 @@ public:
     {
         return connections.at(id)->relayObjectStatus(subgroup, object);
     }
-    std::function<void(uint64_t, const SharedPayload&)> onPayloadWrite;
     ssize_t relayObjectPayload(uint64_t id, const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin) override
     {
-        if (onPayloadWrite)
-            onPayloadWrite(id, payload);
-        return connections.at(id)->relayObjectPayload(subgroup, payload->data(), payload->size(), fin);
+        return connections.at(id)->relayObjectPayload(subgroup, payload, fin);
     }
     ssize_t relayEndOfStream(uint64_t id, const SubgroupHeader& subgroup) override
     {
@@ -1131,16 +1152,16 @@ TEST_F(StandaloneRelayTest, PendingStreamsShareConnectionBufferLimit)
         stream->setStreamId(100 + i);
         connection.registerStream(stream.get());
         for (size_t chunk = 0; chunk < 4; ++chunk)
-            ASSERT_GT(stream->send(payload.data(), payload.size(), false), 0);
+            ASSERT_GT(stream->send({payload.data(), payload.size()}, false), 0);
         streams.push_back(std::move(stream));
     }
     QuicStreamImpl extra(&connection, MCUniStream);
     extra.setStreamId(200);
     connection.registerStream(&extra);
-    EXPECT_EQ(extra.send(payload.data(), payload.size(), false), -XQC_ENOBUF);
+    EXPECT_EQ(extra.send({payload.data(), payload.size()}, false), -XQC_ENOBUF);
     connection.unregisterStream(streams.back().get());
     streams.pop_back();
-    EXPECT_GT(extra.send(payload.data(), payload.size(), false), 0);
+    EXPECT_GT(extra.send({payload.data(), payload.size()}, false), 0);
     connection.unregisterStream(&extra);
     for (const auto& stream : streams)
         connection.unregisterStream(stream.get());
@@ -1151,19 +1172,59 @@ TEST_F(StandaloneRelayTest, EmptyPendingWritesHaveAnItemLimit)
     StandaloneTestConnection connection(999);
     QuicStreamImpl stream(&connection, MCUniStream);
     for (size_t i = 0; i < 1024; ++i)
-        ASSERT_GT(stream.send(nullptr, 0, false), 0);
-    EXPECT_EQ(stream.send(nullptr, 0, false), -XQC_ENOBUF);
+        ASSERT_GT(stream.send({nullptr, 0}, false), 0);
+    EXPECT_EQ(stream.send({nullptr, 0}, false), -XQC_ENOBUF);
     EXPECT_EQ(stream.pendingSends_.size(), 1024u);
 }
 
 TEST_F(StandaloneRelayTest, EmptyBlockedWritesHaveAnItemLimit)
 {
     StandaloneTestConnection connection(999);
-    QuicStreamImpl stream(&connection, MCUniStream);
+    ScriptedStream stream(&connection);
+    ASSERT_TRUE(stream.markActive());
+    stream.results = {-XQC_EAGAIN};
     for (size_t i = 0; i < 1024; ++i)
-        ASSERT_TRUE(stream.enqueueBlockedWrite(nullptr, 0, false));
-    EXPECT_FALSE(stream.enqueueBlockedWrite(nullptr, 0, false));
-    EXPECT_EQ(stream.blockedWrites_.size(), 1024u);
+        ASSERT_GT(stream.send({nullptr, 0}, false), 0);
+    EXPECT_EQ(-XQC_ENOBUF, stream.send({nullptr, 0}, false));
+    EXPECT_EQ(stream.pendingSends_.size(), 1024u);
+}
+
+TEST_F(StandaloneRelayTest, SharedPayloadResumesAtEachStreamsOwnOffset)
+{
+    StandaloneTestConnection connection(999);
+    ScriptedStream first(&connection), second(&connection);
+    auto fragment = std::make_shared<const std::vector<uint8_t>>(std::initializer_list<uint8_t>{1, 2, 3, 4, 5});
+    std::weak_ptr<const std::vector<uint8_t>> lifetime = fragment;
+    first.results = {2, -XQC_EAGAIN, 1, 0};
+    second.results = {1, -XQC_EAGAIN};
+    ASSERT_EQ(5, first.send(StreamData(fragment), false));
+    ASSERT_TRUE(first.markActive());
+    ASSERT_TRUE(second.markActive());
+    ASSERT_EQ(5, second.send(StreamData(fragment), true));
+    ASSERT_FALSE(first.pendingSends_.empty());
+    ASSERT_FALSE(second.pendingSends_.empty());
+    EXPECT_EQ(fragment.get(), first.pendingSends_.front().payload.get());
+    EXPECT_EQ(fragment.get(), second.pendingSends_.front().payload.get());
+    EXPECT_EQ(2u, first.pendingSends_.front().offset);
+    EXPECT_EQ(1u, second.pendingSends_.front().offset);
+    fragment.reset();
+    uint8_t tail = 6;
+    ASSERT_EQ(1, first.send({&tail, 1}, false));
+    tail = 9;
+    ASSERT_GT(first.send({nullptr, 0}, true), 0);
+    EXPECT_FALSE(first.flushPendingWrites());
+    EXPECT_EQ(6u, first.bufferedBytes());
+    EXPECT_TRUE(second.flushPendingWrites());
+    EXPECT_EQ((std::vector<uint8_t>{1, 2, 3, 4, 5}), second.written);
+    EXPECT_EQ(1, second.fins);
+    EXPECT_FALSE(lifetime.expired());
+    first.results = {2, 1, -XQC_EAGAIN};
+    EXPECT_FALSE(first.flushPendingWrites());
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_TRUE(first.flushPendingWrites());
+    EXPECT_EQ((std::vector<uint8_t>{1, 2, 3, 4, 5, 6}), first.written);
+    EXPECT_EQ(1, first.fins);
+    EXPECT_EQ(0u, first.bufferedBytes());
 }
 
 TEST_F(StandaloneRelayTest, ActivationStopsOnFirstSendFailure)
@@ -1171,8 +1232,8 @@ TEST_F(StandaloneRelayTest, ActivationStopsOnFirstSendFailure)
     StandaloneTestConnection connection(999);
     QuicStreamImpl stream(&connection, MCUniStream);
     const uint8_t data = 7;
-    ASSERT_GT(stream.send(&data, 1, false), 0);
-    ASSERT_GT(stream.send(&data, 1, true), 0);
+    ASSERT_GT(stream.send({&data, 1}, false), 0);
+    ASSERT_GT(stream.send({&data, 1}, true), 0);
     EXPECT_FALSE(stream.markActive());  // No transport was attached.
     EXPECT_EQ(stream.pendingSends_.size(), 1u);
 }
@@ -1441,7 +1502,7 @@ TEST_F(StandaloneRelayTest, UpdateChangesOnlyOneFilterAndCompletesAnObjectInProg
     track->onObjectPayload(group, object, copyObjectPayload(payload + 1, 1), true, false);
     const auto& writes = connections_[1]->responseStream_.pendingSends_;
     ASSERT_FALSE(writes.empty());
-    EXPECT_EQ(std::vector<uint8_t>({8}), writes.back().data);
+    EXPECT_EQ(std::vector<uint8_t>({8}), *writes.back().payload);
     update(4, {{P::FORWARD, uint64_t{1}}, {P::LOCATION_FILTER, moq::LocationFilter{Kind::GroupEnd, {2, 3}, {5, 0}}}});
     EXPECT_TRUE(sub.forward);
     EXPECT_EQ(12, sub.priority);
@@ -1606,7 +1667,7 @@ TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
     track->onObjectPayload(subgroup, object, copyObjectPayload(payload + 1, 1), true, false);
     EXPECT_TRUE(pausedWrites.empty());
     ASSERT_FALSE(connections_[2]->responseStream_.pendingSends_.empty());
-    EXPECT_EQ(std::vector<uint8_t>({2}), connections_[2]->responseStream_.pendingSends_.back().data);
+    EXPECT_EQ(std::vector<uint8_t>({2}), (*connections_[2]->responseStream_.pendingSends_.back().payload));
 
     SubgroupObjectHeader missing{};
     missing.objectId = 1;
@@ -1618,7 +1679,7 @@ TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
     track->onObjectHeader(subgroup, object);
     track->onObjectPayload(subgroup, object, copyObjectPayload(payload, sizeof(payload)), true, false);
     ASSERT_EQ(4u, pausedWrites.size());
-    EXPECT_EQ(std::vector<uint8_t>({1, 2}), pausedWrites.back().data);
+    EXPECT_EQ(std::vector<uint8_t>({1, 2}), *pausedWrites.back().payload);
 }
 
 TEST_F(StandaloneRelayTest, MissingLocalPublisherFailsWithoutLeavingPendingInterests)
@@ -2613,7 +2674,7 @@ TEST_F(StandaloneRelayTest, FillUsesSubscriptionIdAndDoesNotCloseTheLiveRequest)
     EXPECT_TRUE(track->fetchers_.empty());
     const auto& writes = connections_.back()->responseStream_.pendingSends_;
     ASSERT_FALSE(writes.empty());
-    EXPECT_EQ((std::vector<uint8_t>{5, 0}), writes.front().data);
+    EXPECT_EQ((std::vector<uint8_t>{5, 0}), *writes.front().payload);
     const auto replies = outgoingSignals(subscriber);
     ASSERT_EQ(1u, replies.size());
     EXPECT_EQ(moq::Type::SUBSCRIBE_OK, replies.front().type);
@@ -2713,7 +2774,7 @@ TEST_F(StandaloneRelayTest, TimeoutUsesFetchOkEndAndExistingStreamBeforeFirstObj
     moq::FetchDecoder decoder;
     FetchObjectHeader header;
     ErrorCode error{};
-    ASSERT_EQ(writes[1].data.size(), decoder.decode(writes[1].data.data(), writes[1].data.size(), header, error));
+    ASSERT_EQ(writes[1].payload->size(), decoder.decode(writes[1].payload->data(), writes[1].payload->size(), header, error));
     EXPECT_EQ(0x20cu, header.flags);
     EXPECT_EQ(7u, header.groupId);
     EXPECT_EQ(4u, header.objectId);
@@ -2787,7 +2848,7 @@ TEST_F(StandaloneRelayTest, DescendingFillTimeoutEndsAtTheTailOfTheLowestGroup)
     decoder.descending = true;
     FetchObjectHeader marker;
     ErrorCode error{};
-    ASSERT_EQ(writes[1].data.size(), decoder.decode(writes[1].data.data(), writes[1].data.size(), marker, error));
+    ASSERT_EQ(writes[1].payload->size(), decoder.decode(writes[1].payload->data(), writes[1].payload->size(), marker, error));
     EXPECT_EQ(0x20cu, marker.flags);
     EXPECT_EQ(4u, marker.groupId);
     EXPECT_EQ(UINT64_MAX, marker.objectId);
@@ -2810,7 +2871,7 @@ TEST_F(StandaloneRelayTest, ZeroFillTimeoutReportsGapWithoutUpstreamRequest)
     moq::FetchDecoder decoder;
     FetchObjectHeader header;
     ErrorCode error{};
-    ASSERT_EQ(writes[1].data.size(), decoder.decode(writes[1].data.data(), writes[1].data.size(), header, error));
+    ASSERT_EQ(writes[1].payload->size(), decoder.decode(writes[1].payload->data(), writes[1].payload->size(), header, error));
     EXPECT_EQ(0x20cu, header.flags);
     EXPECT_EQ(5u, header.groupId);
     EXPECT_EQ(2u, header.objectId);
@@ -2837,15 +2898,15 @@ TEST_F(StandaloneRelayTest, DescendingFetchFiltersAndRebasesBeforeFetchOk)
     receive(publisher, 10, bytes, sizeof(bytes), true, false);
     const auto& writes = connections_.back()->responseStream_.pendingSends_;
     ASSERT_GE(writes.size(), 5u);
-    EXPECT_EQ((std::vector<uint8_t>{5, 6}), writes[0].data);
-    EXPECT_EQ((std::vector<uint8_t>{'a'}), writes[2].data);
-    EXPECT_EQ((std::vector<uint8_t>{'c'}), writes[4].data);
+    EXPECT_EQ((std::vector<uint8_t>{5, 6}), *writes[0].payload);
+    EXPECT_EQ((std::vector<uint8_t>{'a'}), *writes[2].payload);
+    EXPECT_EQ((std::vector<uint8_t>{'c'}), *writes[4].payload);
     moq::FetchDecoder decoder;
     decoder.descending = true;
     ErrorCode error{};
     FetchObjectHeader header;
     for (size_t index : {1, 3}) {
-        const auto& data = writes[index].data;
+        const auto& data = *writes[index].payload;
         ASSERT_EQ(data.size(), decoder.decode(data.data(), data.size(), header, error));
         EXPECT_EQ(index == 1 ? 7u : 5u, header.groupId);
         EXPECT_EQ(index == 1 ? 30u : 40u, header.priority);
@@ -2990,15 +3051,15 @@ TEST_F(StandaloneRelayTest, DirectFetchPayloadRangeAndFinBeforeOkPreserveLifecyc
     // The owner opens one stream, uses the downstream request ID, and accepts one FIN.
     const auto& writes = connections_.back()->responseStream_.pendingSends_;
     ASSERT_EQ(5u, writes.size());
-    EXPECT_EQ((std::vector<uint8_t>{static_cast<uint8_t>(StreamType::FETCH_HEADER), 6}), writes[0].data);
+    EXPECT_EQ((std::vector<uint8_t>{static_cast<uint8_t>(StreamType::FETCH_HEADER), 6}), *writes[0].payload);
     EXPECT_FALSE(writes[0].end);
-    EXPECT_FALSE(writes[1].data.empty());
+    EXPECT_FALSE(writes[1].payload->empty());
     EXPECT_FALSE(writes[1].end);
-    EXPECT_EQ(std::vector<uint8_t>({1, 2, 3}), writes[2].data);
+    EXPECT_EQ(std::vector<uint8_t>({1, 2, 3}), *writes[2].payload);
     EXPECT_FALSE(writes[2].end);
-    EXPECT_FALSE(writes[3].data.empty());
+    EXPECT_FALSE(writes[3].payload->empty());
     EXPECT_FALSE(writes[3].end);
-    EXPECT_TRUE(writes[4].data.empty());
+    EXPECT_TRUE(writes[4].payload->empty());
     EXPECT_TRUE(writes[4].end);
 
     FetchOk ok;
@@ -3048,22 +3109,22 @@ TEST_F(StandaloneRelayTest, SubscribersShareOneImmutableObjectFragment)
     SubgroupObjectHeader object{};
     uint8_t data[] = {1, 2, 3};
     object.payloadLength = sizeof(data);
-    std::map<uint64_t, SharedPayload> pending;
-    service_.onPayloadWrite = [&](uint64_t id, const SharedPayload& payload) { pending.emplace(id, payload); };
     track->onSubgroupBegin(group, {});
     track->onObjectHeader(group, object);
     auto fragment = copyObjectPayload(data, sizeof(data));
     std::weak_ptr<const std::vector<uint8_t>> lifetime = fragment;
     track->onObjectPayload(group, object, fragment, true, false);
-    service_.onPayloadWrite = {};
-    ASSERT_EQ(2u, pending.size());
-    EXPECT_EQ(fragment.get(), pending.at(first->connId()).get());
-    EXPECT_EQ(fragment.get(), pending.at(second->connId()).get());
+    auto& a = connections_[1]->responseStream_;
+    auto& b = connections_[2]->responseStream_;
+    ASSERT_FALSE(a.pendingSends_.empty());
+    ASSERT_FALSE(b.pendingSends_.empty());
+    EXPECT_EQ(fragment.get(), a.pendingSends_.back().payload.get());
+    EXPECT_EQ(fragment.get(), b.pendingSends_.back().payload.get());
     fragment.reset();
     data[0] = 9;
-    pending.erase(first->connId());
-    EXPECT_EQ(1u, pending.at(second->connId())->front());
-    pending.clear();
+    a.markClosedFromCallback();
+    EXPECT_EQ(1u, b.pendingSends_.back().payload->front());
+    b.markClosedFromCallback();
     EXPECT_TRUE(lifetime.expired());
 }
 
@@ -3099,8 +3160,8 @@ TEST_F(StandaloneRelayTest, DirectDatachannelFragmentsAreForwardedWithoutInspect
     EXPECT_EQ(sizeof(payload), track->subscribers_[0].payloadBytes->load());
     const auto& writes = connections_.back()->responseStream_.pendingSends_;
     ASSERT_EQ(3u, writes.size());
-    EXPECT_EQ(std::vector<uint8_t>(payload, payload + 2), writes[1].data);
-    EXPECT_EQ(std::vector<uint8_t>(payload + 2, payload + sizeof(payload)), writes[2].data);
+    EXPECT_EQ(std::vector<uint8_t>(payload, payload + 2), *writes[1].payload);
+    EXPECT_EQ(std::vector<uint8_t>(payload + 2, payload + sizeof(payload)), *writes[2].payload);
     track->onEndOfStream(subgroup);
     EXPECT_EQ(queries, service_.connectionQueries);
     EXPECT_TRUE(outgoing.empty());
@@ -3123,11 +3184,11 @@ TEST_F(StandaloneRelayTest, ObjectCursorStartsAtAbsoluteIdAndTracksDownstreamGap
     ASSERT_GT(connection.relayObjectHeader(subgroup, object), 0);
     const auto& writes = connection.responseStream_.pendingSends_;
     ASSERT_EQ(writes.size(), 3u);
-    ASSERT_GE(writes[0].data.size(), 4u);
-    EXPECT_EQ(writes[0].data[0], static_cast<uint8_t>(StreamType::SUBGROUP_HEADER_SG));
-    EXPECT_EQ(writes[0].data[3], 2);
-    EXPECT_EQ(writes[1].data, (std::vector<uint8_t>{33, 1}));
-    EXPECT_EQ(writes[2].data, (std::vector<uint8_t>{3, 1}));
+    ASSERT_GE(writes[0].payload->size(), 4u);
+    EXPECT_EQ((*writes[0].payload)[0], static_cast<uint8_t>(StreamType::SUBGROUP_HEADER_SG));
+    EXPECT_EQ((*writes[0].payload)[3], 2);
+    EXPECT_EQ(*writes[1].payload, (std::vector<uint8_t>{33, 1}));
+    EXPECT_EQ(*writes[2].payload, (std::vector<uint8_t>{3, 1}));
 }
 
 TEST_F(StandaloneRelayTest, InboundSubgroupResumesFromFirstObjectAndStaysBoundToPublication)
@@ -3760,7 +3821,7 @@ TEST_F(StandaloneRelayTest, FetchEndDistinguishesAcceptedPayloadFinFromReset)
     const auto& writes = completed.responseStream_.pendingSends_;
     ASSERT_EQ(2u, writes.size());
     EXPECT_TRUE(writes.back().end);
-    EXPECT_EQ((std::vector<uint8_t>{payload}), writes.back().data);
+    EXPECT_EQ((std::vector<uint8_t>{payload}), *writes.back().payload);
 
     StandaloneTestConnection reset(101);
     ASSERT_GT(reset.relayFetchStreamBegin(6), 0);
@@ -3895,7 +3956,7 @@ TEST_F(StandaloneRelayTest, TerminalStatusQueueOverflowClosesUnfinishedStream)
     connections_.back()->responseStream_.subgroupKey_ = key;
     auto& stream = connections_.back()->responseStream_;
     const std::vector<uint8_t> payload(QuicStreamImpl::kMaxPendingSendBytes, 0x7a);
-    ASSERT_GT(stream.send(payload.data(), payload.size(), false), 0);
+    ASSERT_GT(stream.send({payload.data(), payload.size()}, false), 0);
     const size_t acceptedWrites = stream.pendingSends_.size();
     SubgroupHeader subgroup{};
     subgroup.groupId = 1;
@@ -3938,19 +3999,24 @@ TEST_F(StandaloneRelayTest, FailedEmptyFinClosesUnfinishedStreamExactlyOnce)
 
 TEST_F(StandaloneRelayTest, BlockedQueueOverflowReturnsFatalErrorWithoutChangingAcceptedWrites)
 {
-    auto session = connect();
-    auto& stream = connections_.back()->responseStream_;
-    // Opaque non-null token: the already-blocked branch must not call transport.
-    stream.stream_ = reinterpret_cast<xqc_stream_t*>(&stream);
-    stream.writeBlocked_ = true;
-    const std::vector<uint8_t> payload(QuicStreamImpl::kMaxBlockedWriteBytes, 0x7a);
-    ASSERT_TRUE(stream.enqueueBlockedWrite(payload.data(), payload.size(), false));
+    StandaloneTestConnection connection(999);
+    ScriptedStream stream(&connection);
+    ASSERT_TRUE(stream.markActive());
+    const auto limit = QuicStreamImpl::kMaxPendingSendBytes;
+    auto payload = std::make_shared<const std::vector<uint8_t>>(limit, 0x7a);
+    std::weak_ptr<const std::vector<uint8_t>> lifetime = payload;
+    stream.results = {static_cast<ssize_t>(limit - 1), -XQC_EAGAIN};
+    ASSERT_GT(stream.send(StreamData(payload), false), 0);
+    EXPECT_EQ(limit, stream.bufferedBytes());
     const uint8_t byte = 0x7b;
-    EXPECT_EQ(-XQC_ENOBUF, stream.writeOrQueue(&byte, 1, false));
-    ASSERT_EQ(1u, stream.blockedWrites_.size());
-    EXPECT_EQ(payload, stream.blockedWrites_.front().data);
-    EXPECT_FALSE(stream.blockedWrites_.front().fin);
-    stream.stream_ = nullptr;
+    EXPECT_EQ(-XQC_ENOBUF, stream.send({&byte, 1}, false));
+    ASSERT_EQ(1u, stream.pendingSends_.size());
+    EXPECT_EQ(payload.get(), stream.pendingSends_.front().payload.get());
+    EXPECT_FALSE(stream.pendingSends_.front().end);
+    payload.reset();
+    stream.markClosedFromCallback();
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_EQ(0u, stream.bufferedBytes());
 }
 
 TEST_F(StandaloneRelayTest, BizRoutesOnlyOnReadySameNameChannelsInTheSameRoom)

@@ -12,6 +12,21 @@ using SubgroupKey = std::tuple<uint64_t, uint64_t, uint64_t>;
 enum class CreateDir { Passive, Positive, Invalid };
 class QuicStreamObserver;
 
+// Borrowed bytes are valid for the synchronous call. A shared fragment can
+// be retained by a blocked stream without copying its contents.
+struct StreamData
+{
+    StreamData(const uint8_t* bytes, size_t len) : data(bytes), size(len) {}
+    explicit StreamData(const SharedPayload& fragment)
+        : data(fragment ? fragment->data() : nullptr), size(fragment ? fragment->size() : 0), payload(fragment)
+    {
+    }
+
+    const uint8_t* data;
+    size_t size;
+    SharedPayload payload;
+};
+
 // The connection tracks stream identity and MoQ send state. Each transport
 // supplies the stream implementation and owns its underlying handle.
 class Stream {
@@ -30,7 +45,7 @@ public:
     virtual CreateDir getCreateDirection() = 0;
     virtual bool isPending() const = 0;
     virtual bool markActive() = 0;
-    virtual ssize_t send(const uint8_t* data, size_t size, bool fin) = 0;
+    virtual ssize_t send(const StreamData& data, bool fin) = 0;
     virtual size_t bufferedBytes() const = 0;
     virtual void setObserver(QuicStreamObserver*) {}
     virtual void markClosedFromCallback() {}

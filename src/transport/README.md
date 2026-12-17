@@ -37,6 +37,10 @@ datagrams directly. `Connection` copies each accepted subgroup object fragment
 into a read-only `SharedPayload`. `TransportImpl` queues a reference with the
 event. Each downstream write retains that same payload and charges its full
 size against the destination queue until the task runs or is discarded.
+QUIC streams use one FIFO for writes before activation and during flow control.
+A partially written shared fragment keeps its own per-stream offset and counts
+in full against the stream and connection limits until it leaves the FIFO.
+Borrowed data is copied only if the stream must retain it.
 
 On the application Reactor, `Session::onMoqMessage` dispatches SETUP,
 GOAWAY and request messages. `Session` uses `RequestManager` to match

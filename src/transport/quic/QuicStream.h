@@ -88,6 +88,8 @@ public:
         }
         markCloseInitiated();
         closed_.store(true, std::memory_order_release);
+        pendingSends_.clear();
+        pendingBytes_ = 0;
         if (auto* stream = std::exchange(wtBidiStream_, nullptr)) {
             xqc_wt_bidistream_stop_sending(stream, resetCode_);
             xqc_wt_bidistream_reset(stream, resetCode_);
@@ -113,6 +115,8 @@ public:
     void markClosedFromCallback() override
     {
         closed_.store(true, std::memory_order_release);
+        pendingSends_.clear();
+        pendingBytes_ = 0;
         stream_ = nullptr;
         wtUniStream_ = nullptr;
         wtBidiStream_ = nullptr;
@@ -122,14 +126,24 @@ public:
     {
         return closed_.load(std::memory_order_acquire);
     }
-    ssize_t send(const uint8_t* data, size_t len, bool end) override
+    ssize_t send(const StreamData& data, bool end) override
     {
-        if (closed_.load(std::memory_order_acquire)) {
+        if (isClosed() || (!pending_ && !valid()))
             return -XQC_CLOSING;
-        }
         if (localFin_)
-            return end && !len ? 1 : -XQC_CLOSING;
-        const auto sent = pending_ ? (enqueuePendingSend(data, len, end) ? acceptedReturn(len) : -XQC_ENOBUF) : writeOrQueue(data, len, end);
+            return end && !data.size ? 1 : -XQC_CLOSING;
+
+        size_t offset = 0;
+        if (!pending_ && pendingSends_.empty()) {
+            const auto ret = writeUntilBlocked(data.data, data.size, offset, end);
+            if (ret < 0 && ret != -XQC_EAGAIN)
+                return ret;
+            if (ret == -XQC_EAGAIN && !enqueuePendingSend(data, offset, end))
+                return -XQC_ENOBUF;
+        }
+        else if (!enqueuePendingSend(data, offset, end))
+            return -XQC_ENOBUF;
+        const auto sent = acceptedReturn(data.size);
         if (end && sent > 0) {
             localFin_ = true;
             markCloseInitiated();
@@ -205,22 +219,25 @@ public:
             pendingObserver_ = nullptr;
         }
 
-        // Remove each item before handing it to the blocked queue so the
-        // connection budget does not count it twice.
-        while (!pendingSends_.empty()) {
-            auto item = std::move(pendingSends_.front());
-            pendingSends_.pop_front();
-            pendingBytes_ -= item.data.size();
-            if (writeOrQueue(item.data.data(), item.data.size(), item.end) < 0) {
-                return false;
-            }
+        const auto ret = drainPendingSends();
+        return ret == 0 || ret == -XQC_EAGAIN;
+    }
+
+    bool flushPendingWrites()
+    {
+        if (pending_ || isClosed())
+            return true;
+        const auto ret = drainPendingSends();
+        if (ret < 0 && ret != -XQC_EAGAIN) {
+            TRANSPORT_LOG_WARN("[STREAM][FLUSH_ERR] streamId=%lu ret=%zd", (unsigned long)streamId_, ret);
+            conn_->closeStream(streamId_);
         }
-        return true;
+        return ret == 0;
     }
 
     size_t bufferedBytes() const override
     {
-        return pendingBytes_ + pendingWriteBytes();
+        return pendingBytes_;
     }
 
     CreateDir getCreateDirection() override
@@ -263,26 +280,59 @@ public:
     }
 
 private:
-    // Send data buffered while pending.
+    // Pending streams and blocked streams retain writes in the same FIFO.
     struct PendingSendItem
     {
-        std::vector<uint8_t> data;
+        SharedPayload payload;
+        size_t offset;
         bool end;
     };
 
-    bool enqueuePendingSend(const uint8_t* data, size_t len, bool end)
+    bool enqueuePendingSend(const StreamData& data, size_t offset, bool end)
     {
-        if (len > kMaxPendingSendBytes - pendingBytes_ || pendingSends_.size() >= kMaxQueuedItems || (conn_ && !conn_->canBufferStreamBytes(len))) {
+        // A shared tail pins its entire fragment. Only borrowed bytes can be trimmed.
+        const auto charge = data.payload ? data.size : data.size - offset;
+        if (charge > kMaxPendingSendBytes - pendingBytes_ || pendingSends_.size() >= kMaxQueuedItems ||
+            (conn_ && !conn_->canBufferStreamBytes(charge)))
             return false;
-        }
-        PendingSendItem item;
-        if (len > 0 && data != nullptr) {
-            item.data.assign(data, data + len);
-        }
-        item.end = end;
-        pendingBytes_ += item.data.size();
-        pendingSends_.push_back(std::move(item));
+        auto payload = data.payload ? data.payload : copyObjectPayload(charge ? data.data + offset : nullptr, charge);
+        pendingSends_.push_back({std::move(payload), data.payload ? offset : 0, end});
+        pendingBytes_ += charge;
         return true;
+    }
+
+    // Return zero on completion, including an empty FIN. A zero-byte write
+    // with data remaining must wait for the next write notification.
+    ssize_t writeUntilBlocked(const uint8_t* data, size_t size, size_t& offset, bool end)
+    {
+        if (!valid())
+            return -XQC_CLOSING;
+        do {
+            const auto ret = writeTransport(size ? data + offset : nullptr, size - offset, end);
+            if (ret < 0)
+                return ret;
+            if (!size)
+                return 0;
+            if (!ret)
+                return -XQC_EAGAIN;
+            offset += ret;
+        } while (offset < size);
+        return 0;
+    }
+
+    ssize_t drainPendingSends()
+    {
+        while (!pendingSends_.empty()) {
+            auto& item = pendingSends_.front();
+            const auto ret = writeUntilBlocked(item.payload->data(), item.payload->size(), item.offset, item.end);
+            if (ret == -XQC_EAGAIN)
+                return ret;
+            pendingBytes_ -= item.payload->size();
+            pendingSends_.pop_front();
+            if (ret < 0)
+                return ret;
+        }
+        return 0;
     }
 
     static ssize_t acceptedReturn(size_t len)
@@ -307,34 +357,6 @@ private:
     size_t pendingBytes_ = 0;
     QuicStreamObserver* pendingObserver_ = nullptr;
 
-    // Blocked write queue: buffers data when xqc_stream_send returns EAGAIN.
-    // All accessed only on the Reactor thread (same as write_notify).
-    struct BlockedWrite
-    {
-        std::vector<uint8_t> data;
-        bool fin;
-    };
-    std::deque<BlockedWrite> blockedWrites_;
-    bool writeBlocked_ = false;
-    static constexpr size_t kMaxBlockedWriteBytes = 4 * 1024 * 1024;
-
-    bool enqueueBlockedWrite(const uint8_t* data, size_t len, bool fin)
-    {
-        if (len > kMaxBlockedWriteBytes - pendingWriteBytes() || blockedWrites_.size() >= kMaxQueuedItems ||
-            (conn_ && !conn_->canBufferStreamBytes(len))) {
-            TRANSPORT_LOG_WARN("[STREAM][BLOCKED_DROP] streamId=%lu queuedBytes=%zu len=%zu cap=%zu", (unsigned long)streamId_, pendingWriteBytes(),
-                               len, kMaxBlockedWriteBytes);
-            return false;
-        }
-        BlockedWrite item;
-        if (len > 0 && data != nullptr) {
-            item.data.assign(data, data + len);
-        }
-        item.fin = fin;
-        blockedWrites_.push_back(std::move(item));
-        return true;
-    }
-
     // Lifecycle statistics
     std::chrono::steady_clock::time_point createdAt_;
     std::chrono::steady_clock::time_point closeStartedAt_;  // Time when FIN was sent or CloseXqc was called.
@@ -342,7 +364,7 @@ private:
     // Set before releasing the transport handle to reject subsequent writes.
     std::atomic<bool> closed_{false};
 
-    ssize_t writeTransport(const uint8_t* data, size_t len, int fin)
+    virtual ssize_t writeTransport(const uint8_t* data, size_t len, int fin)
     {
         if (wtUniStream_) {
             return xqc_wt_unistream_send(wtUniStream_, data, len, fin);
@@ -351,134 +373,6 @@ private:
             return xqc_wt_bidistream_send(wtBidiStream_, data, len, fin);
         }
         return xqc_stream_send(stream_, const_cast<uint8_t*>(data), len, fin);
-    }
-
-public:
-    ssize_t writeOrQueue(const uint8_t* data, size_t len, int fin)
-    {
-        if (closed_.load(std::memory_order_acquire) || !valid()) {
-            return -XQC_CLOSING;
-        }
-
-        // If stream is already write-blocked from a prior EAGAIN,
-        // new data can only be enqueued — writing now would fail.
-        if (writeBlocked_) {
-            if (!enqueueBlockedWrite(data, len, fin)) {
-                return -XQC_ENOBUF;
-            }
-            TRANSPORT_LOG_INFO("[STREAM][BLOCKED_ENQUEUE] streamId=%lu queuedBytes=%zu items=%zu len=%zu", (unsigned long)streamId_,
-                               pendingWriteBytes(), blockedWrites_.size(), len);
-            return acceptedReturn(len);
-        }
-
-        if (len == 0) {
-            ssize_t ret = writeTransport(nullptr, 0, fin);
-            if (ret < 0 && ret == -XQC_EAGAIN) {
-                if (!enqueueBlockedWrite(nullptr, 0, fin)) {
-                    return -XQC_ENOBUF;
-                }
-                writeBlocked_ = true;
-                return acceptedReturn(0);
-            }
-            return ret < 0 ? ret : acceptedReturn(0);
-        }
-
-        size_t offset = 0;
-        ssize_t ret = 0;
-        while (offset < len) {
-            ret = writeTransport(data + offset, len - offset, fin);
-            if (ret < 0) {
-                if (ret == -XQC_EAGAIN) {
-                    // Buffer the unsent tail; stream_write_notify will flush later.
-                    if (offset < len && !enqueueBlockedWrite(data + offset, len - offset, fin)) {
-                        return -XQC_ENOBUF;
-                    }
-                    writeBlocked_ = true;
-                    TRANSPORT_LOG_INFO("[STREAM][EAGAIN] streamId=%lu written=%zu/%zu queuedBytes=%zu items=%zu", (unsigned long)streamId_, offset,
-                                       len, pendingWriteBytes(), blockedWrites_.size());
-                    return acceptedReturn(len);  // data accepted (buffered)
-                }
-                else {
-                    return ret;
-                }
-            }
-            else {
-                if (ret == 0) {
-                    if (offset < len && !enqueueBlockedWrite(data + offset, len - offset, fin)) {
-                        return -XQC_ENOBUF;
-                    }
-                    writeBlocked_ = true;
-                    return acceptedReturn(len);
-                }
-                offset += ret;
-            }
-        }
-        return acceptedReturn(len);
-    }
-
-    bool flushPendingWrites()
-    {
-        if (!writeBlocked_ || closed_.load(std::memory_order_acquire)) {
-            return true;
-        }
-        size_t flushedBytes = 0;
-        size_t origItems = blockedWrites_.size();
-        while (!blockedWrites_.empty()) {
-            auto& front = blockedWrites_.front();
-            if (front.data.empty()) {
-                ssize_t ret = writeTransport(nullptr, 0, front.fin ? 1 : 0);
-                if (ret < 0) {
-                    if (ret == -XQC_EAGAIN) {
-                        return false;
-                    }
-                    TRANSPORT_LOG_WARN("[STREAM][FLUSH_ERR] streamId=%lu ret=%zd", (unsigned long)streamId_, ret);
-                    conn_->closeStream(streamId_);
-                    return false;
-                }
-                blockedWrites_.pop_front();
-                continue;
-            }
-            size_t offset = 0;
-            while (offset < front.data.size()) {
-                ssize_t ret = writeTransport(front.data.data() + offset, front.data.size() - offset, front.fin ? 1 : 0);
-                if (ret < 0) {
-                    if (ret == -XQC_EAGAIN) {
-                        if (offset > 0) {
-                            front.data.erase(front.data.begin(), front.data.begin() + offset);
-                        }
-                        TRANSPORT_LOG_INFO("[STREAM][FLUSH_PARTIAL] streamId=%lu flushed=%zu remainingItems=%zu remainingBytes=%zu",
-                                           (unsigned long)streamId_, flushedBytes, blockedWrites_.size(), pendingWriteBytes());
-                        return false;  // still blocked
-                    }
-                    TRANSPORT_LOG_WARN("[STREAM][FLUSH_ERR] streamId=%lu ret=%zd", (unsigned long)streamId_, ret);
-                    conn_->closeStream(streamId_);
-                    return false;
-                }
-                if (ret == 0) {
-                    if (offset > 0) {
-                        front.data.erase(front.data.begin(), front.data.begin() + offset);
-                    }
-                    TRANSPORT_LOG_INFO("[STREAM][FLUSH_PARTIAL] streamId=%lu flushed=%zu remainingItems=%zu remainingBytes=%zu",
-                                       (unsigned long)streamId_, flushedBytes, blockedWrites_.size(), pendingWriteBytes());
-                    return false;
-                }
-                offset += ret;
-                flushedBytes += ret;
-            }
-            blockedWrites_.pop_front();
-        }
-        writeBlocked_ = false;
-        TRANSPORT_LOG_INFO("[STREAM][FLUSH_DONE] streamId=%lu flushed=%zu items=%zu->0", (unsigned long)streamId_, flushedBytes, origItems);
-        return true;
-    }
-
-    size_t pendingWriteBytes() const
-    {
-        size_t total = 0;
-        for (const auto& bw : blockedWrites_) {
-            total += bw.data.size();
-        }
-        return total;
     }
 };
 

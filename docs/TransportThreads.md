@@ -6,7 +6,9 @@ Transport commands use connection IDs. After checking the inbound publication,
 `Connection` copies each subgroup object fragment out of the parser buffer once.
 The application event and downstream writes share that immutable payload.
 Each queued write still counts the full fragment size against its own budget.
-Pending transport writes and WebSocket framing can make additional copies.
+QUIC and WebTransport streams retain the same fragment while awaiting activation
+or write readiness. Each stream advances its own offset and charges the full
+retained fragment until completion or close. WebSocket framing can still copy bytes.
 Application code must not retain transport pointers. Connection and lifecycle
 callbacks run on the application reactor. Transport owners query
 `TransportObserver::moqStreamLimit()` synchronously, so the implementation must

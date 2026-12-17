@@ -237,7 +237,7 @@ public:
     ssize_t relaySubgroupBegin(SubgroupHeader header);
     ssize_t relayObjectHeader(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
     ssize_t relayObjectStatus(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
-    ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin);
+    ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin);
     ssize_t relayEndOfStream(const SubgroupHeader& subgroup);
 
     ssize_t relayFetchStreamBegin(uint64_t requestId);
@@ -362,7 +362,7 @@ private:
     // Execute CloseStream on the Reactor thread.
     void closeStreamOnReactor(StreamId streamId, uint64_t reason = 0);
     // Execute SendStream on the Reactor thread.
-    ssize_t sendStreamOnReactor(Stream* stream, const uint8_t* data, size_t len, bool end);
+    ssize_t sendStreamOnReactor(Stream* stream, const StreamData& data, bool end);
     // Execute SetStreamObserver on the Reactor thread.
     void setObserverOnReactor(StreamId streamId, QuicStreamObserver* observer);
 
