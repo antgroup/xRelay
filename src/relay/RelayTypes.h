@@ -2,8 +2,8 @@
 #pragma once
 
 #include "protocol/MoqTypes.h"
-#include "util/Logger.h"
-#include <CJsonObject.hpp>
+#include <chrono>
+#include <limits>
 
 enum class RequestErrorCode : uint32_t {
     // Shared error codes (same semantic meaning across request types)
@@ -54,7 +54,6 @@ struct PublishNamespace
 {
     uint64_t requestId;
     TrackNamespace trackNamespace;
-    RelayParameters params;
 };
 
 struct PublishNamespaceDone
@@ -66,17 +65,9 @@ struct SubscribeNamespace
 {
     uint64_t requestId;
     TrackNamespace trackNamespacePrefix;
-    RelayParameters params;
     bool discoveryOnly = false;
     bool forward = true;
     moq::Filters filters;
-};
-
-struct UnSubscribeNamespace
-{
-    // Keeping both to maintain compatibility between v15 and v15-
-    std::optional<uint64_t> requestId;
-    std::optional<TrackNamespace> trackNamespacePrefix;
 };
 
 struct SubscribeUpdate
@@ -119,8 +110,6 @@ struct GoAway
     uint64_t timeoutMs = 0;
 };
 
-constexpr uint64_t PARAM_KEY_SEQ_TIMESTAMP = 0xA3;
-
 namespace relay {
 inline int64_t currentTimeMillis()
 {
@@ -154,33 +143,6 @@ inline std::string hash6(const std::string& str)
         v /= 36;
     }
     return out;
-}
-
-inline std::optional<uint64_t> extractSeqTimestamp(const RelayParameters& params)
-{
-    for (const auto& [key, value] : params) {
-        if (key != PARAM_KEY_SEQ_TIMESTAMP) {
-            continue;
-        }
-
-        neb::CJsonObject obj;
-        if (!obj.Parse(value)) {
-            MOQ_LOG_WARN("[RelayTypes][extractSeqTimestamp] parse failed:{}", value);
-            return std::nullopt;
-        }
-
-        uint64_t seqTimestamp = 0;
-        if (!obj.Get("seqTimestamp", seqTimestamp)) {
-            MOQ_LOG_WARN("[RelayTypes][extractSeqTimestamp] have no seqTimestamp");
-            return std::nullopt;
-        }
-        if (seqTimestamp == 0) {
-            MOQ_LOG_WARN("[RelayTypes][extractSeqTimestamp] invalid zero seqTimestamp");
-            return std::nullopt;
-        }
-        return seqTimestamp;
-    }
-    return std::nullopt;
 }
 
 }  // namespace relay

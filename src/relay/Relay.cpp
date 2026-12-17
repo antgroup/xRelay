@@ -138,11 +138,7 @@ RequestErrorCode Relay::onSubscribeNamespace(Session* session, const SubscribeNa
         return RequestErrorCode::CANCELLED;
     }
 
-    const bool added = namespaceTree_.addNamespaceSubscriber(
-        subscribeNamespace, session, SubscribeExtInfo{true, relay::extractSeqTimestamp(subscribeNamespace.params).value_or(0)});
-    if (!added) {
-        return RequestErrorCode::INTERNAL_ERROR;
-    }
+    namespaceTree_.addNamespaceSubscriber(subscribeNamespace, session);
     return RequestErrorCode::NO_ERROR;
 }
 
@@ -151,16 +147,13 @@ void Relay::syncNamespace(Session* session, const SubscribeNamespace& subscribeN
     if (subscribeNamespace.discoveryOnly)
         namespaceTree_.sendExistingNamespaces(subscribeNamespace.trackNamespacePrefix, session, subscribeNamespace.requestId);
     else
-        namespaceTree_.publishExistingTracks(subscribeNamespace.trackNamespacePrefix, session, subscribeNamespace.forward);
+        namespaceTree_.publishExistingTracks(subscribeNamespace.trackNamespacePrefix, session);
 }
 
-RequestErrorCode Relay::onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId)
+void Relay::onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId)
 {
     MOQ_LOG_INFO("[Relay][onUnsubscribeNamespace] ns:{}, session:{}", trackNamespace.describe(), session->logPrefix());
-    SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
-    namespaceTree_.removeSubscribers({trackNamespace, ""},
-                                     requestId ? SubscriberFilter::byRequest(session, *requestId) : SubscriberFilter::bySession(session), event);
-    return RequestErrorCode::NO_ERROR;
+    namespaceTree_.removeNamespaceSubscriber(trackNamespace, session, requestId);
 }
 
 std::shared_ptr<Track> Relay::onPublish(Session* session, const moq::Publish& publish, uint64_t seqTimestamp)
@@ -195,8 +188,6 @@ void Relay::onPublishOk(Session* session, const moq::Publish& publish, const Sub
         publishDone.reasonPhrase = "publisher changed before subscriber bind";
         session->sendPublishDone(subscribe.fullTrackName, publishDone);
         session->clearSubscription(subscribe.requestId);
-        namespaceTree_.publishExistingTracks(fullTrackName.trackNamespace, session);
-        return;
     }
 }
 
@@ -204,7 +195,7 @@ void Relay::onPublishDraining(Session* session, const FullTrackName& name, const
 {
     auto track = namespaceTree_.findTrack(name);
     if (track && track->publisher().session == session && track->publisher().requestId == done.requestId)
-        track->notifyPublishDone(PublisherRemoveEvent(PublisherRemoveReason::Forward, done));
+        track->notifyPublishDone(done);
 }
 
 RequestErrorCode Relay::onPublishDone(Session* session, const FullTrackName& fullTrackName, const PublishDone& publishDone)
@@ -216,8 +207,7 @@ RequestErrorCode Relay::onPublishDone(Session* session, const FullTrackName& ful
     }
     MOQ_LOG_INFO("[Relay][onPublishDone] ftn:{}, session:{}", fullTrackName.describe(), session->logPrefix());
 
-    PublisherRemoveEvent event(PublisherRemoveReason::Forward, publishDone);
-    namespaceTree_.removePublishers(fullTrackName, PublisherFilter::byRequest(session, publishDone.requestId), event);
+    namespaceTree_.removeTrackPublisher(fullTrackName, session, publishDone);
     return RequestErrorCode::NO_ERROR;
 }
 
@@ -251,8 +241,7 @@ RequestErrorCode Relay::onSubscribe(Session* session, const moq::Subscribe& subs
                 pending.publishers.insert(namespacePublisher);
         }
         if (pending.publishers.empty() && !subscribe.rendezvousTimeoutMs) {
-            SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
-            namespaceTree_.removeSubscribers(subscribe.fullTrackName, SubscriberFilter::byRequest(session, subscribe.requestId), event);
+            namespaceTree_.removeTrackSubscriber(subscribe.fullTrackName, session, subscribe.requestId);
             prunePendingSubscription(subscribe.fullTrackName);
             return RequestErrorCode::TRACK_NOT_EXIST;
         }
@@ -291,7 +280,7 @@ std::shared_ptr<Track> Relay::onSubscribeOk(Session* session,
     publish.priority = subscribe.priority;
     publish.forward = subscribe.forward;
     publish.properties = subscribeOk.properties;
-    auto track = namespaceTree_.setTrackPublisher(publish, session, relay::currentTimeMillis());
+    auto track = namespaceTree_.setTrackPublisher(publish, session);
     if (track) {
         prunePendingSubscription(fullTrackName);
         track->setOutstandingGroup(subscribe.newGroup);
@@ -340,8 +329,7 @@ RequestErrorCode Relay::onUnsubscribe(Session* session, const FullTrackName& ful
     if (sessionsByConnId_.find(connId) == sessionsByConnId_.end()) {
         return RequestErrorCode::CONN_NOT_EXIST;
     }
-    SubscriberRemoveEvent event(SubscriberRemoveReason::Unsubscribe);
-    namespaceTree_.removeSubscribers(fullTrackName, SubscriberFilter::byRequest(session, requestId), event);
+    namespaceTree_.removeTrackSubscriber(fullTrackName, session, requestId);
     prunePendingSubscription(fullTrackName);
     return RequestErrorCode::NO_ERROR;
 }
@@ -470,7 +458,7 @@ void Relay::onRequestGoAway(Session* session, const FullTrackName& name, uint64_
         // The publisher owns its PUBLISH request. Drain only subscribers of this track.
         std::vector<std::pair<Session*, uint64_t>> targets;
         for (const auto& sub : track->subscribers())
-            if (sub.subscribeOkSent || sub.viaNamespace)
+            if (sub.downstreamAlias)
                 targets.emplace_back(sub.session, sub.requestId);
         for (const auto& [peer, request] : targets)
             peer->sendRequestGoAway(request, GoAway{"", timeoutMs});
@@ -525,24 +513,18 @@ void Relay::onSessionClosing(Session* session)
     MOQ_LOG_INFO("[Relay][clearSessionTrack] begin session:{} sub size:{} pub size:{} fetch size:{} ns sub size:{} ns pub size:{}",
                  session->logPrefix(), sub.size(), pub.size(), fetch.size(), namespaceSub.size(), namespacePub.size());
 
-    SubscriberRemoveEvent subscriberRemoveEvent(SubscriberRemoveReason::SessionClosed);
-    for (auto item : sub) {
-        namespaceTree_.removeSubscribers(item.second.fullTrackName, SubscriberFilter::byRequest(session, item.first), subscriberRemoveEvent);
-        prunePendingSubscription(item.second.fullTrackName);
+    for (const auto& [id, subscription] : sub) {
+        namespaceTree_.removeTrackSubscriber(subscription.fullTrackName, session, id);
+        prunePendingSubscription(subscription.fullTrackName);
     }
-    for (auto item : pub) {
-        PublishDone publishDone;
-        publishDone.requestId = item.first;
-        publishDone.statusCode = PublishDoneStatusCode::TRACK_ENDED;
-        PublisherRemoveEvent event(PublisherRemoveReason::Fallback, publishDone);
-        namespaceTree_.removePublishers(item.second.fullTrackName, PublisherFilter::byRequest(session, item.first), event);
+    for (const auto& [id, publication] : pub) {
+        PublishDone done{id, PublishDoneStatusCode::TRACK_ENDED, 0, "the publisher is gone"};
+        namespaceTree_.removeTrackPublisher(publication.fullTrackName, session, done);
     }
-    for (const auto& item : namespaceSub) {
-        namespaceTree_.removeSubscribers(item.second.fullTrackName, SubscriberFilter::byRequest(session, item.first), subscriberRemoveEvent);
-    }
-    for (const auto& item : namespacePub) {
-        namespaceTree_.removeNamespacePublisher(item.second.fullTrackName.trackNamespace, session, item.first);
-    }
+    for (const auto& [id, subscription] : namespaceSub)
+        namespaceTree_.removeNamespaceSubscriber(subscription.fullTrackName.trackNamespace, session, id);
+    for (const auto& [id, publication] : namespacePub)
+        namespaceTree_.removeNamespacePublisher(publication.fullTrackName.trackNamespace, session, id);
     clearFetchers(session);
     MOQ_LOG_INFO("[Relay][clearSessionTrack] end session:{}", session->logPrefix());
 }

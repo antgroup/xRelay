@@ -23,7 +23,6 @@
 #include <vector>
 
 class Session;
-struct TrackStat;
 struct SubscribeExtInfo;
 
 class Track;  // Forward declaration.
@@ -39,8 +38,7 @@ public:
     virtual void onPublishNamespaceDone(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) = 0;
     virtual RequestErrorCode onSubscribeNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) = 0;
     virtual void syncNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) = 0;
-    virtual RequestErrorCode
-    onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) = 0;
+    virtual void onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) = 0;
 
     virtual std::shared_ptr<Track> onPublish(Session* session, const moq::Publish& publish, uint64_t seqTimestamp) = 0;
     virtual void onPublishOk(Session* session, const moq::Publish& publish, const SubscribeExtInfo& info) = 0;
@@ -85,7 +83,6 @@ public:
         FullTrackName fullTrackName;
         bool passive = true;
         moq::Filters filters;
-        bool waitingForPublisher = false;
         std::optional<TrackAlias> downstreamAlias;
         uint64_t seqTimestamp = 0;
     };
@@ -271,7 +268,6 @@ public:
         return status_ == SessionStatusSetupOk;
     }
 
-    void clearNamespaceSubscription(uint64_t requestId);
     void clearPublication(uint64_t requestId);
     void clearSubscription(uint64_t requestId);
     void clearResources();

@@ -105,6 +105,7 @@ ctest --test-dir build -R 'NativeQuicTest|NativeSetupAndIndependentRequestsOverQ
 - 订阅的 `REQUEST_UPDATE` 可以同时修改转发开关、订阅优先级和位置过滤条件。Relay 记录优先级，暂不保证调度顺序。变更从下一个对象开始生效。
 - 独立 `FETCH` 优先使用当前 Track 的发布者。若尚未绑定，Relay 选择一个发布了精确匹配 Namespace 的上游，没有精确匹配时选择最长前缀匹配的上游。该请求不会建立实时订阅。可在同一条 FETCH 请求流上通过 `REQUEST_UPDATE` 修改 `SUBSCRIBER_PRIORITY`。
 - `SUBSCRIBE_NAMESPACE` 和 `SUBSCRIBE_TRACKS` 可通过 `REQUEST_UPDATE` 中的 `TRACK_NAMESPACE_PREFIX` 更换前缀。Relay 会通知新前缀下已有的匹配项，保留已建立的 Track 订阅。若新前缀与同一会话中的其他同类请求重叠，Relay 会返回 `PREFIX_OVERLAP` 并关闭本次更新的请求。
+- 通过 `SUBSCRIBE_TRACKS` 订阅时，如果发布者在下游确认 `PUBLISH` 前被替换，xRelay 会取消旧请求，并为仍符合订阅条件的 Track 发送新的 `PUBLISH`。旧请求的迟到应答不会触发其他 `PUBLISH`。
 - Relay 发起上游订阅时会携带 `NEW_GROUP_REQUEST`。订阅建立后，仅当发布者声明 `DYNAMIC_GROUPS=1` 时才向上游发送新组请求，并合并重复请求。
 - xRelay 在 SETUP 中声明最多支持 64 个过滤区间。订阅和 FETCH 可以按子组、对象 ID、发布优先级和数值型对象属性过滤。`SUBSCRIBE_TRACKS` 可以按数值型 Track 属性过滤。
 - 在 SUBSCRIBE、TRACK_STATUS、FETCH 或 SUBSCRIBE_TRACKS 中设置 `INCLUDE_PROPERTIES=0`，可省略响应或匹配的 PUBLISH 中的 Track 属性。属性过滤仍然生效。

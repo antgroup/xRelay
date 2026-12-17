@@ -53,8 +53,7 @@ public:
     virtual void onPublishNamespaceDone(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) override;
     virtual RequestErrorCode onSubscribeNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) override;
     virtual void syncNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) override;
-    virtual RequestErrorCode
-    onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) override;
+    virtual void onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) override;
 
     virtual std::shared_ptr<Track> onPublish(Session* session, const moq::Publish& publish, uint64_t seqTimestamp) override;
     virtual void onPublishOk(Session* session, const moq::Publish& publish, const SubscribeExtInfo& info) override;

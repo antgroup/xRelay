@@ -280,9 +280,6 @@ struct AbsoluteLocation
     }
 };
 
-// Relay metadata (including 0xA3) stays separate from draft-22 message parameters.
-using RelayParameters = std::vector<std::pair<uint64_t, std::string>>;
-
 enum class GroupOrder : uint8_t { Default = 0x0, OldestFirst = 0x1, NewestFirst = 0x2 };
 
 namespace moq {

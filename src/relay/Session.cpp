@@ -8,7 +8,6 @@
 #include "spdlog/spdlog.h"
 #include "util/Logger.h"
 #include "util/Util.h"
-#include <CJsonObject.hpp>
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -272,15 +271,12 @@ void Session::onSubscribe(StreamId stream, const moq::Subscribe& subscribe, moq:
     if (!isSetupOk() || !signalObserver_)
         return;
 
-    info.seqTimestamp = relay::currentTimeMillis();
-    TrackSubscription state{name, true, info.filters};
-    state.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
-    subTracks_.insert_or_assign(id, std::move(state));
+    subTracks_.insert_or_assign(id, TrackSubscription{name, true, info.filters});
     const auto result = signalObserver_->onSubscribe(this, subscribe, info);
     if (result != RequestErrorCode::NO_ERROR)
         return rejectSubscribe(id, result);
     auto sub = subTracks_.find(id);
-    if (sub != subTracks_.end() && sub->second.waitingForPublisher) {
+    if (subscribe.rendezvousTimeoutMs && sub != subTracks_.end() && !sub->second.downstreamAlias) {
         const auto limit = std::chrono::duration_cast<std::chrono::milliseconds>(kSubscribeResponseTimeout);
         const auto delay = std::chrono::milliseconds(std::min<uint64_t>(subscribe.rendezvousTimeoutMs, limit.count()));
         if (!scheduleRequestTimeout(id, delay))
@@ -351,9 +347,9 @@ void Session::handleNamespaceRequest(StreamId stream,
     if (!bindRequest(id, stream, includeProperties(request.parameters)))
         return;
     if (type == Type::PUBLISH_NAMESPACE)
-        onPublishNamespace({id, prefix, {}});
+        onPublishNamespace({id, prefix});
     else
-        onSubscribeNamespace({id, prefix, {}, discovery, forward, std::move(filters)});
+        onSubscribeNamespace({id, prefix, discovery, forward, std::move(filters)});
 }
 
 void Session::handleFollowup(StreamId stream, const moq::Message& message)
@@ -928,7 +924,7 @@ bool Session::scheduleRequestTimeout(uint64_t requestId, std::chrono::millisecon
 
 void Session::onRequestTimeout(uint64_t requestId)
 {
-    if (auto sub = subTracks_.find(requestId); sub != subTracks_.end() && sub->second.waitingForPublisher) {
+    if (auto sub = subTracks_.find(requestId); sub != subTracks_.end() && !sub->second.downstreamAlias) {
         sendRequestError({requestId, RequestErrorCode::TIMEOUT, "publisher wait expired"});
         onUnsubscribe(UnSubscribe{requestId});
         return;
@@ -1131,8 +1127,6 @@ void Session::onPublish(const moq::Publish& publish, uint64_t seqTimestamp)
     if (!signalObserver_) {
         return;
     }
-    if (!seqTimestamp)
-        seqTimestamp = relay::currentTimeMillis();
     auto track = signalObserver_->onPublish(this, publish, seqTimestamp);
     if (!track) {
         const auto errorCode = RequestErrorCode::UNINTERESTED;
@@ -1170,18 +1164,25 @@ void Session::sendPublishSkipped(const FullTrackName& name)
 
 uint64_t Session::sendPublish(moq::Publish publish, uint64_t seqTimestamp)
 {
-    bool withProperties = true;
-    moq::Filters filters;
-    for (const auto& [id, sub] : subNamespaces_) {
-        if (sub.discoveryOnly || !publish.fullTrackName.trackNamespace.startsWith(sub.fullTrackName.trackNamespace))
-            continue;
-        if (sub.filters && !sub.filters->matches(publish.properties))
+    const auto& name = publish.fullTrackName;
+    const auto match = std::find_if(subNamespaces_.begin(), subNamespaces_.end(), [&](const auto& entry) {
+        const auto& sub = entry.second;
+        return !sub.discoveryOnly && name.trackNamespace.startsWith(sub.fullTrackName.trackNamespace);
+    });
+    if (match == subNamespaces_.end())
+        return 0;
+
+    // A replacement must not wait for a response to the previous publisher's offer.
+    if (const auto* pending = requests_.pendingPublish(name)) {
+        if (pending->seqTimestamp >= seqTimestamp)
             return 0;
-        withProperties = requests_.includeProperties(id);
-        filters = sub.filters;
-        publish.forward = sub.forward;
-        break;
+        abortRequest(pending->publish.requestId);
     }
+    const auto& filters = match->second.filters;
+    if (filters && !filters->matches(publish.properties))
+        return 0;
+    const bool withProperties = requests_.includeProperties(match->first);
+    publish.forward = match->second.forward;
     std::optional<TrackAlias> existingAlias;
     for (const auto& [id, sub] : subTracks_) {
         if (!(sub.fullTrackName == publish.fullTrackName))
@@ -1199,7 +1200,7 @@ uint64_t Session::sendPublish(moq::Publish publish, uint64_t seqTimestamp)
         return skip();
     const auto sourceAlias = publish.trackAlias;
     publish.trackAlias = existingAlias.value_or(TrackAlias(nextTrackAlias_));
-    const auto id = requests_.beginRequest(RequestManager::PublishContext{publish, sourceAlias, seqTimestamp, std::move(filters)});
+    const auto id = requests_.beginRequest(RequestManager::PublishContext{publish, sourceAlias, seqTimestamp, filters});
     if (!id)
         return 0;
     if (!existingAlias)
@@ -1399,8 +1400,6 @@ void Session::onSubscribeOk(uint64_t requestId, const moq::SubscribeOk& subscrib
 
 void Session::sendSubscribeOk(uint64_t requestId, moq::SubscribeOk subscribeOk)
 {
-    if (auto sub = subTracks_.find(requestId); sub != subTracks_.end())
-        sub->second.waitingForPublisher = false;
     if (!requests_.includeProperties(requestId))
         subscribeOk.properties.clear();
     reply(requestId, {moq::Type::SUBSCRIBE_OK, std::move(subscribeOk)});
@@ -1632,7 +1631,7 @@ void Session::updateSubscription(uint64_t id, const moq::Update& wire, TrackSubs
 void Session::updateNamespace(uint64_t id, const moq::Parameters& parameters, PubSubInfo& state, const RejectRequest& reject)
 {
     const auto oldPrefix = state.fullTrackName.trackNamespace;
-    SubscribeNamespace next{id, oldPrefix, {}, state.discoveryOnly, state.forward, state.filters};
+    SubscribeNamespace next{id, oldPrefix, state.discoveryOnly, state.forward, state.filters};
     for (const auto& p : parameters) {
         if (p.type == P::TRACK_NAMESPACE_PREFIX)
             next.trackNamespacePrefix = std::get<TrackNamespace>(p.value);
@@ -2011,11 +2010,6 @@ void Session::abortFetchStream(uint64_t requestId, ResetStreamErrorCode reason)
 {
     if (connectionAlive_)
         transport_->relayFetchAbort(connId_, requestId, static_cast<uint64_t>(reason));
-}
-
-void Session::clearNamespaceSubscription(uint64_t requestId)
-{
-    subNamespaces_.erase(requestId);
 }
 
 void Session::clearPublication(uint64_t requestId)
