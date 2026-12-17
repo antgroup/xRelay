@@ -366,110 +366,118 @@ namespace {
         return true;
     }
 
-    bool subscribeParameters(Reader& io, Subscribe& sub)
+    // Parameters are delta-encoded in key order. Read them in that same order
+    // so each message needs only one list of fields for both directions.
+    template <class IO>
+    struct ParameterFields
     {
         using P = ParameterType;
-        Parameters values;
-        if (!parameters(io, Type::SUBSCRIBE, values))
-            return false;
-        for (auto& p : values) {
-            switch (p.type) {
-                case P::OBJECT_DELIVERY_TIMEOUT:
-                    sub.timeouts.object = std::get<uint64_t>(p.value);
-                    break;
-                case P::RENDEZVOUS_TIMEOUT:
-                    sub.rendezvousTimeoutMs = std::get<uint64_t>(p.value);
-                    break;
-                case P::SUBGROUP_DELIVERY_TIMEOUT:
-                    sub.timeouts.subgroup = std::get<uint64_t>(p.value);
-                    break;
-                case P::FORWARD:
-                    sub.forward = std::get<uint64_t>(p.value) != 0;
-                    break;
-                case P::SUBSCRIBER_PRIORITY:
-                    sub.priority = std::get<uint64_t>(p.value);
-                    break;
-                case P::LOCATION_FILTER:
-                    sub.locationFilters.push_back(std::get<LocationFilter>(p.value));
-                    break;
-                case P::GROUP_ORDER:
-                    sub.groupOrder = static_cast<GroupOrder>(std::get<uint64_t>(p.value));
-                    break;
-                case P::FILL_PARAMETERS:
-                    sub.fillParameters = std::move(std::get<std::string>(p.value));
-                    break;
-                case P::NEW_GROUP_REQUEST:
-                    sub.newGroup = std::get<uint64_t>(p.value);
-                    break;
-                case P::INCLUDE_PROPERTIES:
-                    sub.includeProperties = std::get<uint64_t>(p.value) != 0;
-                    break;
-                default:
-                    sub.parameters.push_back(std::move(p));
-                    break;
+        static constexpr bool reading = std::is_same_v<IO, Reader>;
+        Parameters items;
+        size_t next = 0;
+
+        bool at(P key) const
+        {
+            return next < items.size() && items[next].type == key;
+        }
+
+        template <class T>
+        void value(P key, T& field, std::remove_const_t<T> defaultValue)
+        {
+            if constexpr (reading)
+                field = at(key) ? static_cast<T>(std::get<uint64_t>(items[next++].value)) : defaultValue;
+            else if (field != defaultValue)
+                items.push_back({key, static_cast<uint64_t>(field)});
+        }
+
+        template <class Optional>
+        void optional(P key, Optional& field)
+        {
+            if constexpr (reading) {
+                if (at(key))
+                    field = std::get<typename Optional::value_type>(std::move(items[next++].value));
+            }
+            else if (field)
+                items.push_back({key, *field});
+        }
+
+        template <class List>
+        void repeated(P key, List& fields)
+        {
+            if constexpr (reading) {
+                while (at(key))
+                    fields.push_back(std::get<typename List::value_type>(std::move(items[next++].value)));
+            }
+            else {
+                for (const auto& field : fields)
+                    items.push_back({key, field});
             }
         }
-        return true;
-    }
 
-    bool subscribeParameters(Writer& io, const Subscribe& sub)
+        template <class List, class Match>
+        void extra(List& fields, Match matches)
+        {
+            if constexpr (reading) {
+                while (next < items.size() && matches(items[next].type))
+                    fields.push_back(std::move(items[next++]));
+            }
+            else {
+                for (const auto& field : fields)
+                    if (matches(field.type))
+                        items.push_back(field);
+            }
+        }
+    };
+
+    template <class IO, class Map>
+    bool mapParameters(IO& io, Type type, Map map)
     {
-        using P = ParameterType;
-        Parameters values;
-        if (sub.timeouts.object)
-            values.push_back({P::OBJECT_DELIVERY_TIMEOUT, *sub.timeouts.object});
-        for (const auto& p : sub.parameters) {
-            if (p.type == P::AUTHORIZATION_TOKEN)
-                values.push_back(p);
-            else if (!isRangeFilter(p.type))
+        ParameterFields<IO> fields;
+        if constexpr (fields.reading) {
+            if (!parameters(io, type, fields.items))
                 return false;
         }
-        if (sub.rendezvousTimeoutMs)
-            values.push_back({P::RENDEZVOUS_TIMEOUT, sub.rendezvousTimeoutMs});
-        if (sub.timeouts.subgroup)
-            values.push_back({P::SUBGROUP_DELIVERY_TIMEOUT, *sub.timeouts.subgroup});
-        if (!sub.forward)
-            values.push_back({P::FORWARD, uint64_t{0}});
-        if (sub.priority != 128)
-            values.push_back({P::SUBSCRIBER_PRIORITY, uint64_t{sub.priority}});
-        for (const auto& filter : sub.locationFilters)
-            values.push_back({P::LOCATION_FILTER, filter});
-        if (sub.groupOrder != GroupOrder::Default)
-            values.push_back({P::GROUP_ORDER, static_cast<uint64_t>(sub.groupOrder)});
-        if (sub.fillParameters)
-            values.push_back({P::FILL_PARAMETERS, *sub.fillParameters});
-        for (const auto& p : sub.parameters)
-            if (isRangeFilter(p.type))
-                values.push_back(p);
-        if (sub.newGroup)
-            values.push_back({P::NEW_GROUP_REQUEST, *sub.newGroup});
-        if (!sub.includeProperties)
-            values.push_back({P::INCLUDE_PROPERTIES, uint64_t{0}});
-        return parameters(io, Type::SUBSCRIBE, values);
+        map(fields);
+        if constexpr (fields.reading)
+            return fields.next == fields.items.size();
+        else
+            return parameters(io, type, fields.items);
     }
 
-    bool subscribeOkParameters(Reader& io, SubscribeOk& ok)
+    template <class IO, class Sub>
+    bool subscribeParameters(IO& io, Sub& sub)
     {
-        Parameters values;
-        if (!parameters(io, Type::SUBSCRIBE_OK, values))
-            return false;
-        for (const auto& p : values) {
-            if (p.type == ParameterType::EXPIRES)
-                ok.expires = std::get<uint64_t>(p.value);
-            else if (p.type == ParameterType::LARGEST_OBJECT)
-                ok.largest = std::get<AbsoluteLocation>(p.value);
+        using P = ParameterType;
+        auto token = [](P key) { return key == P::AUTHORIZATION_TOKEN; };
+        // Other keys must come from the typed fields, even when their values are omitted.
+        if constexpr (std::is_same_v<IO, Writer>) {
+            for (const auto& p : sub.parameters)
+                if (!token(p.type) && !isRangeFilter(p.type))
+                    return false;
         }
-        return true;
+        return mapParameters(io, Type::SUBSCRIBE, [&](auto& fields) {
+            fields.optional(P::OBJECT_DELIVERY_TIMEOUT, sub.timeouts.object);
+            fields.extra(sub.parameters, token);
+            fields.value(P::RENDEZVOUS_TIMEOUT, sub.rendezvousTimeoutMs, 0);
+            fields.optional(P::SUBGROUP_DELIVERY_TIMEOUT, sub.timeouts.subgroup);
+            fields.value(P::FORWARD, sub.forward, true);
+            fields.value(P::SUBSCRIBER_PRIORITY, sub.priority, 128);
+            fields.repeated(P::LOCATION_FILTER, sub.locationFilters);
+            fields.value(P::GROUP_ORDER, sub.groupOrder, GroupOrder::Default);
+            fields.optional(P::FILL_PARAMETERS, sub.fillParameters);
+            fields.extra(sub.parameters, isRangeFilter);
+            fields.optional(P::NEW_GROUP_REQUEST, sub.newGroup);
+            fields.value(P::INCLUDE_PROPERTIES, sub.includeProperties, true);
+        });
     }
 
-    bool subscribeOkParameters(Writer& io, const SubscribeOk& ok)
+    template <class IO, class Response>
+    bool subscribeOkParameters(IO& io, Response& ok)
     {
-        Parameters values;
-        if (ok.expires)
-            values.push_back({ParameterType::EXPIRES, *ok.expires});
-        if (ok.largest)
-            values.push_back({ParameterType::LARGEST_OBJECT, *ok.largest});
-        return parameters(io, Type::SUBSCRIBE_OK, values);
+        return mapParameters(io, Type::SUBSCRIBE_OK, [&](auto& fields) {
+            fields.optional(ParameterType::EXPIRES, ok.expires);
+            fields.optional(ParameterType::LARGEST_OBJECT, ok.largest);
+        });
     }
 
     template <class IO, class Body>

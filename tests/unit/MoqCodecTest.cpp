@@ -146,6 +146,30 @@ namespace {
         expectFrame({Type::SUBSCRIBE_OK, SubscribeOk{7, AbsoluteLocation{5, 7}, {}, 0}}, {4, 0, 7, 7, 2, 8, 0, 1, 5, 7});
     }
 
+    TEST(MoqCodec, SubscribeKeepsRepeatedParametersAroundSparseFields)
+    {
+        const Bytes input{3, 0, 18, 2, 0, 0, 5, 3, 1, 'a', 0, 1, 'b', 0x1e, 5, 4, 2, 0, 2, 0x0d, 0};
+        Message message;
+        size_t consumed = 0;
+        ASSERT_EQ(decodeMessage(input.data(), input.size(), message, consumed), ErrorCode::NO_ERROR);
+        ASSERT_EQ(input.size(), consumed);
+        const auto& sub = std::get<Subscribe>(message.body);
+        EXPECT_TRUE(sub.forward);
+        EXPECT_TRUE(sub.includeProperties);
+        EXPECT_EQ(128, sub.priority);
+        EXPECT_EQ(GroupOrder::Default, sub.groupOrder);
+        EXPECT_FALSE(sub.timeouts.object);
+        EXPECT_FALSE(sub.fillParameters);
+        EXPECT_EQ(0u, sub.newGroup);
+        ASSERT_EQ(1u, sub.locationFilters.size());
+        EXPECT_EQ(LocationFilter::Kind::NextObject, sub.locationFilters.front().kind);
+        ASSERT_EQ(3u, sub.parameters.size());
+        EXPECT_EQ(P::AUTHORIZATION_TOKEN, sub.parameters[0].type);
+        EXPECT_EQ(P::AUTHORIZATION_TOKEN, sub.parameters[1].type);
+        EXPECT_EQ(P::SUBGROUP_FILTER, sub.parameters[2].type);
+        expectFrame(message, input);
+    }
+
     TEST(MoqCodec, ResponsesOmitRequestIdAndResetPropertyDeltas)
     {
         const Properties properties{{0xe, uint64_t{128}}, {0x79, std::string("X")}};
@@ -384,6 +408,8 @@ namespace {
         expectInvalid({0x22, 0, 3, 1, 0x20, 1});
         expectInvalid({0x16, 0, 6, 2, 0, 0, 1, 0x22, 0});
         expectInvalid({3, 0, 6, 2, 0, 0, 1, 0x35, 2});
+        expectInvalid({3, 0, 8, 2, 0, 0, 2, 0x10, 0, 0, 1});
+        expectInvalid({4, 0, 6, 1, 2, 8, 0, 0, 1});
         Subscribe sub;
         Bytes out(32);
         sub.parameters = {{P::FORWARD, uint64_t{0}}};
