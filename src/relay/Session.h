@@ -147,7 +147,7 @@ public:
 
     bool hasConnection() const
     {
-        return connectionAlive_ && transport_ && !transport_->isConnectionClosed(connId_);
+        return isAttached() && !transport_->isConnectionClosed(connId_);
     }
 
     void onMoqMessage(StreamId stream, const moq::Message& message) override;
@@ -321,6 +321,12 @@ public:
 private:
     using RejectRequest = std::function<void(moq::RequestErrorCode)>;
     struct TrackOptions;
+
+    // Media writes check the connection on submission. A separate WebSocket query waits for the owner thread.
+    bool isAttached() const
+    {
+        return connectionAlive_ && transport_;
+    }
 
     void handleRequest(StreamId stream, const moq::Message& message);
     void handleTrackRequest(StreamId stream,

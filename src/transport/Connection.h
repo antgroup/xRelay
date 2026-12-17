@@ -363,7 +363,7 @@ private:
     // Execute CloseStream on the Reactor thread.
     void closeStreamOnReactor(StreamId streamId, uint64_t reason = 0);
     // Execute SendStream on the Reactor thread.
-    ssize_t sendStreamOnReactor(StreamId streamId, const uint8_t* data, size_t len, bool end);
+    ssize_t sendStreamOnReactor(Stream* stream, const uint8_t* data, size_t len, bool end);
     // Execute SetStreamObserver on the Reactor thread.
     void setObserverOnReactor(StreamId streamId, QuicStreamObserver* observer);
 

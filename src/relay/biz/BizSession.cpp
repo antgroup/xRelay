@@ -65,12 +65,12 @@ void BizSession::onSessionDetached()
 bool BizSession::isChannelReady(StreamId streamId) const
 {
     const auto it = channels_.find(streamId);
-    return !closing_ && it != channels_.end() && it->second->isReady();
+    return session_.isAttached() && !closing_ && it != channels_.end() && it->second->isReady();
 }
 
 void BizSession::sendData(StreamId streamId, const BizMessage& message)
 {
-    if (!isChannelReady(streamId) || session_.goingAway_ || !session_.hasConnection()) {
+    if (!isChannelReady(streamId) || session_.goingAway_) {
         return;
     }
     auto& channel = *channels_.at(streamId);

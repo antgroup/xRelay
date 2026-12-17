@@ -248,8 +248,10 @@ public:
         if (connections.count(id))
             connections.at(id)->close();
     }
+    size_t connectionQueries = 0;
     bool isConnectionClosed(uint64_t id) override
     {
+        ++connectionQueries;
         return !connections.count(id) || connections.at(id)->isClosed();
     }
     void setSessionReady(uint64_t) override {}
@@ -1883,7 +1885,9 @@ TEST_F(StandaloneRelayTest, DatagramUsesEachSubscribersAdvertisedAlias)
     const uint8_t payload = 42;
     auto track = relay_->namespaceTree_.findTrack(name_);
     ASSERT_TRUE(track);
+    const auto queries = service_.connectionQueries;
     track->onDatagram(header, &payload, 1);
+    EXPECT_EQ(queries, service_.connectionQueries);
     const auto checkAlias = [&](size_t index, TrackAlias expected) {
         const auto& bytes = connections_.at(index)->lastDatagram;
         ASSERT_FALSE(bytes.empty());
@@ -2953,6 +2957,7 @@ TEST_F(StandaloneRelayTest, DirectFetchPayloadRangeAndFinBeforeOkPreserveLifecyc
     ASSERT_TRUE(track);
     ASSERT_EQ(1u, track->fetchers_.size());
     const uint64_t requestId = *track->fetchers_[0].publisherRequestId;
+    const auto queries = service_.connectionQueries;
     publisher->onFetchStreamBegin({9, false}, requestId);
     ASSERT_TRUE(track->fetchers_[0].fetcherStreamStarted);
 
@@ -2975,6 +2980,7 @@ TEST_F(StandaloneRelayTest, DirectFetchPayloadRangeAndFinBeforeOkPreserveLifecyc
     ASSERT_EQ(1u, track->fetchers_.size());
     EXPECT_TRUE(track->fetchers_[0].publisherStreamEnded);
     EXPECT_FALSE(track->fetchers_[0].fetcherSendComplete);
+    EXPECT_EQ(queries, service_.connectionQueries);
     subscriber->onFetchSendResult(6, true);
     EXPECT_TRUE(track->fetchers_[0].fetcherSendComplete);
     EXPECT_TRUE(connections_.back()->fetchSendStreams_.empty());
@@ -3004,6 +3010,26 @@ TEST_F(StandaloneRelayTest, DirectFetchPayloadRangeAndFinBeforeOkPreserveLifecyc
     EXPECT_TRUE(publisher->fetchContexts().empty());
 }
 
+TEST_F(StandaloneRelayTest, WebSocketMediaWritesSkipConnectionQueriesAndStopAfterDetach)
+{
+    auto session = connect(true, QuicConnTypeWebSocket);
+    auto& connection = *connections_.back();
+    const auto queries = service_.connectionQueries;
+    SubgroupHeader subgroup{};
+    subgroup.type = static_cast<uint64_t>(StreamType::SUBGROUP_HEADER_SG);
+    ASSERT_GT(session->relaySubgroupBegin(subgroup), 0);
+    const auto writes = connection.responseStream_.pendingSends_.size();
+    ASSERT_GT(writes, 0u);
+    session->detachConnection();
+    const uint8_t byte = 42;
+    EXPECT_EQ(0, session->relayObjectPayload(subgroup, &byte, 1, false));
+    EXPECT_EQ(0, session->relayEndOfStream(subgroup));
+    EXPECT_EQ(0, session->relayDatagram({}, &byte, 1));
+    EXPECT_EQ(writes, connection.responseStream_.pendingSends_.size());
+    EXPECT_TRUE(connection.lastDatagram.empty());
+    EXPECT_EQ(queries, service_.connectionQueries);
+}
+
 TEST_F(StandaloneRelayTest, DirectDatachannelFragmentsAreForwardedWithoutInspection)
 {
     name_.trackName = "datachannel";
@@ -3028,6 +3054,7 @@ TEST_F(StandaloneRelayTest, DirectDatachannelFragmentsAreForwardedWithoutInspect
     SubgroupObjectHeader header{};
     header.objectId = 0;
     header.payloadLength = sizeof(payload);
+    const auto queries = service_.connectionQueries;
     track->onObjectHeader(subgroup, header);
     track->onObjectPayload(subgroup, header, payload, 2, false, false);
     EXPECT_EQ(2u, track->subscribers_[0].payloadBytes->load());
@@ -3038,6 +3065,7 @@ TEST_F(StandaloneRelayTest, DirectDatachannelFragmentsAreForwardedWithoutInspect
     EXPECT_EQ(std::vector<uint8_t>(payload, payload + 2), writes[1].data);
     EXPECT_EQ(std::vector<uint8_t>(payload + 2, payload + sizeof(payload)), writes[2].data);
     track->onEndOfStream(subgroup);
+    EXPECT_EQ(queries, service_.connectionQueries);
     EXPECT_TRUE(outgoing.empty());
     EXPECT_EQ(0u, connections_.back()->closedResponseStreams);
 }
@@ -3907,8 +3935,10 @@ TEST_F(StandaloneRelayTest, BizRoutesOnlyOnReadySameNameChannelsInTheSameRoom)
     openBiz(bob, 7, FullTrackName{TrackNamespace({"room", "bob"}), "chat"});
     ASSERT_TRUE(bob->bizSession().isChannelReady(7));
     service_.writes.clear();
+    const auto queries = service_.connectionQueries;
     sendBiz(alice, 3, "*");
     sendBiz(alice, 3, "bob");
+    EXPECT_EQ(queries, service_.connectionQueries);
     ASSERT_EQ(2u, service_.writes.size());
     for (const auto& write : service_.writes) {
         EXPECT_EQ(bob->connId(), write.connectionId);

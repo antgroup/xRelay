@@ -25,8 +25,8 @@ BidiErrorCode BizTrack::relayData(Session& source, StreamId streamId, const BizM
     const auto sender = endpoints_.find(&source);
     const auto& from = source.bizSession().member();
     const bool broadcast = message.to == "*";
-    if (sender == endpoints_.end() || sender->second != streamId || !source.bizSession().isChannelReady(streamId) || !source.hasConnection() ||
-        !message.payload || message.payloadLength == 0 || message.payloadLength > BIDI_MAX_DATA_LENGTH || from.empty() || message.to.empty() ||
+    if (sender == endpoints_.end() || sender->second != streamId || !source.bizSession().isChannelReady(streamId) || !message.payload ||
+        message.payloadLength == 0 || message.payloadLength > BIDI_MAX_DATA_LENGTH || from.empty() || message.to.empty() ||
         message.to.size() > BIDI_MAX_IDENTITY_LENGTH || message.to.find('\0') != std::string::npos || message.to.find('/') != std::string::npos) {
         return BidiErrorCode::PROTOCOL_VIOLATION;
     }
