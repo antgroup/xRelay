@@ -39,7 +39,7 @@ public:
 
     // The application owns the observer. An empty or expired binding suppresses
     // connection events, including those already queued for the application.
-    virtual std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type) = 0;
+    virtual std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type, moq::Version version) = 0;
     virtual void onConnectionDestroy(uint64_t connId) = 0;
 
     // Failed outgoing connections have no connection observer.
@@ -73,9 +73,9 @@ struct TransportConnConfig
     /**
      * @brief ALPN protocol name.
      *
-     * Examples: "moqt-22", "h3".
+     * Defaults to the MoQT ALPN.
      */
-    std::string alpn = kMoqAlpn;
+    std::string alpn = kMoqProtocol.alpn;
 
     /**
      * @brief Application data passed through to the connection.
@@ -131,7 +131,7 @@ struct TransportConfig
     /**
      * @brief ALPN name of the custom application protocol.
      */
-    std::string quicProName = kMoqAlpn;
+    std::string quicProName = kMoqProtocol.alpn;
 
     /**
      * @brief xquic log level.
@@ -219,7 +219,7 @@ public:
     virtual void scanIdleStreams(uint64_t connId) = 0;
 
     // Return a reserved ID once admitted. The transport opens it in queue order.
-    virtual StreamId openStream(uint64_t connId, MCStreamType type) = 0;
+    virtual StreamId openStream(uint64_t connId, MCStreamType type, std::optional<moq::Type> requestType = std::nullopt) = 0;
     virtual void closeStream(uint64_t connId, StreamId streamId, uint64_t reason = 0) = 0;
     virtual bool canCreateNewOutgoingStream(uint64_t connId, MCStreamType type) = 0;
     virtual ssize_t sendStream(uint64_t connId, StreamId streamId, const uint8_t* data, size_t size, bool end) = 0;
@@ -234,7 +234,7 @@ public:
     virtual ssize_t relayEndOfStream(uint64_t conn, const SubgroupHeader& subgroup) = 0;
 
     virtual void setFetchDescending(uint64_t connId, uint64_t request, bool enabled) = 0;
-    virtual ssize_t relayFetchStreamBegin(uint64_t conn, uint64_t requestId) = 0;
+    virtual ssize_t relayFetchStreamBegin(uint64_t conn, uint64_t requestId, GroupOrder order) = 0;
     virtual ssize_t relayFetchObjectHeader(uint64_t conn, uint64_t requestId, const FetchObjectHeader& object) = 0;
     virtual ssize_t relayFetchObjectPayload(uint64_t conn, uint64_t requestId, const uint8_t* data, size_t size, bool fin) = 0;
     virtual ssize_t relayFetchStreamEnd(uint64_t conn, uint64_t requestId) = 0;

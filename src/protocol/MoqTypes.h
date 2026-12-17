@@ -283,6 +283,8 @@ struct AbsoluteLocation
 enum class GroupOrder : uint8_t { Default = 0x0, OldestFirst = 0x1, NewestFirst = 0x2 };
 
 namespace moq {
+enum class Version : uint8_t { Draft22 = 22 };
+
 // On the wire, each list starts its own delta sequence. Keep absolute types
 // and own all bytes so that decoded messages can cross the Transport queue.
 struct KeyValue
@@ -321,6 +323,7 @@ struct LocationFilter
 
 struct RangeFilters;
 using Filters = std::shared_ptr<const RangeFilters>;
+constexpr uint64_t kDefaultPublisherPriority = 0x0e;
 constexpr uint64_t kDynamicGroups = 0x30;
 using Properties = std::vector<KeyValue>;
 struct DeliveryTimeouts
@@ -537,16 +540,21 @@ struct DatagramObjectHeader
 
 struct FetchObjectHeader
 {
+    enum class Type { Subgroup, Datagram, EndOfNonExistentRange, EndOfUnknownRange, EndOfTimedOutRange };
+
+    bool isRangeEnd() const
+    {
+        return type != Type::Subgroup && type != Type::Datagram;
+    }
+
+    Type type = Type::Subgroup;
     uint64_t groupId{0};
     uint64_t subgroupId{0};
     uint64_t objectId{0};
     uint8_t priority{128};
     uint64_t payloadLength{0};
     uint64_t payloadLeft{0};
-    std::optional<ObjectStatus> objectStatus;
-    uint64_t flags = 0;
     moq::Properties properties;
-    std::vector<uint8_t> wireHeader;
 };
 
 #endif

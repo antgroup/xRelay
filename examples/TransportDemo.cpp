@@ -31,9 +31,9 @@ class DemoServiceObserver : public TransportObserver, public ConnectionObserver,
 public:
     Transport* service = nullptr;
 
-    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type) override
+    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type, moq::Version version) override
     {
-        std::cout << "New connection: " << connId << " type=" << static_cast<int>(type) << std::endl;
+        std::cout << "New connection: " << connId << " type=" << static_cast<int>(type) << " MoQT draft=" << static_cast<int>(version) << std::endl;
         service->setSessionReady(connId);
         return weak_from_this();
     }
@@ -93,7 +93,6 @@ int main(int argc, char* argv[])
     cfg.listenPort = 11000;
     cfg.certFile = "cert/certificate.pem";
     cfg.certKeyFile = "cert/certificate.key";
-    cfg.quicProName = kMoqAlpn;
     cfg.logLevel = 5;
     cfg.obs = obs.get();
 

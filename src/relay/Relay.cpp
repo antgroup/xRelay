@@ -47,7 +47,7 @@ void Relay::disconnectAllSessions()
     sessionsByConnId_.clear();
 }
 
-std::weak_ptr<ConnectionObserver> Relay::onConnectionCreate(uint64_t connId, ConnectionType type)
+std::weak_ptr<ConnectionObserver> Relay::onConnectionCreate(uint64_t connId, ConnectionType type, moq::Version version)
 {
     MOQ_LOG_INFO("conn {} connected", connId);
     if (auto it = sessionsByConnId_.find(connId); it != sessionsByConnId_.end())
@@ -60,7 +60,7 @@ std::weak_ptr<ConnectionObserver> Relay::onConnectionCreate(uint64_t connId, Con
     MOQ_LOG_INFO("[Relay][onConnectionCreate] conn {} connected begin", connId);
 
     auto session = std::make_shared<Session>(
-        nextSessionId_++, config_.maxSessionResources_, Session::SessionRole::Server,
+        nextSessionId_++, version, config_.maxSessionResources_, Session::SessionRole::Server,
         [this](std::chrono::milliseconds delay, std::function<void()> task) {
             return timerWorker_ && timerWorker_->postDelayedTask(static_cast<uint64_t>(delay.count()), std::move(task));
         },
@@ -147,7 +147,7 @@ void Relay::syncNamespace(Session* session, const SubscribeNamespace& subscribeN
     if (subscribeNamespace.discoveryOnly)
         namespaceTree_.sendExistingNamespaces(subscribeNamespace.trackNamespacePrefix, session, subscribeNamespace.requestId);
     else
-        namespaceTree_.publishExistingTracks(subscribeNamespace.trackNamespacePrefix, session);
+        namespaceTree_.publishExistingTracks(subscribeNamespace.trackNamespacePrefix, session, subscribeNamespace.requestId);
 }
 
 void Relay::onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId)
@@ -464,11 +464,12 @@ void Relay::onRequestGoAway(Session* session, const FullTrackName& name, uint64_
             peer->sendRequestGoAway(request, GoAway{"", timeoutMs});
         return;
     }
-    if (session->subTracks().count(id)) {
+    if (auto sub = session->subTracks().find(id); sub != session->subTracks().end() && sub->second.subscribeTracksId) {
+        const auto subscribeTracksId = *sub->second.subscribeTracksId;
         auto offer = track->makePublish();
         const auto seqTimestamp = track->publisher().seqTimestamp;
         session->onUnsubscribe({id});
-        session->sendPublish(std::move(offer), seqTimestamp);
+        session->sendPublish(subscribeTracksId, std::move(offer), seqTimestamp);
         return;
     }
     track->migrateFetch(session, id, timeoutMs);

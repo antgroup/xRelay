@@ -87,13 +87,37 @@ TEST(RequestManagerTest, DeduplicationUsesTrackSegmentsAndRequestKind)
     pub.publish.fullTrackName = name;
     ASSERT_EQ(5u, requests.beginRequest(pub));
     EXPECT_FALSE(requests.beginRequest(pub));
-    ASSERT_TRUE(requests.pendingPublish(name));
-    EXPECT_EQ(5u, requests.pendingPublish(name)->publish.requestId);
+    ASSERT_TRUE(requests.pendingPublish(name, pub.subscribeTracksId));
+    EXPECT_EQ(5u, requests.pendingPublish(name, pub.subscribeTracksId)->publish.requestId);
     requests.beginRequest(RequestManager::FetchRequestContext{});
     EXPECT_EQ(2u, requests.clear().size());
     EXPECT_EQ(0u, requests.pendingCount());
-    EXPECT_FALSE(requests.pendingPublish(name));
+    EXPECT_FALSE(requests.pendingPublish(name, pub.subscribeTracksId));
     EXPECT_FALSE(requests.pendingSubscribe(name));
+}
+
+TEST(RequestManagerTest, PendingOffersAreScopedToTheOriginatingSubscribeTracks)
+{
+    RequestManager requests(1);
+    RequestManager::PublishContext offer{};
+    const auto& name = offer.publish.fullTrackName;
+    offer.seqTimestamp = 100;
+    offer.publish.trackAlias = TrackAlias(17);
+    ASSERT_EQ(1u, requests.beginRequest(offer));
+    EXPECT_FALSE(requests.beginRequest(offer));
+    EXPECT_EQ(TrackAlias(17), requests.pendingPublishAlias(name, 100));
+    EXPECT_FALSE(requests.pendingPublishAlias(name, 101));
+    offer.subscribeTracksId = 2;
+    offer.publish.trackAlias = TrackAlias(18);
+    ASSERT_EQ(3u, requests.beginRequest(offer));
+    EXPECT_FALSE(requests.pendingPublishAlias(name, 100));
+    requests.cancelRequest(1);
+    EXPECT_FALSE(requests.pendingPublish(name, 0));
+    ASSERT_TRUE(requests.pendingPublish(name, 2));
+    EXPECT_EQ(3u, requests.pendingPublish(name, 2)->publish.requestId);
+    EXPECT_EQ(TrackAlias(18), requests.pendingPublishAlias(name, 100));
+    ASSERT_TRUE(requests.acceptResponse<RequestManager::PublishContext>(3));
+    EXPECT_FALSE(requests.pendingPublish(name, 2));
 }
 
 TEST(RequestManagerTest, InitialResponsePrecedesCoalescedUpdate)

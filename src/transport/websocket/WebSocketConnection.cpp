@@ -59,13 +59,14 @@ public:
 };
 
 WebSocketConnection::WebSocketConnection(uint64_t id,
+                                         moq::Version version,
                                          Reactor* owner,
                                          Callbacks callbacks,
                                          size_t maxStreams,
                                          size_t maxStreamPendingBytes,
                                          bool server,
                                          size_t maxMessageBytes)
-    : Connection(id), callbacks_(std::move(callbacks)), maxStreams_(maxStreams), maxStreamPendingBytes_(maxStreamPendingBytes),
+    : Connection(id, version), callbacks_(std::move(callbacks)), maxStreams_(maxStreams), maxStreamPendingBytes_(maxStreamPendingBytes),
       maxMessageBytes_(maxMessageBytes), server_(server), nextLocalId_{server ? 1u : 0u, server ? 3u : 2u},
       nextPeerId_{server ? 0u : 1u, server ? 2u : 3u}
 {

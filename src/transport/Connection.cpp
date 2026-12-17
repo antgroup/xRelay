@@ -11,6 +11,8 @@
 
 struct Connection::NativeIngress
 {
+    explicit NativeIngress(moq::Codec codec) : control(codec) {}
+
     struct Prefix
     {
         std::array<uint8_t, 9> bytes{};
@@ -45,7 +47,7 @@ SubgroupKey subgroupKey(const SubgroupHeader& header)
 
 }  // namespace
 
-Connection::Connection(uint64_t connId) : id_(connId) {}
+Connection::Connection(uint64_t connId, moq::Version version) : id_(connId), codec_(version) {}
 
 Connection::~Connection()
 {
@@ -61,13 +63,14 @@ StreamId Connection::openStream(const MCStreamType stype)
     return openStreamWithId(streamId, stype) ? streamId : 0;
 }
 
-bool Connection::openStreamWithId(StreamId streamId, MCStreamType type)
+bool Connection::openStreamWithId(StreamId streamId, MCStreamType type, std::optional<moq::Type> requestType)
 {
     auto* stream = doCreateStreamShell(type);
     if (!stream) {
         return false;
     }
     stream->setStreamId(streamId);
+    stream->requestType_ = requestType;
     {
         std::lock_guard<std::mutex> lk(streamMtx_);
         size_t outgoing = 0;
@@ -147,7 +150,7 @@ void Connection::unregisterStream(Stream* stream)
         }
         if (stream->fetchSendRequestId_) {
             auto it = fetchSendStreams_.find(*stream->fetchSendRequestId_);
-            if (it != fetchSendStreams_.end() && it->second == stream->getStreamId())
+            if (it != fetchSendStreams_.end() && it->second.id == stream->getStreamId())
                 fetchSendStreams_.erase(it);
         }
         streams_.erase(stream->getStreamId());
@@ -208,11 +211,19 @@ bool Connection::ingressStreamCreate(StreamId id, MCStreamType type, CreateDir d
     if (direction == CreateDir::Positive && type == MCUniStream)
         return true;
     if (!ingress_)
-        ingress_ = std::make_unique<NativeIngress>();
+        ingress_ = std::make_unique<NativeIngress>(codec_);
     if (ingress_->unidirectional.size() + ingress_->requests.size() + incomingMedia_.size() >= streamLimit)
         return false;
-    if (type == MCBidiStream)
-        ingress_->requests.try_emplace(id).first->second.locallyInitiated = direction == CreateDir::Positive;
+    if (type == MCBidiStream) {
+        std::optional<moq::Type> requestType;
+        if (direction == CreateDir::Positive) {
+            const auto* stream = findStream(id);
+            if (!stream || !stream->requestType_)
+                return false;
+            requestType = stream->requestType_;
+        }
+        ingress_->requests.try_emplace(id, codec_, requestType);
+    }
     else
         ingress_->unidirectional.try_emplace(id);
     return true;
@@ -402,7 +413,7 @@ bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size,
                 closeStream(id);
                 return ingressAccepted_;
             }
-            auto parser = std::make_unique<MoqMediaStream>(id, type, static_cast<MediaCallback*>(this),
+            auto parser = std::make_unique<MoqMediaStream>(codec_, id, type, static_cast<MediaCallback*>(this),
                                                            "[conn " + std::to_string(id_) + " stream " + std::to_string(id) + "]");
             incomingMedia_.emplace(id, InboundStream{std::move(parser), std::nullopt});
             return ingressMedia(id, bytes, size, fin, false);
@@ -470,7 +481,7 @@ bool Connection::ingressDatagram(const uint8_t* bytes, size_t size, bool before)
     uint64_t type;
     if (moq::readVi64(bytes, size, type) && type == 0x132b3e29)
         return true;  // Padding datagrams never carry an alias or object.
-    const auto offset = moq::decodeDatagram(bytes, size, header);
+    const auto offset = codec_.decodeDatagram(bytes, size, header);
     if (!offset)
         return ingressViolation(0, before, "invalid_object_datagram", 1000);
     const auto binding = inboundAliases_.find(header.trackAlias.value);
@@ -578,12 +589,6 @@ void Connection::onFetchObjectHeader(uint64_t request, uint64_t streamId, const 
         ingressObserver_->onFetchObjectHeader({streamId, activeMedia_.beforeSetup}, request, object);
 }
 
-void Connection::onFetchObjectStatus(uint64_t request, uint64_t streamId, const FetchObjectHeader& object)
-{
-    if (ingressAccepted_)
-        ingressObserver_->onFetchObjectStatus({streamId, activeMedia_.beforeSetup}, request, object);
-}
-
 void Connection::onFetchObjectPayload(uint64_t request,
                                       uint64_t streamId,
                                       const FetchObjectHeader& object,
@@ -689,7 +694,7 @@ ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
             moq::getSubgroupStreamType(SubgroupIDFormat::Present, options.hasProperties, options.hasEndOfGroup, options.priorityPresent));
     }
     uint8_t bytes[32];
-    const int encoded = moq::encodeSubgroupHeader(bytes, sizeof(bytes), header);
+    const int encoded = codec_.encodeSubgroupHeader(bytes, sizeof(bytes), header);
     if (encoded <= 0)
         return -1;
     const auto id = openStream(MCUniStream);
@@ -728,10 +733,10 @@ ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, Subgroup
     object.objectIdDelta = stream->lastObjectId_ ? object.objectId - *stream->lastObjectId_ - 1 : object.objectId;
     uint8_t bytes[kRelayHeaderBufferSize];
     std::vector<uint8_t> expanded;
-    int encoded = moq::encodeObjectHeader(bytes, sizeof(bytes), subgroup, object);
+    int encoded = codec_.encodeObjectHeader(bytes, sizeof(bytes), subgroup, object);
     if (!encoded && !object.properties.empty()) {
         expanded.resize(MEDIA_BUFFER_NAX_LEN + 16);
-        encoded = moq::encodeObjectHeader(expanded.data(), expanded.size(), subgroup, object);
+        encoded = codec_.encodeObjectHeader(expanded.data(), expanded.size(), subgroup, object);
     }
     const auto sent = encoded > 0 ? sendStreamOnReactor(id, expanded.empty() ? bytes : expanded.data(), encoded, fin) : -1;
     if (sent <= 0) {
@@ -798,37 +803,54 @@ ssize_t Connection::relayEndOfStream(const SubgroupHeader& subgroup)
     return relayObjectPayload(subgroup, nullptr, 0, true);
 }
 
-ssize_t Connection::relayFetchStreamBegin(uint64_t requestId)
+ssize_t Connection::relayFetchStreamBegin(uint64_t requestId, GroupOrder order)
 {
     if (fetchSendStreams_.count(requestId))
         return 1;
     uint8_t bytes[16];
-    bytes[0] = static_cast<uint8_t>(StreamType::FETCH_HEADER);
-    const int encoded = 1 + static_cast<int>(moq::writeVi64(bytes + 1, sizeof(bytes) - 1, requestId));
-    if (encoded <= 0)
+    const auto encoded = codec_.encodeFetchHeader(bytes, sizeof(bytes), requestId);
+    if (!encoded)
         return -1;
     const auto id = openStream(MCUniStream);
     auto* stream = findStream(id);
     if (!stream)
         return -1;
     stream->fetchSendRequestId_ = requestId;
-    fetchSendStreams_.emplace(requestId, id);
+    fetchSendStreams_.emplace(requestId, FetchSendStream{id, order, {}});
     return relayFetchObjectPayload(requestId, bytes, encoded, false);
 }
 
 ssize_t Connection::relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object)
 {
-    return object.wireHeader.empty() ? -1 : relayFetchObjectPayload(requestId, object.wireHeader.data(), object.wireHeader.size(), false);
+    const auto it = fetchSendStreams_.find(requestId);
+    if (it == fetchSendStreams_.end() || !it->second.id)
+        return -1;
+    const auto& stream = it->second;
+    uint8_t bytes[kRelayHeaderBufferSize];
+    std::vector<uint8_t> expanded;
+    auto encoded = codec_.encodeFetchObjectHeader(bytes, sizeof(bytes), object, stream.previous, stream.order);
+    if (!encoded && !object.properties.empty()) {
+        expanded.resize(MEDIA_BUFFER_NAX_LEN + 48);
+        encoded = codec_.encodeFetchObjectHeader(expanded.data(), expanded.size(), object, stream.previous, stream.order);
+    }
+    if (!encoded)
+        return -1;
+    const auto sent = relayFetchObjectPayload(requestId, expanded.empty() ? bytes : expanded.data(), encoded, false);
+    if (sent > 0) {
+        if (auto live = fetchSendStreams_.find(requestId); live != fetchSendStreams_.end())
+            live->second.previous.record(object);
+    }
+    return sent;
 }
 
 ssize_t Connection::relayFetchObjectPayload(uint64_t requestId, const uint8_t* data, size_t size, bool fin)
 {
     const auto it = fetchSendStreams_.find(requestId);
-    if (it == fetchSendStreams_.end() || !it->second)
+    if (it == fetchSendStreams_.end() || !it->second.id)
         return -1;
     if (!size && !fin)
         return 1;
-    const auto id = it->second;
+    const auto id = it->second.id;
     const auto sent = sendStreamOnReactor(id, data, size, fin);
     if (sent <= 0) {
         closeStreamOnReactor(id);
@@ -837,7 +859,7 @@ ssize_t Connection::relayFetchObjectPayload(uint64_t requestId, const uint8_t* d
     // The parser also emits a stream-end event. Preserve the accepted FIN
     // across a normal transport close until that event consumes it.
     if (fin)
-        fetchSendStreams_.insert_or_assign(requestId, 0);
+        fetchSendStreams_.insert_or_assign(requestId, FetchSendStream{0, GroupOrder::Default, {}});
     return sent;
 }
 
@@ -846,7 +868,7 @@ ssize_t Connection::relayFetchStreamEnd(uint64_t requestId)
     const auto it = fetchSendStreams_.find(requestId);
     if (it == fetchSendStreams_.end())
         return -1;
-    const auto sent = it->second ? relayFetchObjectPayload(requestId, nullptr, 0, true) : 1;
+    const auto sent = it->second.id ? relayFetchObjectPayload(requestId, nullptr, 0, true) : 1;
     fetchSendStreams_.erase(requestId);
     return sent;
 }
@@ -856,7 +878,7 @@ void Connection::relayFetchAbort(uint64_t requestId, uint64_t reason)
     const auto it = fetchSendStreams_.find(requestId);
     if (it == fetchSendStreams_.end())
         return;
-    const auto id = it->second;
+    const auto id = it->second.id;
     fetchSendStreams_.erase(it);
     if (id)
         closeStreamOnReactor(id, reason);
@@ -867,7 +889,7 @@ ssize_t Connection::relayDatagram(const DatagramObjectHeader& header, const uint
     if (header.deadline != moq::Clock::time_point::max() && moq::Clock::now() >= header.deadline)
         return 0;
     uint8_t bytes[kRelayHeaderBufferSize];
-    const int encoded = moq::encodeDatagram(bytes, sizeof(bytes), header, payload, size);
+    const int encoded = codec_.encodeDatagram(bytes, sizeof(bytes), header, payload, size);
     if (encoded <= 0 || sendDatagram(bytes, static_cast<size_t>(encoded)) == static_cast<DatagramId>(-1))
         return -1;
     return encoded;

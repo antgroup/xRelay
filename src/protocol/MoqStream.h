@@ -14,6 +14,7 @@ using MoqMessageCallback = std::function<bool(moq::Message&&, size_t)>;
 // the stream discriminator, so it is included in the first decoded frame.
 class MoqControlStream {
 public:
+    explicit MoqControlStream(moq::Codec codec) : decoder_(codec) {}
     enum class Result { Ok, Closed, InvalidFrame, InvalidMessage, DataAfterSetup };
 
     Result process(const uint8_t* data, size_t size, bool fin, bool setupOnly, const MoqMessageCallback& deliver);
@@ -30,15 +31,18 @@ private:
 
 class MoqRequestStream {
 public:
+    explicit MoqRequestStream(moq::Codec codec, std::optional<moq::Type> localRequest = std::nullopt)
+        : decoder_(codec), request_(localRequest), locallyInitiated_(localRequest.has_value())
+    {
+    }
     enum class Result { Ok, ResetStream, InvalidFrame, InvalidMessage, InvalidGoAway };
 
     Result process(const uint8_t* data, size_t size, bool fin, const MoqMessageCallback& deliver);
     bool canStartBiz() const
     {
-        return !locallyInitiated && !request_ && !business;
+        return !request_ && !business;
     }
 
-    bool locallyInitiated = false;
     bool business = false;
     bool pendingBizPrefix = false;
 
@@ -46,19 +50,21 @@ private:
     bool accept(const moq::Message& message);
     bool peerPublishes() const
     {
-        return request_ == (locallyInitiated ? moq::Type::SUBSCRIBE : moq::Type::PUBLISH);
+        return request_ == (locallyInitiated_ ? moq::Type::SUBSCRIBE : moq::Type::PUBLISH);
     }
 
     moq::MessageDecoder decoder_;
     std::optional<moq::Type> request_;
+    const bool locallyInitiated_;
+    enum class Phase { Initial, Active, Terminal };
+    Phase phase_ = Phase::Initial;
     bool goAwayReceived_ = false;
-    bool terminalReceived_ = false;
 };
 
 #define MEDIA_BUFFER_NAX_LEN (1024 * 64)
 class MoqMediaStream {
 public:
-    MoqMediaStream(uint64_t streamId, uint64_t type, MediaCallback* cbk, const std::string& logPrefix);
+    MoqMediaStream(moq::Codec codec, uint64_t streamId, uint64_t type, MediaCallback* cbk, const std::string& logPrefix);
     virtual ~MoqMediaStream();
     ErrorCode process(const uint8_t* buf, size_t bufLen, uint8_t fin);
 

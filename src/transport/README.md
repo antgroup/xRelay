@@ -29,9 +29,21 @@ On Linux the UDP intake in `io/UdpServer` reads up to 32 packets per `recvmmsg` 
 a peer changes its UDP address. All engines of one service instance share the
 TLS ticket key generated at startup.
 
+Native QUIC uses the negotiated ALPN. WebTransport selects an application
+protocol for each CONNECT request. WS/WSS uses the adapter subprotocol.
+`kMoqProtocol` maps these identifiers to the one supported version, draft-22.
+`Connection` passes that version to the application Reactor by value at
+creation. The connection and its `Session` each use a `moq::Codec` for the
+same version. Mutable decoding state stays on each stream.
+
 On the transport owner, `Connection` routes stream bytes to
 `MoqControlStream::process`, `MoqRequestStream::process` or `MoqMediaStream::process`.
 Control and request streams each use a `MessageDecoder` and check message order.
+The versioned `Codec` reads the same frame header for complete and fragmented
+messages and sets the maximum send buffer size. For a local MoQ request,
+`Session::openRequest` supplies the request type when opening the stream.
+The owner checks the initial response against that type before delivering it.
+A GOAWAY hint leaves the response pending.
 Media streams use `SubgroupDecoder` or `FetchDecoder`. `Connection` decodes object
 datagrams directly. `TransportImpl` queues
 each decoded message with its stream ID and copies borrowed payloads. The
@@ -52,8 +64,12 @@ Datagram alias lookup runs in queue order so it can observe a preceding
 publication.
 
 Each downstream connection encodes its datagrams and owns its subgroup and
-FETCH send streams. Object ID deltas belong to the outgoing stream. Application
-code uses the IDs supplied by the connection and stream callbacks. Callback
+FETCH send streams. A FETCH decoder resolves incoming deltas before filtering.
+The sender encodes each retained header from that stream's own history.
+Range ends advance the location and preserve the last object's priority and
+subgroup. Payload bytes pass through unchanged.
+
+Application code uses the IDs supplied by the connection and stream callbacks. Callback
 data pointers are valid for the duration of the callback. Copy the data before
 using it asynchronously.
 
@@ -63,7 +79,7 @@ using it asynchronously.
 | --- | --- |
 | `Transport::create(cfg)`, `start()` | Create and start the service. The caller releases the instance. |
 | `connect(connCfg)` | Start a connection and return its ID. An observer callback reports the result. |
-| `openStream(connId, type)` | Reserve an ID and queue the open operation. Stream callbacks report the outcome. |
+| `openStream(connId, type, requestType)` | Reserve an ID and queue the open operation. Supply `requestType` for local MoQ requests. Omit it for unidirectional or raw streams. |
 | `sendStream(connId, streamId, data, size, end)` | Send stream data. Set `end` to finish the send direction. |
 | `sendDatagram(connId, data, size)` | Send a datagram. |
 | `getConnStats(connId, callback)` | Take a snapshot on the connection owner and post it to the application Reactor. |
@@ -74,7 +90,7 @@ using it asynchronously.
 | `stop()` | Stop accepting tasks and shut down the transport owners and application Reactor. |
 
 Set `TransportConfig::obs` to a `TransportObserver` for connection creation,
-destruction, and outgoing connection errors. Its `onConnectionCreate(connId, type)`
+destruction, and outgoing connection errors. Its `onConnectionCreate(connId, type, version)`
 returns a `std::weak_ptr<ConnectionObserver>`. The application retains the
 corresponding shared pointer. In xRelay, `Relay` owns the sessions.
 

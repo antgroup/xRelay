@@ -60,49 +60,36 @@ MoqRequestStream::Result MoqRequestStream::process(const uint8_t* data, size_t s
     if (!fin || decoded == moq::MessageDecoder::Result::Stopped)
         return result;
     // FIN ends only the peer's direction. Keep the send side available for the response.
-    return !request_ || (peerPublishes() && !terminalReceived_) ? Result::ResetStream : Result::Ok;
+    return phase_ == Phase::Initial || (peerPublishes() && phase_ == Phase::Active) ? Result::ResetStream : Result::Ok;
 }
 
 bool MoqRequestStream::accept(const moq::Message& message)
 {
     using moq::Type;
     const auto type = message.type;
-    if (terminalReceived_)
+    if (phase_ == Phase::Terminal)
         return false;
-    if (type == Type::GOAWAY && (request_ || locallyInitiated)) {
+    if (type == Type::GOAWAY && request_) {
         if (goAwayReceived_ || !std::get<moq::GoAway>(message.body).uri.empty())
             return false;
         goAwayReceived_ = true;
         return true;
     }
-    if (locallyInitiated && !request_) {
-        switch (type) {
-            case Type::SUBSCRIBE_OK:
-                request_ = Type::SUBSCRIBE;
-                return true;
-            case Type::FETCH_OK:
-                request_ = Type::FETCH;
-                return true;
-            case Type::REQUEST_OK:
-                request_ = Type::PUBLISH;
-                return true;
-            case Type::REQUEST_ERROR:
-                request_ = type;
-                terminalReceived_ = true;
-                return true;
-            default:
-                return false;
-        }
+    if (locallyInitiated_ && phase_ == Phase::Initial) {
+        if (!moq::isResponseTo(*request_, type))
+            return false;
+        phase_ = type == Type::REQUEST_ERROR ? Phase::Terminal : Phase::Active;
+        return true;
     }
     if (type == Type::PUBLISH_DONE && peerPublishes()) {
-        terminalReceived_ = true;
+        phase_ = Phase::Terminal;
         return true;
     }
     if (request_) {
         if (type == Type::REQUEST_UPDATE)
-            return *request_ != Type::TRACK_STATUS && !(locallyInitiated && *request_ == Type::FETCH);
-        if (type == Type::REQUEST_OK || type == Type::REQUEST_ERROR)
-            return peerPublishes() || (locallyInitiated && *request_ == Type::FETCH);
+            return *request_ != Type::TRACK_STATUS && !(locallyInitiated_ && *request_ == Type::FETCH);
+        if (moq::isResponseTo(Type::REQUEST_UPDATE, type))
+            return peerPublishes() || (locallyInitiated_ && *request_ == Type::FETCH);
         return peerPublishes() && type == Type::PUBLISH_STATE_NOTIFY;
     }
     switch (type) {
@@ -114,14 +101,15 @@ bool MoqRequestStream::accept(const moq::Message& message)
         case Type::SUBSCRIBE_NAMESPACE:
         case Type::SUBSCRIBE_TRACKS:
             request_ = type;
+            phase_ = Phase::Active;
             return true;
         default:
             return false;
     }
 }
 
-MoqMediaStream::MoqMediaStream(uint64_t streamId, uint64_t type, MediaCallback* cbk, const std::string& logPrefix)
-    : logPrefix_(logPrefix), mediaObserver_(cbk), streamId_(streamId)
+MoqMediaStream::MoqMediaStream(moq::Codec codec, uint64_t streamId, uint64_t type, MediaCallback* cbk, const std::string& logPrefix)
+    : logPrefix_(logPrefix), mediaObserver_(cbk), streamId_(streamId), subgroupDecoder_(codec), fetchDecoder_(codec)
 {
     if (type == static_cast<uint64_t>(StreamType::FETCH_HEADER)) {
         streamType_ = StreamType::FETCH_HEADER;
@@ -214,18 +202,10 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                 }
                 if (streamType_ == StreamType::FETCH_HEADER) {
                     currentFetchObjectHeader_.payloadLeft = currentFetchObjectHeader_.payloadLength;
-                    if (currentFetchObjectHeader_.objectStatus.has_value()) {
-                        if (mediaObserver_) {
-                            mediaObserver_->onFetchObjectStatus(fetchRequestId_, streamId_, currentFetchObjectHeader_);
-                        }
-                    }
-                    else {
-                        if (mediaObserver_) {
-                            mediaObserver_->onFetchObjectHeader(fetchRequestId_, streamId_, currentFetchObjectHeader_);
-                        }
-                        if (currentFetchObjectHeader_.payloadLength)
-                            parseState_ = ParseState::OBJECT_PAYLOAD;
-                    }
+                    if (mediaObserver_)
+                        mediaObserver_->onFetchObjectHeader(fetchRequestId_, streamId_, currentFetchObjectHeader_);
+                    if (currentFetchObjectHeader_.payloadLength)
+                        parseState_ = ParseState::OBJECT_PAYLOAD;
                 }
                 else if (currentObjectHeader_.objectStatus == ObjectStatus::NORMAL) {
                     currentObjectHeader_.payloadLeft = currentObjectHeader_.payloadLength;

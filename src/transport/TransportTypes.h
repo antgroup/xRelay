@@ -2,10 +2,18 @@
 #ifndef _QSERVER_DEF_H_
 #define _QSERVER_DEF_H_
 
+#include "protocol/MoqTypes.h"
 #include <cstdint>
 #include <functional>
 
-inline constexpr char kMoqAlpn[] = "moqt-22";
+// One MoQT version, with distinct identifiers for QUIC/WT and the WS adapter.
+struct MoqProtocol
+{
+    moq::Version version;
+    const char* alpn;
+    const char* webSocket;
+};
+inline constexpr MoqProtocol kMoqProtocol{moq::Version::Draft22, "moqt-22", "xlink-moq22-wss-v1"};
 
 typedef enum QuicEngineType { StreamEngineTypeXquic, StreamEngineTypeMOxygen, StreamEngineTypeWebSocket } QuicEngineType;
 

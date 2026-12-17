@@ -523,7 +523,7 @@ size_t NamespaceTree::removeFetchers(const FullTrackName& fullTrackName, const F
     return removed;
 }
 
-void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, Session* session)
+void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, uint64_t requestId)
 {
     std::lock_guard<std::shared_mutex> lk(mu_);
     Node* node = findNodeUnlocked(trackNamespace.segments);
@@ -535,14 +535,7 @@ void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, 
             if (!track->publisher().session || track->publisher().session == session) {
                 continue;
             }
-            auto subscriberIt = std::find_if(track->subscribers().begin(), track->subscribers().end(),
-                                             [session](const TrackSubscriber& subscriber) { return subscriber.session == session; });
-            if (subscriberIt != track->subscribers().end()) {
-                MOQ_LOG_INFO("[Namespace][publish_existing_tracks_to_subscriber] skip existing subscriber, ftn:{}, session:{}",
-                             FullTrackName{track->trackNamespace_, track->trackName_}.describe(), session->logPrefix());
-                continue;
-            }
-            session->sendPublish(track->makePublish(), track->publisher().seqTimestamp);
+            session->sendPublish(requestId, track->makePublish(), track->publisher().seqTimestamp);
         }
         for (auto& [childName, child] : cur->children()) {
             visit(child.get());
@@ -579,7 +572,7 @@ void NamespaceTree::publishNewTrack(const std::shared_ptr<Track>& track)
             if (subscriber.discoveryOnly || subscriber.session == track->publisher().session) {
                 continue;
             }
-            subscriber.session->sendPublish(track->makePublish(), track->publisher().seqTimestamp);
+            subscriber.session->sendPublish(subscriber.requestId, track->makePublish(), track->publisher().seqTimestamp);
         }
         if (depth == path.size())
             break;

@@ -29,8 +29,9 @@ XQuicClientConnection::XQuicClientConnection(XQuicClientImpl* client,
                                              xqc_engine_t* engine,
                                              const xqc_cid_t* cid,
                                              xqc_connection_t* conn,
-                                             uint64_t connId)
-    : Connection(connId), client_(client), engine_(engine), conn_(conn)
+                                             uint64_t connId,
+                                             moq::Version version)
+    : Connection(connId, version), client_(client), engine_(engine), conn_(conn)
 {
     if (cid) {
         memcpy(&cid_, cid, sizeof(xqc_cid_t));

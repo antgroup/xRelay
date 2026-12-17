@@ -43,7 +43,7 @@ public:
     bool notifyFetchOk(Session* session, const moq::Fetch& fetch, const moq::FetchOk& fetchOk);
     size_t removeFetchers(const FullTrackName& fullTrackName, const FetcherFilter& filter, const FetcherRemoveEvent& event);
 
-    void publishExistingTracks(const TrackNamespace& trackNamespace, Session* session);
+    void publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, uint64_t requestId);
     void sendExistingNamespaces(const TrackNamespace& prefix, Session* session, uint64_t requestId);
     void publishNewTrack(const std::shared_ptr<Track>& track);
 

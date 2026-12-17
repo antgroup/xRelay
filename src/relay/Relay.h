@@ -39,7 +39,7 @@ public:
     void disconnectAllSessions();
 
     // implementation of TransportObserver
-    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type) override;
+    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type, moq::Version version) override;
     virtual void onConnectionDestroy(uint64_t connId) override;
     virtual void onError(const std::string& error, uint64_t connId) override;
     size_t moqStreamLimit() const override

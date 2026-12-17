@@ -74,8 +74,12 @@ public:
 
     Transport* service = nullptr;
 
-    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connection, ConnectionType) override
+    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connection, ConnectionType, moq::Version version) override
     {
+        if (version != moq::Version::Draft22) {
+            fail("expected MoQT draft-22");
+            return {};
+        }
         connection_ = connection;
         service->setSessionReady(connection_);
         writeRecord({});

@@ -247,7 +247,6 @@ public:
     bool notifyFetchOk(Session* session, uint64_t requestId, const moq::FetchOk& fetchOk);
     void onFetchStreamBegin(Session* source, uint64_t requestId, uint64_t streamId);
     void onFetchObjectHeader(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
-    void onFetchObjectStatus(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header);
     void onFetchObjectPayload(Session* source,
                               uint64_t requestId,
                               uint64_t streamId,
@@ -279,6 +278,8 @@ public:
 
 private:
     void onPublisherReady();
+    using SubscriberIt = std::vector<TrackSubscriber>::iterator;
+    SubscriberIt findSubscriber(Session* session, uint64_t requestId);
     void notifySubscribeOk(TrackSubscriber& subscriber);
 
     using FetcherIt = std::vector<TrackFetcher>::iterator;

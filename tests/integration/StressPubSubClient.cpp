@@ -6,8 +6,10 @@
 #include <arpa/inet.h>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <poll.h>
@@ -18,6 +20,7 @@
 #include <xquic/xquic.h>
 
 namespace {
+constexpr moq::Codec kCodec{moq::Version::Draft22};
 constexpr std::array<size_t, 3> kSizes{80, 1000, 256};
 constexpr std::array<const char*, 3> kNames{"audio", "video", "data"};
 constexpr std::array<uint8_t, 8> kDatagramPayload{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
@@ -149,7 +152,7 @@ struct Client
     void sendFrame(Stream* stream, const moq::Message& message, bool fin = false)
     {
         uint8_t bytes[8192];
-        auto n = moq::encodeMessage(bytes, sizeof(bytes), message);
+        auto n = kCodec.encodeMessage(bytes, sizeof(bytes), message);
         if (!n || !stream) {
             fail("control encode");
             return;
@@ -175,7 +178,7 @@ struct Client
         while (!bytes.empty()) {
             moq::Message frame;
             size_t n = 0;
-            const auto code = moq::decodeMessage(bytes.data(), bytes.size(), frame, n);
+            const auto code = kCodec.decodeMessage(bytes.data(), bytes.size(), frame, n);
             if (code == ErrorCode::PARSE_UNDERFLOW)
                 return;
             if (code != ErrorCode::NO_ERROR || !n) {
@@ -251,7 +254,7 @@ struct Client
             fail("unexpected media stream type");
             return;
         }
-        moq::SubgroupDecoder mediaParser;
+        moq::SubgroupDecoder mediaParser(kCodec);
         auto options = moq::getSubgroupOptions(static_cast<StreamType>(type));
         ErrorCode code = ErrorCode::NO_ERROR;
         SubgroupHeader header{};
@@ -381,8 +384,10 @@ struct Client
     static void wtHandshake(xqc_h3_conn_t* h3, void* user)
     {
         auto* client = static_cast<Client*>(user);
-        const char* protocols[] = {kMoqAlpn};
-        client->wtSession = xqc_wt_client_open_session_with_headers(h3, "localhost", "/moq", "https://localhost", protocols, 1, nullptr);
+        // The response must select the supported offer even when it comes second.
+        const char* protocols[] = {"moqt-unsupported", kMoqProtocol.alpn};
+        client->wtSession =
+            xqc_wt_client_open_session_with_headers(h3, "localhost", "/moq", "https://localhost", protocols, std::size(protocols), nullptr);
         if (!client->wtSession)
             fail("WT CONNECT creation");
     }
@@ -391,7 +396,7 @@ struct Client
     {
         auto* client = static_cast<Client*>(user);
         const auto* protocol = xqc_wt_session_get_application_protocol(session);
-        if (xqc_wt_session_get_response_status(session) != 200 || !protocol || std::string(protocol) != kMoqAlpn) {
+        if (xqc_wt_session_get_response_status(session) != 200 || !protocol || std::string(protocol) != kMoqProtocol.alpn) {
             fail("WT CONNECT rejected");
             return -1;
         }
@@ -466,7 +471,7 @@ struct Client
         auto* client = static_cast<Client*>(user);
         auto* bytes = static_cast<const uint8_t*>(data);
         DatagramObjectHeader header{};
-        const auto size = moq::decodeDatagram(bytes, length, header);
+        const auto size = kCodec.decodeDatagram(bytes, length, header);
         if (client->publisher || !size || size > length || header.trackAlias.value != client->aliases[2] || header.groupId != 1 ||
             header.objectId != 0 || !std::equal(bytes + size, bytes + length, kDatagramPayload.begin(), kDatagramPayload.end())) {
             fail("WT datagram identity or payload");
@@ -482,7 +487,7 @@ struct Client
         header.groupId = 1;
         header.length = kDatagramPayload.size();
         uint8_t bytes[64];
-        const int length = moq::encodeDatagram(bytes, sizeof(bytes), header, kDatagramPayload.data(), kDatagramPayload.size());
+        const int length = kCodec.encodeDatagram(bytes, sizeof(bytes), header, kDatagramPayload.data(), kDatagramPayload.size());
         if (length <= 0 || xqc_wt_session_datagram_send(wtSession, bytes, length, nullptr) < 0) {
             fail("WT datagram send");
         }
@@ -568,7 +573,7 @@ struct Client
         app.stream_cbs.stream_close_notify = streamClosed;
         app.stream_cbs.stream_read_notify = streamRead;
         app.stream_cbs.stream_write_notify = streamWrite;
-        if (xqc_engine_register_alpn(engine, kMoqAlpn, sizeof(kMoqAlpn) - 1, &app, nullptr))
+        if (xqc_engine_register_alpn(engine, kMoqProtocol.alpn, std::strlen(kMoqProtocol.alpn), &app, nullptr))
             return false;
         if (webTransport && !initWebTransport())
             return false;
@@ -589,7 +594,7 @@ struct Client
             ssl.transport_parameter_data = resume->parameters.data();
             ssl.transport_parameter_data_len = resume->parameters.size();
         }
-        const auto* cid = xqc_connect(engine, &settings, nullptr, 0, "localhost", 0, &ssl, addressPtr, sizeof(peer), kMoqAlpn, this);
+        const auto* cid = xqc_connect(engine, &settings, nullptr, 0, "localhost", 0, &ssl, addressPtr, sizeof(peer), kMoqProtocol.alpn, this);
         if (!cid)
             return false;
         clientCid = *cid;
@@ -742,7 +747,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     uint8_t buf[128];
     auto open = [&] {
         auto* stream = publisher.openStream(false);
-        int n = moq::encodeSubgroupHeader(buf, sizeof(buf), header);
+        int n = kCodec.encodeSubgroupHeader(buf, sizeof(buf), header);
         if (n <= 0)
             fail("subgroup encode");
         else
@@ -753,7 +758,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
         SubgroupObjectHeader object{};
         object.objectIdDelta = delta;
         object.payloadLength = 1;
-        int n = moq::encodeObjectHeader(buf, sizeof(buf), header, object);
+        int n = kCodec.encodeObjectHeader(buf, sizeof(buf), header, object);
         if (n <= 0) {
             fail("object encode");
             return;
@@ -773,7 +778,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     explicitHeader.type = static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::Present, false, false));
     explicitHeader.trackAlias = TrackAlias(early.aliases[0]);
     explicitHeader.subgroupId = 11;
-    size_t prefix = moq::encodeSubgroupHeader(buf, sizeof(buf), explicitHeader);
+    size_t prefix = kCodec.encodeSubgroupHeader(buf, sizeof(buf), explicitHeader);
     if (!wait("first forwarded object", [&] { return hasBytes(early, prefix + 3); }))
         return false;
     late.request(ns, "lifecycle", 0, 1);
@@ -950,7 +955,7 @@ int main(int argc, char** argv)
                 headers[track] = {static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::Present, false, false)), TrackAlias(track + 1),
                                   0, 0, 128};
                 uint8_t buffer[128];
-                int length = moq::encodeSubgroupHeader(buffer, sizeof(buffer), headers[track]);
+                int length = kCodec.encodeSubgroupHeader(buffer, sizeof(buffer), headers[track]);
                 media[track]->outgoing.insert(media[track]->outgoing.end(), buffer, buffer + length);
             }
         }
@@ -961,7 +966,7 @@ int main(int argc, char** argv)
                 object.objectIdDelta = 0;
                 object.payloadLength = kSizes[track];
                 uint8_t buffer[128];
-                int length = moq::encodeObjectHeader(buffer, sizeof(buffer), headers[track], object);
+                int length = kCodec.encodeObjectHeader(buffer, sizeof(buffer), headers[track], object);
                 auto& output = media[track]->outgoing;
                 output.insert(output.end(), buffer, buffer + length);
                 for (size_t i = 0; i < kSizes[track]; ++i)

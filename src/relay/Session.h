@@ -81,10 +81,10 @@ public:
     struct TrackSubscription
     {
         FullTrackName fullTrackName;
-        bool passive = true;
+        // Only subscriptions established by our PUBLISH have a SUBSCRIBE_TRACKS origin.
+        std::optional<uint64_t> subscribeTracksId;
         moq::Filters filters;
         std::optional<TrackAlias> downstreamAlias;
-        uint64_t seqTimestamp = 0;
     };
 
     using RequestScheduler = std::function<bool(std::chrono::milliseconds, std::function<void()>)>;
@@ -105,6 +105,7 @@ public:
     };
 
     Session(uint64_t sessionId,
+            moq::Version version,
             size_t maxSessionResources,
             SessionRole localRole = SessionRole::Server,
             RequestScheduler requestScheduler = {},
@@ -143,8 +144,8 @@ public:
     void sendPublishNamespaceOk(PublishNamespaceOk publishNamespaceOk);
 
     void onPublish(const moq::Publish& publish, uint64_t seqTimestamp = 0);
-    void sendPublishSkipped(const FullTrackName& name);
-    uint64_t sendPublish(moq::Publish publish, uint64_t seqTimestamp);
+    void sendPublishSkipped(uint64_t subscribeTracksId, const FullTrackName& name);
+    uint64_t sendPublish(uint64_t subscribeTracksId, moq::Publish publish, uint64_t seqTimestamp);
     void onPublishOk(uint64_t requestId, const moq::PublishOk& ok);
     void onPublishDone(PublishDone publishDone);
     virtual void sendPublishDone(const FullTrackName& fullTrackName, PublishDone publishDone);
@@ -198,7 +199,6 @@ public:
     void clearFetchContext(uint64_t requestId, FetchDirection direction);
     void onFetchStreamBegin(MediaStreamContext stream, uint64_t request) override;
     void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override;
-    void onFetchObjectStatus(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override;
     void onFetchObjectPayload(MediaStreamContext stream,
                               uint64_t request,
                               const FetchObjectHeader& object,
@@ -209,9 +209,8 @@ public:
     void onFetchStreamEnd(MediaStreamContext stream, uint64_t request) override;
     void onFetchStreamInterrupted(StreamId stream, uint64_t request) override;
     void onFetchSendResult(uint64_t requestId, bool success) override;
-    bool relayFetchStreamBegin(uint64_t requestId);
+    bool relayFetchStreamBegin(uint64_t requestId, GroupOrder order);
     int relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& objectHeader);
-    int relayFetchObjectStatus(uint64_t requestId, const FetchObjectHeader& objectHeader);
     int relayFetchObjectPayload(uint64_t requestId,
                                 const FetchObjectHeader& objectHeader,
                                 const uint8_t* payload,
@@ -219,7 +218,7 @@ public:
                                 bool objectComplete,
                                 bool streamEof);
     bool relayFetchStreamEnd(uint64_t requestId);
-    void abortFetchStream(uint64_t requestId, ResetStreamErrorCode reason);
+    void abortFetchStream(uint64_t requestId, std::optional<RequestErrorCode> error = std::nullopt);
 
     BizSession& bizSession()
     {
@@ -348,6 +347,8 @@ private:
 
     void registerNamespaceSubscription(const SubscribeNamespace& subscribeNamespace);
     bool overlapsNamespace(const TrackNamespace& prefix, bool discovery, uint64_t id) const;
+    bool hasSubscription(const FullTrackName& name) const;
+    const PubSubInfo* findSubscribeTracks(uint64_t id, const FullTrackName& name) const;
     void bindTrackAlias(TrackAlias alias, uint64_t requestId, std::shared_ptr<Track> track);
 
     void handleRequestUpdate(uint64_t id, StreamId stream, const moq::Update& update);
@@ -367,6 +368,7 @@ private:
 
     // Session information
     int sessionId_ = 0;
+    moq::Codec codec_;
     SessionRole localRole_ = SessionRole::Server;      // Local role: Server (accepts connections).
     SessionRole remoteRole_ = SessionRole::SdkClient;  // Remote role: SdkClient.
     std::string logPrefix_;

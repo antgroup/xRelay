@@ -71,6 +71,28 @@ enum class Type : uint64_t {
     REQUEST_ERROR = 0x05,
 };
 
+constexpr bool isResponse(Type type)
+{
+    return type == Type::REQUEST_OK || type == Type::REQUEST_ERROR || type == Type::SUBSCRIBE_OK || type == Type::FETCH_OK;
+}
+
+constexpr Type responseType(Type request)
+{
+    switch (request) {
+        case Type::SUBSCRIBE:
+            return Type::SUBSCRIBE_OK;
+        case Type::FETCH:
+            return Type::FETCH_OK;
+        default:
+            return Type::REQUEST_OK;
+    }
+}
+
+constexpr bool isResponseTo(Type request, Type response)
+{
+    return response == Type::REQUEST_ERROR || response == responseType(request);
+}
+
 enum class RequestErrorCode : uint64_t {
     INTERNAL_ERROR = 0,
     UNAUTHORIZED = 1,
@@ -129,7 +151,6 @@ struct RangeFilters
 bool applyRangeFilters(const Parameters& parameters, Filters& filters, bool update = false);
 
 enum class FillResult { Ok, InvalidFilter, Malformed };
-FillResult decodeFill(const std::string& bytes, Filters inherited, Fill& fill);
 
 struct Setup
 {
@@ -198,19 +219,71 @@ struct Message
         body;
 };
 
-size_t decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error);
+// Delta references are local to a single incoming or outgoing FETCH stream.
+struct FetchHistory
+{
+    void record(const FetchObjectHeader& object);
 
-// Return the number of bytes written, or zero for invalid input or insufficient space.
-size_t encodeMessage(uint8_t* data, size_t capacity, const Message& message);
+    std::optional<AbsoluteLocation> location;
+    std::optional<uint64_t> subgroupId;
+    std::optional<uint8_t> priority;
+};
 
-// Consume exactly one frame. Incomplete input returns PARSE_UNDERFLOW.
-// On failure consumed is zero and message is unchanged.
-ErrorCode decodeMessage(const uint8_t* data, size_t size, Message& message, size_t& consumed);
+// A draft-22 range marker encodes a group delta, even for a gap of one object.
+constexpr bool canEncodeFetchRangeEnd(const std::optional<AbsoluteLocation>& previous, uint64_t group)
+{
+    return !previous || previous->group != group;
+}
+
+// A session and its transport owner use the same negotiated version.
+// Partial frames and delta history belong to individual streams.
+class Codec {
+public:
+    explicit constexpr Codec(Version version) : version_(version) {}
+    constexpr Version version() const
+    {
+        return version_;
+    }
+
+    bool hasUnsupportedTrackProperties(const Properties& properties) const;
+
+    size_t maxMessageSize() const;
+    // Encoders return zero for invalid input or insufficient space.
+    size_t encodeMessage(uint8_t* data, size_t capacity, const Message& message) const;
+    // Consume one frame. On failure consumed is zero and message is unchanged.
+    ErrorCode decodeMessage(const uint8_t* data, size_t size, Message& message, size_t& consumed) const;
+    FillResult decodeFill(const std::string& bytes, Filters inherited, Fill& fill) const;
+
+    size_t encodeSubgroupHeader(uint8_t* data, size_t capacity, const SubgroupHeader& header) const;
+    size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) const;
+    size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size) const;
+    size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header) const;
+    size_t encodeFetchHeader(uint8_t* data, size_t capacity, uint64_t requestId) const;
+    size_t
+    encodeFetchObjectHeader(uint8_t* data, size_t capacity, const FetchObjectHeader& object, const FetchHistory& previous, GroupOrder order) const;
+    size_t decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error) const;
+
+private:
+    friend class MessageDecoder;
+    struct FrameHeader
+    {
+        // While the header is incomplete, required is the next read boundary.
+        size_t required;
+        size_t bodyOffset = 0;
+        Type type = Type::SETUP;
+    };
+    FrameHeader readFrameHeader(const uint8_t* data, size_t size) const;
+
+    const Version version_;
+};
+
 // One decoder per control or request stream. A callback that returns false
 // stops dispatch immediately. Only a partial frame needs to be retained.
 class MessageDecoder {
 public:
     enum class Result { NeedInput, Stopped, ProtocolViolation };
+
+    explicit MessageDecoder(Codec codec) : codec_(codec) {}
 
     bool pending() const
     {
@@ -237,13 +310,14 @@ public:
 
 private:
     ErrorCode next(const uint8_t*& data, size_t& size, Message& message, size_t& wireSize);
+    Codec codec_;
     std::vector<uint8_t> partial_;
 };
 
-size_t encodeSubgroupHeader(uint8_t* data, size_t capacity, const SubgroupHeader& header);
-size_t encodeObjectHeader(uint8_t* data, size_t capacity, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
 class SubgroupDecoder {
 public:
+    explicit SubgroupDecoder(Codec codec) : codec_(codec) {}
+
     int parseSubgroupHeader(const uint8_t* buf, uint64_t bufLen, SubgroupHeader& subgroupHeader, const SubgroupOptions& options, ErrorCode& code);
     int parseSubgroupObjectHeader(const uint8_t* buf,
                                   uint64_t bufLen,
@@ -253,20 +327,20 @@ public:
 
 private:
     int parseObjectStatusAndLength(const uint8_t* buf, uint64_t bufLen, SubgroupObjectHeader& objectHeader, ErrorCode& code);
+    Codec codec_;
     std::optional<uint64_t> previousObjectId_;
 };
 
-size_t encodeDatagram(uint8_t* data, size_t capacity, const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
-size_t decodeDatagram(const uint8_t* data, size_t size, DatagramObjectHeader& header);
-
-struct FetchDecoder
-{
+class FetchDecoder {
+public:
+    explicit FetchDecoder(Codec codec) : codec_(codec) {}
     // Commit delta state only after receiving the entire header.
+    size_t decode(const uint8_t* data, size_t size, FetchObjectHeader& object, ErrorCode& error);
+
     bool descending = false;
-    bool haveLocation = false;
-    bool havePriority = false;
-    bool haveSubgroup = false;
-    size_t decode(const uint8_t* data, size_t size, FetchObjectHeader& previous, ErrorCode& error);
+
+private:
+    Codec codec_;
+    FetchHistory previous_;
 };
-bool rebaseFetchHeader(FetchObjectHeader& object, const std::optional<AbsoluteLocation>& previous, bool descending);
 }  // namespace moq

@@ -17,18 +17,21 @@ class RequestManager {
 public:
     struct SubscribeContext
     {
+        static constexpr moq::Type type = moq::Type::SUBSCRIBE;
         moq::Subscribe subscribe;
         std::optional<uint64_t> replacedRequestId;
     };
     struct PublishContext
     {
+        static constexpr moq::Type type = moq::Type::PUBLISH;
         moq::Publish publish;
-        TrackAlias sourceAlias;
+        uint64_t subscribeTracksId;
         uint64_t seqTimestamp = 0;
         moq::Filters filters;
     };
     struct FetchRequestContext
     {
+        static constexpr moq::Type type = moq::Type::FETCH;
         moq::Fetch fetch;
         // A relative start is resolved against the publisher when the FETCH is opened.
         AbsoluteLocation startLocation;
@@ -43,7 +46,8 @@ public:
     size_t peerRangeCount() const;
     size_t pendingCount() const;
     const RequestContext* findPending(uint64_t id) const;
-    const PublishContext* pendingPublish(const FullTrackName& name) const;
+    const PublishContext* pendingPublish(const FullTrackName& name, uint64_t subscribeTracksId) const;
+    std::optional<TrackAlias> pendingPublishAlias(const FullTrackName& name, uint64_t seqTimestamp) const;
     std::optional<uint64_t> pendingSubscribe(const FullTrackName& name) const;
 
     bool bindStream(uint64_t id, StreamId stream, bool includeProperties = true);
@@ -116,7 +120,7 @@ private:
     std::map<uint64_t, uint64_t> peerIdRanges_;
     PendingMap pendingById_;
     std::unordered_map<FullTrackName, uint64_t, FullTrackName::hash> pendingSubscribes_;
-    std::unordered_map<FullTrackName, uint64_t, FullTrackName::hash> pendingPublishes_;
+    std::map<std::pair<FullTrackName, uint64_t>, uint64_t> pendingPublishes_;
     std::unordered_map<uint64_t, Binding> bindingsById_;
     std::unordered_map<StreamId, uint64_t> requestIdByStream_;
 };

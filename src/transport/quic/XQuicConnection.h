@@ -30,8 +30,8 @@ class XquicServerImpl;
 
 class XQuicConnection : public Connection {
 public:
-    XQuicConnection(XquicServerImpl* impl, xqc_engine_t* engine, const xqc_cid_t* id, xqc_connection_t* conn, uint64_t connId)
-        : Connection(connId), server_(impl), engine_(engine), cid_(*id), conn_(conn)
+    XQuicConnection(XquicServerImpl* impl, xqc_engine_t* engine, const xqc_cid_t* id, xqc_connection_t* conn, uint64_t connId, moq::Version version)
+        : Connection(connId, version), server_(impl), engine_(engine), cid_(*id), conn_(conn)
     {
     }
     virtual ~XQuicConnection() {}

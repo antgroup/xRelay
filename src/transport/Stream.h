@@ -7,6 +7,10 @@
 #include <sys/types.h>
 #include <tuple>
 
+namespace moq {
+enum class Type : uint64_t;
+}
+
 using StreamId = uint64_t;
 using SubgroupKey = std::tuple<uint64_t, uint64_t, uint64_t>;
 enum class CreateDir { Passive, Positive, Invalid };
@@ -37,6 +41,7 @@ public:
 
     std::chrono::steady_clock::time_point objectDeadline_ = std::chrono::steady_clock::time_point::max();
     uint64_t resetCode_ = 0;
+    std::optional<moq::Type> requestType_;
     std::optional<SubgroupKey> subgroupKey_;
     std::optional<uint64_t> fetchSendRequestId_;
     std::optional<uint64_t> lastObjectId_;

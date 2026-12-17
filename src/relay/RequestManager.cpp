@@ -14,7 +14,7 @@ std::optional<uint64_t> RequestManager::beginRequest(SubscribeContext context)
 
 std::optional<uint64_t> RequestManager::beginRequest(PublishContext context)
 {
-    if (!pendingPublishes_.emplace(context.publish.fullTrackName, nextId_).second)
+    if (!pendingPublishes_.emplace(std::make_pair(context.publish.fullTrackName, context.subscribeTracksId), nextId_).second)
         return std::nullopt;
     const auto id = allocateId();
     context.publish.requestId = id;
@@ -66,10 +66,25 @@ const RequestManager::RequestContext* RequestManager::findPending(uint64_t id) c
     return it == pendingById_.end() ? nullptr : &it->second;
 }
 
-const RequestManager::PublishContext* RequestManager::pendingPublish(const FullTrackName& name) const
+const RequestManager::PublishContext* RequestManager::pendingPublish(const FullTrackName& name, uint64_t subscribeTracksId) const
 {
-    auto it = pendingPublishes_.find(name);
+    auto it = pendingPublishes_.find({name, subscribeTracksId});
     return it == pendingPublishes_.end() ? nullptr : std::get_if<PublishContext>(findPending(it->second));
+}
+
+std::optional<TrackAlias> RequestManager::pendingPublishAlias(const FullTrackName& name, uint64_t seqTimestamp) const
+{
+    // A direct SUBSCRIBE can share the alias of one unambiguous offer from this publisher.
+    std::optional<TrackAlias> alias;
+    for (auto it = pendingPublishes_.lower_bound({name, 0}); it != pendingPublishes_.end() && it->first.first == name; ++it) {
+        const auto& offer = std::get<PublishContext>(pendingById_.at(it->second));
+        if (offer.seqTimestamp != seqTimestamp)
+            continue;
+        if (alias)
+            return std::nullopt;
+        alias = offer.publish.trackAlias;
+    }
+    return alias;
 }
 
 std::optional<uint64_t> RequestManager::pendingSubscribe(const FullTrackName& name) const
@@ -118,18 +133,18 @@ std::optional<RequestManager::Followup> RequestManager::matchFollowup(StreamId s
     const auto& binding = bindingsById_.at(*id);
     if (binding.reissueOnClose)
         return std::nullopt;
-    const bool ack = type == Type::REQUEST_OK || type == Type::REQUEST_ERROR;
-    if (!ack && type != Type::SUBSCRIBE_OK && type != Type::FETCH_OK)
+    if (!moq::isResponse(type))
         return Followup{*id, Followup::Signal};
 
     // An update may be sent before the initial response arrives. The initial
     // response always precedes acknowledgements on the same stream.
     const auto* pending = findPending(*id);
-    if (!pending)
-        return Followup{*id, ack && binding.pendingUpdate ? Followup::UpdateResponse : Followup::UnexpectedResponse};
-    if (type == Type::REQUEST_ERROR || (type == Type::SUBSCRIBE_OK && std::holds_alternative<SubscribeContext>(*pending)) ||
-        (type == Type::FETCH_OK && std::holds_alternative<FetchRequestContext>(*pending)) ||
-        (type == Type::REQUEST_OK && std::holds_alternative<PublishContext>(*pending)))
+    if (!pending) {
+        const bool ack = binding.pendingUpdate && moq::isResponseTo(Type::REQUEST_UPDATE, type);
+        return Followup{*id, ack ? Followup::UpdateResponse : Followup::UnexpectedResponse};
+    }
+    const auto request = std::visit([](const auto& context) { return context.type; }, *pending);
+    if (moq::isResponseTo(request, type))
         return Followup{*id, Followup::InitialResponse, pending};
     return Followup{*id, Followup::MismatchedResponse};
 }
@@ -257,6 +272,6 @@ RequestManager::RequestContext RequestManager::extractPending(PendingMap::iterat
     if (auto* sub = std::get_if<SubscribeContext>(&context))
         pendingSubscribes_.erase(sub->subscribe.fullTrackName);
     else if (auto* pub = std::get_if<PublishContext>(&context))
-        pendingPublishes_.erase(pub->publish.fullTrackName);
+        pendingPublishes_.erase({pub->publish.fullTrackName, pub->subscribeTracksId});
     return context;
 }

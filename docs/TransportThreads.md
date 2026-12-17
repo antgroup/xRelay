@@ -37,10 +37,19 @@ Session::onMoqMessage → handleRequest → onSubscribe
 ```
 
 The codec and relay share `moq::Subscribe`, `moq::Publish`, `moq::Fetch` and
-their responses. Each response is matched by its request stream. A
-`moq::PublishOk` uses the `REQUEST_OK` frame. The pending publication supplies
-the alias, forwarding state and priority. The publisher timestamp and namespace
-filters stay in the relay.
+their responses. The transport owner and `RequestManager` both check
+responses with `moq::isResponseTo`. On the application Reactor the pending
+request determines which response handler runs. An update acknowledgement can only
+complete an update after the initial response has arrived.
+
+For a `SUBSCRIBE_TRACKS` request, both existing and newly published tracks
+use the originating request ID. `RequestManager` keeps that ID while the
+`PUBLISH` is pending. After acceptance, `Session` retains it for retries.
+A failed offer can only send `PUBLISH_SKIPPED` on its original stream.
+`Track` identifies each subscriber by session and request ID and uses
+`viaNamespace` to distinguish namespace subscriptions from direct ones.
+The session enforces draft-22 limits on duplicate subscriptions and
+overlapping prefixes.
 
 When a namespace publisher is needed, the relay creates an upstream `SUBSCRIBE`
 with the track name, priority, group order and new group request. For `FETCH`,
