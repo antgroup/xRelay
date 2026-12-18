@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "transport/websocket/WebSocketTransport.h"
+#include "transport/reactor/QueueTask.h"
 #include "transport/reactor/Reactor.h"
 #include <atomic>
 #include <chrono>
@@ -33,8 +34,8 @@ public:
     }
     bool onQueueData(void* value, void*) override
     {
-        std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(value));
-        (*task)();
+        std::unique_ptr<QueueTask> task(static_cast<QueueTask*>(value));
+        task->run();
         return true;
     }
 };
@@ -192,20 +193,20 @@ TEST(ReactorQueueTest, SustainedTasksYieldToTimer)
     std::function<void()> pump;
     pump = [&] {
         if (running)
-            reactor->pushQueue(new std::function<void()>(pump));
+            reactor->pushQueue(QueueTask::create(pump));
     };
     observer.timer = [&] {
         running = false;
         complete.set_value();
     };
-    reactor->pushQueue(new std::function<void()>(pump));
+    reactor->pushQueue(QueueTask::create(pump));
     ASSERT_TRUE(reactor->setTimerOnce(10000, &observer, nullptr));
     ASSERT_TRUE(reactor->start("queue-fair-test"));
     EXPECT_EQ(future.wait_for(3s), std::future_status::ready);
     running = false;
     reactor->stop();
     for (auto* item : reactor->takePendingQueueItems())
-        delete static_cast<std::function<void()>*>(item);
+        delete static_cast<QueueTask*>(item);
 }
 
 TEST(WebSocketBudgetTest, CountsInFlightBytesUntilReceiptDies)

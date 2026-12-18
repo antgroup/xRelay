@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "transport/reactor/QueueTask.h"
 #include "transport/reactor/Reactor.h"
 #include "transport/websocket/WebSocketCodec.h"
 #include "transport/websocket/WebSocketConnection.h"
@@ -149,7 +150,7 @@ protected:
     {
         auto done = std::make_shared<std::promise<void>>();
         auto future = done->get_future();
-        auto* task = new std::function<void()>([done, fn = std::move(fn)] {
+        auto* task = QueueTask::create([done, fn = std::move(fn)] {
             fn();
             done->set_value();
         });
@@ -225,13 +226,13 @@ protected:
         });
         reactor->stop();
         for (void* item : reactor->takePendingQueueItems())
-            delete static_cast<std::function<void()>*>(item);
+            delete static_cast<QueueTask*>(item);
         reactor.reset();
     }
     bool onQueueData(void* item, void*) override
     {
-        std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(item));
-        (*task)();
+        std::unique_ptr<QueueTask> task(static_cast<QueueTask*>(item));
+        task->run();
         return true;
     }
     bool onFdEvent(int, uint32_t, void*) override

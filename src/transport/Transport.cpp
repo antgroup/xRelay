@@ -4,6 +4,7 @@
 #include "transport/io/UdpServer.h"
 #include "transport/quic/QuicClient.h"
 #include "transport/quic/QuicServer.h"
+#include "transport/reactor/QueueTask.h"
 #include "transport/reactor/Reactor.h"
 #include "transport/websocket/WebSocketServer.h"
 #include "util/Util.h"
@@ -72,6 +73,20 @@ private:
     ReceiveScope* previous;
 };
 
+struct TaskCharge
+{
+    TaskCharge(const std::shared_ptr<std::atomic<size_t>>& counter, size_t bytes) : counter(counter), bytes(bytes) {}
+    TaskCharge(TaskCharge&&) = default;
+    ~TaskCharge()
+    {
+        if (counter)
+            counter->fetch_sub(bytes);
+    }
+
+    std::shared_ptr<std::atomic<size_t>> counter;
+    size_t bytes;
+};
+
 // Every cross-thread payload and task slot stays charged until execution or discard.
 class TaskQueue : public ReactorObserver {
 public:
@@ -93,8 +108,8 @@ public:
             if (used > queueLimit - charge)
                 return false;
         } while (!pendingBytes->compare_exchange_weak(used, used + charge));
-        auto ticket = std::shared_ptr<void>(nullptr, [counter = pendingBytes, charge](void*) { counter->fetch_sub(charge); });
-        auto task = std::make_unique<std::function<void()>>([ticket, operation = std::move(operation)]() mutable { operation(); });
+        std::unique_ptr<QueueTask> task(
+            QueueTask::create([ticket = TaskCharge(pendingBytes, charge), operation = std::move(operation)]() mutable { operation(); }));
         if (batch)
             batch->push_back(task.get());
         else if (!reactor || reactor->pushQueue(task.get()) != 0)
@@ -116,9 +131,9 @@ public:
     }
     bool onQueueData(void* data, void*) override
     {
-        std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(data));
-        if (task && *task)
-            (*task)();
+        std::unique_ptr<QueueTask> task(static_cast<QueueTask*>(data));
+        if (task)
+            task->run();
         return true;
     }
     bool onReadable(int, void*) override
@@ -170,7 +185,7 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
             return;
         if (reactor->pushQueueBatch(fanoutTasks) != 0) {
             for (auto* task : fanoutTasks)
-                delete static_cast<std::function<void()>*>(task);
+                delete static_cast<QueueTask*>(task);
         }
         fanoutTasks.clear();
     }
@@ -362,7 +377,7 @@ public:
             return;
         owner->flushFanout();
         // Coalesce close and use its lifetime reservation, so a full data queue cannot lose it.
-        auto* task = new std::function<void()>([entry, code] {
+        auto* task = QueueTask::create([entry, code] {
             if (entry->conn && !entry->closed) {
                 if (code == 1000)
                     entry->conn->close();
@@ -833,7 +848,7 @@ public:
     void onConnectFailed(Owner* owner, uint64_t id, const std::string& error)
     {
         // The reserved client ID bounds this terminal notification even if the data queue is full.
-        auto* task = new std::function<void()>([this, owner, id, error] {
+        auto* task = QueueTask::create([this, owner, id, error] {
             if (config_.obs)
                 config_.obs->onError(error, id);
             owner->ids.release(id);
@@ -1013,7 +1028,7 @@ private:
             return;  // creation was never admitted to the application
         }
         // This slot was reserved at connection creation; data saturation cannot lose teardown.
-        auto* task = new std::function<void()>([this, id, ticket, socket, owner] {
+        auto* task = QueueTask::create([this, id, ticket, socket, owner] {
             connectionObservers_.erase(id);
             if (config_.obs)
                 config_.obs->onConnectionDestroy(id);

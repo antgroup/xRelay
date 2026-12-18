@@ -3,6 +3,7 @@
 #include "protocol/MoqCodec.h"
 #include "protocol/MoqStream.h"
 #include "transport/TransportLog.h"
+#include "transport/reactor/QueueTask.h"
 #include "transport/reactor/Reactor.h"
 #include "xquic/xquic.h"
 #include <algorithm>
@@ -907,7 +908,10 @@ bool Connection::runInReactor(std::function<void()> task)
         return false;
     }
 
-    auto* heapTask = new std::function<void()>(std::move(task));
+    auto* heapTask = QueueTask::create([task = std::move(task)] {
+        if (task)
+            task();
+    });
     if (reactor_->pushQueue(heapTask) != 0) {
         delete heapTask;
         return false;

@@ -5,6 +5,7 @@
 #include "transport/quic/QuicClient.h"
 #include "transport/quic/QuicStream.h"
 #include "transport/quic/XQuicClientConnection.h"
+#include "transport/reactor/QueueTask.h"
 #include "transport/reactor/Reactor.h"
 #include "xquic/xquic.h"
 #include "xquic/xquic_typedef.h"
@@ -226,7 +227,7 @@ public:
     void closeConnection(uint64_t connId) override
     {
         if (reactor_ && !reactor_->isOnReactorThread()) {
-            auto* task = new std::function<void()>([this, connId]() { closeConnection(connId); });
+            auto* task = QueueTask::create([this, connId]() { closeConnection(connId); });
             if (reactor_->pushQueue(task) == 0) {
                 return;
             }
