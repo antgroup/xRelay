@@ -38,12 +38,41 @@ and releases the connection ID after the callback returns.
 For example, an incoming `SUBSCRIBE` follows this path on the application Reactor.
 
 ```text
-Session::onMoqMessage → handleRequest → handleTrackRequest
-  → Session::onSubscribe → Relay::onSubscribe → NamespaceTree::addTrackSubscriber
+Session::onMoqMessage → handleRequest → onSubscribe
+  → Relay::onSubscribe → NamespaceTree::addTrackSubscriber → Track::addSubscriber
 ```
 
-Each `Session` owns a `RequestManager` for request IDs, stream bindings and
-pending requests. It calls `Relay` through `SessionSignalObserver` for routing
+The codec and relay share `moq::Subscribe`, `moq::Publish`, `moq::Fetch` and
+their responses. The transport owner and `RequestManager` both check
+responses with `moq::isResponseTo`. On the application Reactor the pending
+request determines which response handler runs. An update acknowledgement can only
+complete an update after the initial response has arrived.
+
+For a `SUBSCRIBE_TRACKS` request, both existing and newly published tracks
+use the originating request ID. `RequestManager` keeps that ID while the
+`PUBLISH` is pending. After acceptance, `Session` retains it for retries.
+A failed offer can only send `PUBLISH_SKIPPED` on its original stream.
+`Track` identifies each subscriber by session and request ID and uses
+`viaNamespace` to distinguish namespace subscriptions from direct ones.
+The session enforces draft-22 limits on duplicate subscriptions and
+overlapping prefixes.
+
+When a namespace publisher is needed, the relay creates an upstream `SUBSCRIBE`
+with the track name, priority, group order and new group request. For `FETCH`,
+it forwards the track name, priority, group order, location filter and fill
+timeout. The relay evaluates authorization and range filters on the downstream
+hop. It resolves a relative start once when opening the fetch, so later objects
+cannot change the lower bound used to validate `FETCH_OK`.
+
+Each `Session` owns one `RequestManager` on the application Reactor. The
+manager assigns request IDs, checks duplicates, binds streams, matches responses
+and coalesces updates. A successful initial response releases the pending
+request and its deduplication key. The stream stays bound for later messages,
+so a delayed response timer cannot close an accepted request.
+
+`Session` schedules timers, validates message contents and performs transport
+I/O. Timer callbacks run on the application Reactor before touching request
+state. `Session` calls `Relay` through `SessionSignalObserver` for routing
 across sessions. `Relay` owns the shared `NamespaceTree`. Once a subgroup is
 bound to a `Track`, `Session` forwards its media events directly to that track.
 `BizSession` handles the peer's Biz streams within the same session.

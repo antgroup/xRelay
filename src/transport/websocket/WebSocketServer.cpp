@@ -7,6 +7,7 @@
 #include <future>
 #include <openssl/pem.h>
 #include <sched.h>
+#include <string_view>
 #include <thread>
 
 WebSocketServer::WebSocketServer(WebSocketConfig config, std::string certFile, std::string keyFile, uint32_t shardId, Observer observer)
@@ -72,7 +73,7 @@ bool WebSocketServer::start()
 bool WebSocketServer::createContext()
 {
     static const lws_protocols protocols[] = {{"http", callback, sizeof(WebSocketTransport*), 4096, 0, nullptr, 0},
-                                              {"xlink-moq22-wss-v1", callback, sizeof(WebSocketTransport*), 4096, 0, nullptr, 4096},
+                                              {kMoqProtocol.webSocket, callback, sizeof(WebSocketTransport*), 4096, 0, nullptr, 4096},
                                               LWS_PROTOCOL_LIST_TERM};
     lws_context_creation_info info;
     lws_context_info_defaults(&info, nullptr);
@@ -106,8 +107,8 @@ bool WebSocketServer::createContext()
         TRANSPORT_LOG_ERROR("[WebSocket] SMP thread count differs from requested count");
         return false;
     }
-    TRANSPORT_LOG_INFO("[WebSocket] listening %s://%s:%d%s, subprotocol=xlink-moq22-wss-v1 serviceThreads=%zu", config_.tls ? "wss" : "ws",
-                       config_.listenAddr.c_str(), config_.listenPort, config_.path.c_str(), owners_.size());
+    TRANSPORT_LOG_INFO("[WebSocket] listening %s://%s:%d%s, subprotocol=%s serviceThreads=%zu", config_.tls ? "wss" : "ws",
+                       config_.listenAddr.c_str(), config_.listenPort, config_.path.c_str(), kMoqProtocol.webSocket, owners_.size());
     return true;
 }
 
@@ -164,15 +165,15 @@ bool WebSocketServer::submit(uint64_t id,
     return post(*peer->owner, std::move(execute));
 }
 
-StreamId WebSocketServer::openStream(uint64_t id, MCStreamType type)
+StreamId WebSocketServer::openStream(uint64_t id, MCStreamType type, std::optional<moq::Type> requestType)
 {
     auto peer = find(id);
     if (!peer || (type != MCUniStream && type != MCBidiStream))
         return 0;
     const auto streamId = peer->connection->allocateStreamId();
     return submit(id, {},
-                  [this, id, streamId, type](WebSocketConnection& connection, const auto&) {
-                      if (!connection.openStreamWithId(streamId, type) && observer_.onStreamClose &&
+                  [this, id, streamId, type, requestType](WebSocketConnection& connection, const auto&) {
+                      if (!connection.openStreamWithId(streamId, type, requestType) && observer_.onStreamClose &&
                           !observer_.onStreamClose(connection, streamId, 0, 0, {}))
                           closeConnection(id, 4003);
                   }) ?
@@ -375,8 +376,8 @@ int WebSocketServer::onEstablished(lws* wsi, void* user)
                 peer->transport->close(static_cast<lws_close_status>(4003));
         }
     };
-    peer->connection = std::make_shared<WebSocketConnection>(id, peer->owner->reactor.get(), std::move(callbacks), config_.maxStreams,
-                                                             config_.maxStreamPendingBytes, true, config_.maxMessageBytes);
+    peer->connection = std::make_shared<WebSocketConnection>(id, kMoqProtocol.version, peer->owner->reactor.get(), std::move(callbacks),
+                                                             config_.maxStreams, config_.maxStreamPendingBytes, true, config_.maxMessageBytes);
     {
         std::lock_guard<std::mutex> lock(connectionsMutex_);
         connections_.emplace(id, peer);
@@ -413,7 +414,7 @@ int WebSocketServer::callback(lws* wsi, lws_callback_reasons reason, void* user,
         case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION: {
             char path[1024]{};
             int n = lws_hdr_copy(wsi, path, sizeof(path), WSI_TOKEN_GET_URI);
-            if (n < 0 || self->config_.path != path || std::string(lws_get_protocol(wsi)->name) != "xlink-moq22-wss-v1")
+            if (n < 0 || self->config_.path != path || std::string_view(lws_get_protocol(wsi)->name) != kMoqProtocol.webSocket)
                 return 1;
             if (!self->config_.allowedOrigins.empty()) {
                 char origin[2048]{};

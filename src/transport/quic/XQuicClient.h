@@ -123,8 +123,8 @@ public:
         appCbs_.dgram_cbs.datagram_acked_notify = datagramAckedNotify;
         appCbs_.dgram_cbs.datagram_mss_updated_notify = datagramMssUpdatedNotify;
 
-        // Register the moqt-22 protocol by default.
-        xqc_engine_register_alpn(engine_, kMoqAlpn, sizeof(kMoqAlpn) - 1, &appCbs_, nullptr);
+        if (xqc_engine_register_alpn(engine_, kMoqProtocol.alpn, std::strlen(kMoqProtocol.alpn), &appCbs_, nullptr) != XQC_OK)
+            return false;
 
         // Register socket readability with the Reactor.
         if (!reactor_->addReadable(fd_, this, this)) {
@@ -377,7 +377,7 @@ public:
         }
 
         // Create the connection object.
-        XQuicClientConnection* mc = new XQuicClientConnection(this, engine_, cid, conn, connId);
+        XQuicClientConnection* mc = new XQuicClientConnection(this, engine_, cid, conn, connId, kMoqProtocol.version);
         mc->setReactor(reactor_);
 
         // Set application data.

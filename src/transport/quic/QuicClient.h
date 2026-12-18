@@ -84,9 +84,9 @@ struct QuicClientConnConfig
     /**
      * @brief ALPN protocol name.
      *
-     * Examples: "moqt-22", "h3".
+     * Defaults to the MoQT ALPN.
      */
-    std::string alpn = kMoqAlpn;
+    std::string alpn = kMoqProtocol.alpn;
 
     /**
      * @brief Application data passed through to the connection.

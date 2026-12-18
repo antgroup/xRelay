@@ -10,8 +10,8 @@
 
 class XQuicWtConnection : public Connection {
 public:
-    XQuicWtConnection(xqc_engine_t* engine, const xqc_cid_t* id, xqc_wt_session_t* session, uint64_t connId)
-        : Connection(connId), engine_(engine), cid_(*id), session_(session)
+    XQuicWtConnection(xqc_engine_t* engine, const xqc_cid_t* id, xqc_wt_session_t* session, uint64_t connId, moq::Version version)
+        : Connection(connId, version), engine_(engine), cid_(*id), session_(session)
     {
     }
 

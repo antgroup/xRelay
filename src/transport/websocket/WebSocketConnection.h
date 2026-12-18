@@ -30,6 +30,7 @@ public:
     };
 
     WebSocketConnection(uint64_t id,
+                        moq::Version version,
                         Reactor* owner,
                         Callbacks callbacks,
                         size_t maxStreams = 256,

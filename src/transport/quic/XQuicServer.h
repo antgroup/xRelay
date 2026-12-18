@@ -16,11 +16,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <openssl/pem.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string_view>
 #include <sys/ioctl.h>
 #include <thread>
 #include <unistd.h>
@@ -141,8 +143,9 @@ public:
         appCbs_.dgram_cbs.datagram_write_notify = xqcDatagramWriteNotify;
         appCbs_.dgram_cbs.datagram_lost_notify = xqcDatagramLostNotify;
         appCbs_.dgram_cbs.datagram_acked_notify = xqcDatagramAckedNotify;
-        appCbs_.dgram_cbs.datagram_mss_updated_notify = xqcDatagramMssUpdatedNotify,
-        xqc_engine_register_alpn(engine_, config_.quicProName.c_str(), config_.quicProName.length(), &appCbs_, NULL);
+        appCbs_.dgram_cbs.datagram_mss_updated_notify = xqcDatagramMssUpdatedNotify;
+        if (xqc_engine_register_alpn(engine_, config_.quicProName.c_str(), config_.quicProName.length(), &appCbs_, nullptr) != XQC_OK)
+            return false;
 
         fd_ = config_.sharedUdpFd;
         if (fd_ < 0)
@@ -341,13 +344,17 @@ public:
         xqc_h3_callbacks_t h3{};
         xqc_webtransport_session_callbacks_t session{};
         session.webtransport_will_create_session_notify = [](xqc_wt_session_t*, xqc_http_headers_t* offer, xqc_http_headers_t* response, void*) {
-            const char* protocols[] = {kMoqAlpn};
+            const char* protocols[] = {kMoqProtocol.alpn};
             const char* selected = nullptr;
-            if (xqc_wt_select_application_protocol(offer, protocols, 1, &selected) != 1)
+            if (xqc_wt_select_application_protocol(offer, protocols, std::size(protocols), &selected) != 1)
                 return 0;
-            static char status[] = ":status", ok[] = "200", key[] = "wt-protocol", value[] = "\"moqt-22\"";
-            static xqc_http_header_t fields[] = {{{status, sizeof(status) - 1}, {ok, sizeof(ok) - 1}},
-                                                 {{key, sizeof(key) - 1}, {value, sizeof(value) - 1}}};
+            // xquic consumes these borrowed headers synchronously after the callback.
+            static char status[] = ":status", ok[] = "200", key[] = "wt-protocol";
+            thread_local std::string value;
+            value = std::string("\"") + selected + '"';
+            thread_local xqc_http_header_t fields[2];
+            fields[0] = {{status, sizeof(status) - 1}, {ok, sizeof(ok) - 1}};
+            fields[1] = {{key, sizeof(key) - 1}, {value.data(), value.size()}};
             response->headers = fields;
             response->count = 2;
             return 1;
@@ -493,11 +500,14 @@ public:
 
     static int wtSessionCreated(xqc_wt_session_t* session, xqc_http_headers_t*, const xqc_cid_t* cid, void* userData)
     {
+        const char* selected = xqc_wt_session_get_application_protocol(session);
+        if (!selected || std::string_view(selected) != kMoqProtocol.alpn)
+            return -1;
         auto* server = static_cast<XquicServerImpl*>(userData);
         const auto id = server->allocateConnectionId();
         if (!id)
             return -1;
-        auto* conn = new XQuicWtConnection(server->engine_, cid, session, id);
+        auto* conn = new XQuicWtConnection(server->engine_, cid, session, id, kMoqProtocol.version);
         conn->setReactor(server->reactor_);
         server->wtSessions_.emplace(session, conn);
         server->config_.obs->onConnectionCreate(conn);
@@ -563,7 +573,7 @@ public:
         const auto id = server->allocateConnectionId();
         if (!id)
             return -1;
-        auto* mc = new XQuicConnection(server, server->engine_, cid, conn, id);
+        auto* mc = new XQuicConnection(server, server->engine_, cid, conn, id, kMoqProtocol.version);
         mc->setReactor(server->reactor_);
         xqc_conn_set_alp_user_data(conn, mc);
         xqc_datagram_set_user_data(conn, static_cast<Connection*>(mc));

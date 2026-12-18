@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "relay/Track.h"
+#include "protocol/MoqCodec.h"
 #include "relay/RelayTypes.h"
 
 #include "relay/Session.h"
@@ -8,22 +9,6 @@
 #include <utility>
 
 namespace {
-
-template <typename T>
-bool matchesOptional(const std::optional<T>& expected, const T& actual)
-{
-    return !expected || actual == *expected;
-}
-
-template <typename Subscriber>
-bool matchesSubscriber(const SubscriberFilter& filter, const Subscriber& subscriber)
-{
-    if (!subscriber.session) {
-        return false;
-    }
-    return (!filter.session || subscriber.session == filter.session) && matchesOptional(filter.requestId, subscriber.requestId) &&
-           matchesOptional(filter.seqTimestamp, subscriber.seqTimestamp);
-}
 
 SubgroupHeader timedSubgroup(SubgroupHeader group, const TrackPublisher& publisher, const TrackSubscriber& subscriber, bool fin)
 {
@@ -36,63 +21,6 @@ SubgroupHeader timedSubgroup(SubgroupHeader group, const TrackPublisher& publish
 }
 
 }  // namespace
-
-PublisherFilter PublisherFilter::bySession(Session* session)
-{
-    PublisherFilter filter;
-    filter.session = session;
-    return filter;
-}
-
-PublisherFilter PublisherFilter::byRequest(Session* session, uint64_t requestId)
-{
-    PublisherFilter filter = bySession(session);
-    filter.requestId = requestId;
-    return filter;
-}
-
-bool PublisherFilter::empty() const
-{
-    return !session && !requestId && !pubNamespace && !seqTimestamp;
-}
-
-bool PublisherFilter::matches(const TrackPublisher& publisher) const
-{
-    if (!publisher.session) {
-        return false;
-    }
-    return (!session || publisher.session == session) && matchesOptional(requestId, publisher.requestId) &&
-           matchesOptional(pubNamespace, publisher.pubNamespace) && matchesOptional(seqTimestamp, publisher.seqTimestamp);
-}
-
-SubscriberFilter SubscriberFilter::bySession(Session* session)
-{
-    SubscriberFilter filter;
-    filter.session = session;
-    return filter;
-}
-
-SubscriberFilter SubscriberFilter::byRequest(Session* session, uint64_t requestId)
-{
-    SubscriberFilter filter = bySession(session);
-    filter.requestId = requestId;
-    return filter;
-}
-
-bool SubscriberFilter::empty() const
-{
-    return !session && !requestId && !seqTimestamp;
-}
-
-bool SubscriberFilter::matches(const TrackSubscriber& subscriber) const
-{
-    return matchesSubscriber(*this, subscriber);
-}
-
-bool SubscriberFilter::matches(const NamespaceSubscriber& subscriber) const
-{
-    return matchesSubscriber(*this, subscriber);
-}
 
 FetcherRemoveEvent FetcherRemoveEvent::cancelled()
 {
@@ -169,18 +97,18 @@ Track::Track() = default;
 
 Track::~Track() = default;
 
-bool Track::setPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo)
+bool Track::setPublisher(const moq::Publish& publish, Session* pub, uint64_t seqTimestamp)
 {
     if (!pub)
         return false;
-    if (publisherExtInfo.seqTimestamp == 0) {
+    if (seqTimestamp == 0) {
         MOQ_LOG_WARN("[Track][set_publisher] ns:{} track:{} invalid zero seqTimestamp", trackNamespace_.describe(), trackName_);
         return false;
     }
 
-    if (publisher_.session && publisher_.seqTimestamp > 0 && publisherExtInfo.seqTimestamp <= publisher_.seqTimestamp) {
+    if (publisher_.session && publisher_.seqTimestamp > 0 && seqTimestamp <= publisher_.seqTimestamp) {
         MOQ_LOG_INFO("[Track][set_publisher] ns:{} track:{} ignore stale publisher, incoming seqTimestamp:{} current seqTimestamp:{}",
-                     trackNamespace_.describe(), trackName_, publisherExtInfo.seqTimestamp, publisher_.seqTimestamp);
+                     trackNamespace_.describe(), trackName_, seqTimestamp, publisher_.seqTimestamp);
         return false;
     }
 
@@ -188,54 +116,49 @@ bool Track::setPublisher(const Publish& publish, Session* pub, const PublisherEx
                   trackNamespace_.describe(), trackName_, (void*)pub, (void*)publisher_.session, subscribers_.size());
 
     if (publisher_.session) {
-        PublishDone publishDone;
-        publishDone.requestId = publisher_.requestId;
-        publishDone.statusCode = PublishDoneStatusCode::TRACK_ENDED;
-        publishDone.reasonPhrase = "publisher replaced by new publisher";
-        PublisherRemoveEvent event(PublisherRemoveReason::Replaced, publishDone);
-        removePublisher(event);
+        publisher_.session->clearPublication(publisher_.requestId);
+        removePublisher({publisher_.requestId, PublishDoneStatusCode::TRACK_ENDED, 0, "the publish is replaced by new publisher"});
     }
 
     sourceAlias_ = publish.trackAlias;
     publisher_.requestId = publish.requestId;
     publisher_.session = pub;
     publisher_.publishDoneSent = false;  // Reset the flag for the new publisher so later notifications can be sent.
-    publisher_.startedAtMs = relay::currentTimeMillis();
-    publisher_.seqTimestamp = publisherExtInfo.seqTimestamp;
-    publisher_.pubNamespace = publisherExtInfo.pubNamespace.empty() ? publish.fullTrackName.trackNamespace.describe() : publisherExtInfo.pubNamespace;
+    publisher_.seqTimestamp = seqTimestamp;
     publisher_.timeouts = publish.timeouts;
     publisher_.timeouts.read(publish.properties);
     publisher_.defaultPriority = 128;
     for (const auto& p : publish.properties)
-        if (p.type == 0x0e)
+        if (p.type == moq::kDefaultPublisherPriority)
             publisher_.defaultPriority = std::get<uint64_t>(p.value);
     publisher_.properties = publish.properties;
     publisher_.outstandingGroup.reset();
     publisher_.largest = publish.largest;
-    publisher_.start = publisherExtInfo.start;
-    publisher_.endGroup = publisherExtInfo.endGroup;
-    publisher_.priority = publisherExtInfo.priority;
-    publisher_.forward = publisherExtInfo.forward;
-    stats_.subgroupCount = 0;
+    publisher_.priority = publish.priority;
+    publisher_.forward = publish.forward;
 
-    RelayParameters publishParams = publish.params;
-    if (!relay::extractSeqTimestamp(publishParams).has_value()) {
-        relay::upsertSeqTimestamp(publishParams, publisherExtInfo.seqTimestamp);
-    }
-    setPublishParamsCache(publishParams);
     onPublisherReady();
     MOQ_LOG_INFO("[Track][set_publisher] ns:{} track:{} set_publisher DONE", trackNamespace_.describe(), trackName_);
     return true;
 }
 
-void Track::rebindPublisher(const SubscribeOk& ok, bool forward)
+void Track::rebindPublisher(const moq::Subscribe& subscribe, const moq::SubscribeOk& ok)
 {
     sourceAlias_ = ok.trackAlias;
-    publisher_.requestId = ok.requestId;
+    publisher_.requestId = subscribe.requestId;
     if (ok.largest)
         publisher_.updateLargest(*ok.largest);
-    publisher_.forward = forward;
+    publisher_.forward = subscribe.forward;
     sendUpdateToPublisher();
+}
+
+moq::Publish Track::makePublish() const
+{
+    moq::Publish publish;
+    publish.fullTrackName = {trackNamespace_, trackName_};
+    publish.properties = publisher_.properties;
+    publish.largest = publisher_.largest;
+    return publish;
 }
 
 void Track::onPublisherReady()
@@ -247,32 +170,43 @@ void Track::onPublisherReady()
     startPendingFetches(publisher_.session);
 }
 
-void Track::removePublisher(const PublisherRemoveEvent& event)
+void Track::notifyPublishDone(const PublishDone& done)
 {
-    Session* removedSession = publisher_.session;
-    const uint64_t removedRequestId = publisher_.requestId;
-    if (publisher_.session) {
-        publisher_.session->unbindTrackAlias(sourceAlias_, removedRequestId);
-        if (event.reason == PublisherRemoveReason::Replaced) {
-            publisher_.session->pubTracks().erase(removedRequestId);
-        }
+    if (publisher_.publishDoneSent)
+        return;
+    MOQ_LOG_INFO("[Track][notify_publish_done] ns:{} trackName:{}", trackNamespace_.describe(), trackName_);
+    const FullTrackName name{trackNamespace_, trackName_};
+    for (const auto& subscriber : subscribers_) {
+        auto downstream = done;
+        downstream.requestId = subscriber.requestId;
+        if (subscriber.viaNamespace && downstream.statusCode == PublishDoneStatusCode::GOING_AWAY)
+            downstream.statusCode = PublishDoneStatusCode::TRACK_ENDED;
+        subscriber.session->sendPublishDone(name, std::move(downstream));
     }
-    if (!publisher_.publishDoneSent) {
-        notifyPublishDone(event);
-    }
-    for (auto& subscriber : subscribers_)
+    publisher_.publishDoneSent = true;
+}
+
+void Track::removePublisher(const PublishDone& done)
+{
+    publisher_.session->unbindTrackAlias(sourceAlias_, publisher_.requestId);
+    notifyPublishDone(done);
+    for (const auto& subscriber : subscribers_)
         subscriber.session->clearSubscription(subscriber.requestId);
     subscribers_.clear();
-    removeFetchers(FetcherFilter::bySession(removedSession), FetcherRemoveEvent::sessionClosed(removedSession));
-    MOQ_LOG_INFO("[Track][remove_publisher] ns:{} track:{} reason:{} publisher cleared ", trackNamespace_.describe(), trackName_,
-                 static_cast<int>(event.reason));
-
+    removeFetchers(FetcherFilter::bySession(publisher_.session), FetcherRemoveEvent::sessionClosed(publisher_.session));
+    MOQ_LOG_INFO("[Track][remove_publisher] ns:{} track:{} requestId:{}", trackNamespace_.describe(), trackName_, publisher_.requestId);
     publisher_.clear();
 }
 
-bool Track::addSubscriber(Session* s, const Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo)
+Track::SubscriberIt Track::findSubscriber(Session* session, uint64_t requestId)
 {
-    if (!s || publisher_.publishDoneSent)
+    return std::find_if(subscribers_.begin(), subscribers_.end(),
+                        [session, requestId](const TrackSubscriber& sub) { return sub.session == session && sub.requestId == requestId; });
+}
+
+bool Track::addSubscriber(Session* session, const moq::Subscribe& subscribe, const SubscribeExtInfo& subscribeExtInfo)
+{
+    if (!session || publisher_.publishDoneSent)
         return false;
     const uint64_t requestId = subscribe.requestId;
     if (subscribeExtInfo.viaNamespace && (!publisher_.session || publisher_.seqTimestamp != subscribeExtInfo.seqTimestamp)) {
@@ -280,70 +214,34 @@ bool Track::addSubscriber(Session* s, const Subscribe& subscribe, const Subscrib
                      trackNamespace_.describe(), trackName_, subscribeExtInfo.seqTimestamp, publisher_.seqTimestamp);
         return false;
     }
-    auto subscriberIt =
-        std::find_if(subscribers_.begin(), subscribers_.end(), [s](const TrackSubscriber& subscriber) { return subscriber.session == s; });
+    if (findSubscriber(session, requestId) != subscribers_.end())
+        return true;
 
     TrackSubscriber subscriber;
-    subscriber.session = s;
+    subscriber.session = session;
     subscriber.requestId = requestId;
     subscriber.downstreamAlias = subscribeExtInfo.downstreamAlias;
     subscriber.viaNamespace = subscribeExtInfo.viaNamespace;
-    subscriber.seqTimestamp = subscribeExtInfo.seqTimestamp;
-    subscriber.rangeFilters = subscribe.filters;
+    subscriber.rangeFilters = subscribeExtInfo.filters;
     subscriber.groupOrder = subscribe.groupOrder;
     subscriber.timeouts = subscribe.timeouts;
-    subscriber.initialFill = subscribe.fill;
-    subscriber.locationFilter = subscribe.filter;
+    subscriber.initialFill = subscribeExtInfo.fill;
+    if (!subscribe.locationFilters.empty())
+        subscriber.locationFilter = subscribe.locationFilters.front();
     subscriber.waitingForPublisher = subscribe.rendezvousTimeoutMs > 0;
     subscriber.newGroup = subscribe.newGroup;
     subscriber.priority = subscribe.priority;
     subscriber.forward = subscribe.forward;
-    subscriber.sessionLogPrefix = s->logPrefix_;
-    MOQ_LOG_DEBUG("[TRACE][SUB_ADD] ns:{} track:{} sub_session={} publisher.session={} existing_subs={} — BEFORE add subscriber",
-                  trackNamespace_.describe(), trackName_, (void*)s, (void*)publisher_.session, subscribers_.size());
-
-    size_t targetIdx = (subscriberIt == subscribers_.end()) ? subscribers_.size() : static_cast<size_t>(subscriberIt - subscribers_.begin());
-
-    if (subscriberIt != subscribers_.end()) {
-        if (subscriberIt->requestId != requestId) {
-            uint64_t oldRequestId = subscriberIt->requestId;
-            *subscriberIt = std::move(subscriber);
-            MOQ_LOG_INFO("[Track][add_subscriber] ns:{} track:{} subscriber reset, old requestId:{} new requestId:{}", trackNamespace_.describe(),
-                         trackName_, oldRequestId, requestId);
-            if (publisher_.session) {
-                notifySubscribeOk(*subscriberIt);
-            }
-        }
-        else {
-            MOQ_LOG_INFO("[Track][add_subscriber] ns:{} track:{} idempotent subscriber, requestId:{}", trackNamespace_.describe(), trackName_,
-                         requestId);
-        }
-    }
-    else {
-        subscribers_.push_back(subscriber);
-        targetIdx = subscribers_.size() - 1;
-        TrackSubscriber* targetSubscriber = &subscribers_.back();
-        if (publisher_.session && targetSubscriber) {
-            notifySubscribeOk(*targetSubscriber);
-        }
-        MOQ_LOG_INFO("[Track][add_subscriber] ns:{} track:{} subscriber added, total subscribers:{}", trackNamespace_.describe(), trackName_,
-                     subscribers_.size());
-    }
-
-    if (publisher_.session) {
-        TrackSubscriber& targetSub = subscribers_[targetIdx];
-        MOQ_LOG_INFO("[Track][add_subscriber] ns:{} track:{} publisher ready, notifying subscriber", trackNamespace_.describe(), trackName_);
-        notifySubscribeOk(targetSub);
-        MOQ_LOG_INFO("[Track][add_subscriber] ns:{} track:{} notifySubscribeOk done", trackNamespace_.describe(), trackName_);
-    }
+    subscribers_.push_back(std::move(subscriber));
+    notifySubscribeOk(subscribers_.back());
+    MOQ_LOG_INFO("[Track][add_subscriber] ns:{} track:{} requestId:{} subscribers:{}", trackNamespace_.describe(), trackName_, requestId,
+                 subscribers_.size());
     return true;
 }
 
 bool Track::updateSubscriber(Session* session, uint64_t requestId, const SubscribeUpdate& subscribeUpdate)
 {
-    auto subscriber = std::find_if(subscribers_.begin(), subscribers_.end(), [session, requestId](const TrackSubscriber& item) {
-        return item.session == session && item.requestId == requestId;
-    });
+    auto subscriber = findSubscriber(session, requestId);
     if (subscriber == subscribers_.end()) {
         MOQ_LOG_WARN("[Track][update_subscriber] ns:{} track:{} subscriber not found, requestId:{}", trackNamespace_.describe(), trackName_,
                      requestId);
@@ -373,109 +271,33 @@ bool Track::updateSubscriber(Session* session, uint64_t requestId, const Subscri
 
 void Track::notifySubscribeOk(TrackSubscriber& subscriber)
 {
-    if (subscriber.subscribeOkSent || subscriber.subscribeErrorSent) {
-        return;
-    }
-    // Do not send SubscribeOk for a track established through a Namespace subscription.
-    if (subscriber.viaNamespace) {
-        return;
-    }
-    if (!publisher_.session)
+    if (!publisher_.session || subscriber.downstreamAlias)
         return;
     subscriber.downstreamAlias = subscriber.session->bindDownstreamAlias(subscriber.requestId, publisher_.seqTimestamp);
     if (!subscriber.downstreamAlias)
         return;
 
-    SubscribeOk subscribeOk;
-    subscribeOk.requestId = subscriber.requestId;
-    subscribeOk.trackAlias = *subscriber.downstreamAlias;
-    subscribeOk.expires = std::chrono::milliseconds(0);
-    subscribeOk.groupOrder = GroupOrder::NewestFirst;
-    subscribeOk.properties = publisher_.properties;
-    subscribeOk.largest = publisher_.largest;
-
-    RelayParameters publishParams;
-    if (getPublishParamsCache(publishParams)) {
-        subscribeOk.params = publishParams;
-    }
-    if (subscriber.session) {
-        subscriber.resolveFilter(subscribeOk.largest);
-        subscriber.waitingForPublisher = false;
-        subscriber.session->sendSubscribeOk(subscribeOk);
-        subscriber.subscribeOkSent = true;
-        if (subscriber.initialFill) {
-            startFill(subscriber, subscriber.requestId, *subscriber.initialFill);
-            subscriber.initialFill.reset();
-        }
+    moq::SubscribeOk ok{*subscriber.downstreamAlias, publisher_.largest, publisher_.properties};
+    subscriber.resolveFilter(ok.largest);
+    subscriber.waitingForPublisher = false;
+    subscriber.session->sendSubscribeOk(subscriber.requestId, std::move(ok));
+    if (subscriber.initialFill) {
+        startFill(subscriber, subscriber.requestId, *subscriber.initialFill);
+        subscriber.initialFill.reset();
     }
 }
 
-void Track::notifyPublishDone(const PublisherRemoveEvent& event)
+bool Track::removeSubscriber(Session* session, uint64_t requestId)
 {
-    if (publisher_.publishDoneSent) {
-        return;
-    }
-    if (!event.publishDone.has_value()) {
-        return;
-    }
-    MOQ_LOG_INFO("[Track][notify_publish_done] ns:{} trackName:{}", trackNamespace_.describe(), trackName_);
-    FullTrackName ftn;
-    ftn.trackNamespace = trackNamespace_;
-    ftn.trackName = trackName_;
-    for (auto& subscriber : subscribers_) {
-        PublishDone downstreamDone = event.publishDone.value();
-        downstreamDone.requestId = subscriber.requestId;  // Replace the publisher's requestId with the subscriber's requestId.
-        if (subscriber.viaNamespace && downstreamDone.statusCode == PublishDoneStatusCode::GOING_AWAY) {
-            downstreamDone.statusCode = PublishDoneStatusCode::TRACK_ENDED;
-        }
-        std::string reason = event.getRemoveReason();
-        if (!reason.empty()) {
-            downstreamDone.reasonPhrase = reason;
-        }
-        subscriber.session->sendPublishDone(ftn, downstreamDone);
-    }
-    publisher_.publishDoneSent = true;
-}
-
-size_t Track::removeSubscribers(const SubscriberFilter& filter, const SubscriberRemoveEvent& event)
-{
-    if (filter.empty()) {
-        MOQ_LOG_WARN("[Track][remove_subscribers] reject empty filter, ns:{} track:{}", trackNamespace_.describe(), trackName_);
-        return 0;
-    }
-
-    size_t removed = 0;
-    for (size_t i = 0; i < subscribers_.size();) {
-        if (!filter.matches(subscribers_[i])) {
-            ++i;
-            continue;
-        }
-        if (removeSubscriberInternal(i, event)) {
-            ++removed;
-        }
-        else {
-            ++i;
-        }
-    }
-    return removed;
-}
-
-bool Track::removeSubscriberInternal(size_t index, const SubscriberRemoveEvent& event)
-{
-    if (index >= subscribers_.size()) {
+    auto it = findSubscriber(session, requestId);
+    if (it == subscribers_.end())
         return false;
-    }
-    TrackSubscriber removed = subscribers_[index];
-
-    cancelFills(removed.session, removed.requestId);
-    subscribers_[index] = subscribers_.back();
+    cancelFills(session, requestId);
+    if (it != subscribers_.end() - 1)
+        *it = std::move(subscribers_.back());
     subscribers_.pop_back();
-    MOQ_LOG_INFO("[Track][remove_subscriber] ns:{} track:{} subscriber removed, remaining subscribers:{}", trackNamespace_.describe(), trackName_,
+    MOQ_LOG_INFO("[Track][remove_subscriber] ns:{} track:{} requestId:{} subscribers:{}", trackNamespace_.describe(), trackName_, requestId,
                  subscribers_.size());
-    if (event.shouldClearSessionContext() && removed.session) {
-        removed.session->clearSubscription(removed.requestId);
-    }
-
     return true;
 }
 
@@ -484,23 +306,12 @@ void Track::rejectPendingSubscribers(RequestErrorCode error)
     const auto rejected = std::remove_if(subscribers_.begin(), subscribers_.end(), [&](const TrackSubscriber& subscriber) {
         if (subscriber.waitingForPublisher && error != RequestErrorCode::UNSUPPORTED_EXTENSION)
             return false;
-        if (subscriber.viaNamespace || subscriber.subscribeOkSent || subscriber.subscribeErrorSent)
+        if (subscriber.downstreamAlias)
             return false;
         subscriber.session->rejectSubscribe(subscriber.requestId, error);
         return true;
     });
     subscribers_.erase(rejected, subscribers_.end());
-}
-
-void Track::clearSubscribers()
-{
-    MOQ_LOG_INFO("[Track][clear_subscribers] ns:{} track:{} clearing {} subscribers", trackNamespace_.describe(), trackName_, subscribers_.size());
-    for (auto& subscriber : subscribers_) {
-        if (subscriber.session) {
-            subscriber.session->clearSubscription(subscriber.requestId);
-        }
-    }
-    subscribers_.clear();
 }
 
 void Track::sendUpdateToPublisher()
@@ -510,7 +321,7 @@ void Track::sendUpdateToPublisher()
     SubscribeUpdate outgoing;
     outgoing.subscriptionRequestId = publisher_.requestId;
     for (auto& sub : subscribers_) {
-        if (!sub.viaNamespace && !sub.subscribeOkSent)
+        if (!sub.downstreamAlias)
             continue;
         if (!publisher_.forward && sub.forward)
             outgoing.forward = true;
@@ -524,8 +335,6 @@ void Track::sendUpdateToPublisher()
     if (outgoing.newGroup && std::none_of(publisher_.properties.begin(), publisher_.properties.end(),
                                           [](const auto& p) { return p.type == moq::kDynamicGroups && std::get<uint64_t>(p.value) == 1; }))
         outgoing.newGroup.reset();
-    if (!outgoing.forward && !outgoing.newGroup)
-        return;
     if (publisher_.session->sendRequestUpdate(outgoing)) {
         if (outgoing.forward)
             publisher_.forward = true;
@@ -536,8 +345,6 @@ void Track::sendUpdateToPublisher()
 
 void Track::onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions&)
 {
-    stats_.subgroupCount++;
-
     for (auto& subscriber : subscribers_) {
         // Filtered subscriptions open the stream lazily at the first matching object.
         if (subscriber.session && subscriber.downstreamAlias && subscriber.forward && !subscriber.rangeFilters &&
@@ -595,7 +402,6 @@ void Track::onObjectPayload(const SubgroupHeader& subGroupHeader,
     if (objectComplete) {
         publisher_.updateLargest(AbsoluteLocation{subGroupHeader.groupId, header.objectId});
     }
-    stats_.payloadBytes += size;
 
     for (auto& subscriber : subscribers_) {
         const auto current = subscriber.activeSubgroups.find({subGroupHeader.groupId, subGroupHeader.subgroupId});
@@ -605,10 +411,7 @@ void Track::onObjectPayload(const SubgroupHeader& subGroupHeader,
             subscriber.activeSubgroups.erase(current);
         auto outgoing = subGroupHeader;
         outgoing.trackAlias = *subscriber.downstreamAlias;
-        const int sent = subscriber.session->relayObjectPayload(outgoing, payload, streamEof);
-        if (sent > 0) {
-            subscriber.payloadBytes->fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
-        }
+        subscriber.session->relayObjectPayload(outgoing, payload, streamEof);
     }
 }
 
@@ -631,7 +434,6 @@ void Track::onDatagram(const DatagramObjectHeader& header, const uint8_t* payloa
     MOQ_LOG_DEBUG("[Track][onDatagram] ns:{} track:{} {} sz:{} subs:{}", trackNamespace_.describe(), trackName_, header.logString(), size,
                   subscribers_.size());
     publisher_.updateLargest(AbsoluteLocation{header.groupId, header.objectId});
-    stats_.payloadBytes += size;
 
     for (auto& subscriber : subscribers_) {
         if (!subscriber.shouldForward(publisher_, {header.groupId, header.objectId}, header.properties, std::nullopt, header.priority)) {
@@ -647,8 +449,7 @@ void Track::onDatagram(const DatagramObjectHeader& header, const uint8_t* payloa
         outgoing.trackAlias = *subscriber.downstreamAlias;
         if (ms)
             outgoing.deadline = moq::deadline(header.receivedAt, ms);
-        const auto sent = subscriber.session->relayDatagram(outgoing, payload, size);
-        subscriber.payloadBytes->fetch_add(sent, std::memory_order_relaxed);
+        subscriber.session->relayDatagram(outgoing, payload, size);
     }
 }
 
@@ -664,16 +465,6 @@ void cancelFetchPublisher(TrackFetcher& fetcher)
         fetcher.publisherRequestId.reset();
         publisher->cancelFetch({requestId});
     }
-}
-
-std::optional<uint64_t> openUpstreamFetch(Session* session, const TrackFetcher& fetcher, std::weak_ptr<Track> track)
-{
-    Fetch upstreamFetch;
-    upstreamFetch.subscriberPriority = fetcher.subscriberPriority;
-    upstreamFetch.groupOrder = fetcher.groupOrder;
-    upstreamFetch.range = fetcher.range;
-
-    return session->sendFetch(std::move(upstreamFetch), std::move(track));
 }
 
 }  // namespace
@@ -697,7 +488,7 @@ Track::FetcherIt Track::findFetchStream(Session* source, uint64_t requestId, uin
     return fetcher;
 }
 
-bool Track::addFetcher(Session* session, const Fetch& fetch)
+bool Track::addFetcher(Session* session, const moq::Fetch& fetch, moq::Filters filters, std::optional<uint64_t> fillSubscription)
 {
     if (!session) {
         return false;
@@ -708,21 +499,32 @@ bool Track::addFetcher(Session* session, const Fetch& fetch)
 
     TrackFetcher fetcher;
     fetcher.fetcherSession = session;
-    fetcher.fetcherRequestId = fetch.requestId;
-    fetcher.range = fetch.range;
-    if (fetcher.range.filter && fetcher.range.filter->kind == moq::LocationFilter::Kind::RelativeStart && publisher_.largest) {
-        auto relative = *fetcher.range.filter;
-        relative.resolveRelativeStart(publisher_.largest);
-        fetcher.range.startLocation = relative.start;
+    // Retain only the fields needed to relay or reissue the FETCH. Authorization
+    // and INCLUDE_PROPERTIES are handled on the incoming request stream.
+    fetcher.fetch.requestId = fetch.requestId;
+    fetcher.fetch.fullTrackName = fetch.fullTrackName;
+    fetcher.fetch.priority = fetch.priority;
+    fetcher.fetch.groupOrder = fetch.groupOrder;
+    fetcher.fetch.fillTimeout = fetch.fillTimeout;
+    fetcher.fetch.locationFilters = fetch.locationFilters;
+    fetcher.filters = std::move(filters);
+    fetcher.fillSubscription = fillSubscription;
+    if (!fetch.locationFilters.empty()) {
+        auto location = fetch.locationFilters.front();
+        location.resolveRelativeStart(publisher_.largest);
+        fetcher.startLocation = location.start;
+        using Kind = moq::LocationFilter::Kind;
+        if (location.kind == Kind::AbsoluteRange)
+            fetcher.endLocation = location.end;
+        if (location.kind == Kind::GroupEnd)
+            fetcher.endLocation.group = location.end.group;
     }
-    fetcher.subscriberPriority = fetch.subscriberPriority;
-    fetcher.groupOrder = fetch.groupOrder;
-    if (!session->bindFetchTrack(fetch.requestId, fetch.range.fullTrackName, weak_from_this(), Session::FetchDirection::Send))
+    if (!session->bindFetchTrack(fetch.requestId, fetch.fullTrackName, weak_from_this(), Session::FetchDirection::Send))
         return false;
     fetchers_.push_back(std::move(fetcher));
 
-    if (fetch.range.timeout || fetch.range.fillSubscription) {
-        const auto delay = std::chrono::milliseconds(std::min<uint64_t>(fetch.range.timeout.value_or(10000), 10000));
+    if (fetch.fillTimeout || fillSubscription) {
+        const auto delay = std::chrono::milliseconds(std::min<uint64_t>(fetch.fillTimeout.value_or(10000), 10000));
         if (!delay.count() || !session->scheduleOnReactor(delay, [weak = weak_from_this(), id = fetch.requestId](Session& owner) {
                 if (auto track = weak.lock())
                     track->onFetchTimeout(&owner, id);
@@ -756,7 +558,7 @@ void Track::startPendingFetches(Session* session)
 
         fetcher.publisherSession = session;
 
-        fetcher.publisherRequestId = openUpstreamFetch(session, fetcher, weak_from_this());
+        fetcher.publisherRequestId = session->sendFetch(fetcher.fetch, fetcher.startLocation, weak_from_this());
         if (fetcher.publisherRequestId) {
             fetcher.state = TrackFetcherState::WaitingFetchOk;
             ++i;
@@ -772,7 +574,7 @@ bool Track::updateFetchPriority(Session* session, uint64_t id, uint8_t priority)
     auto fetcher = findFetcher(FetcherFilter::byFetcherRequest(session, id));
     if (fetcher == fetchers_.end())
         return false;
-    if (fetcher->subscriberPriority == priority)
+    if (fetcher->fetch.priority == priority)
         return true;
     if (fetcher->publisherRequestId && !fetcher->publisherStreamEnded) {
         SubscribeUpdate update;
@@ -781,7 +583,7 @@ bool Track::updateFetchPriority(Session* session, uint64_t id, uint8_t priority)
         if (!fetcher->publisherSession->sendRequestUpdate(update))
             return false;
     }
-    fetcher->subscriberPriority = priority;
+    fetcher->fetch.priority = priority;
     return true;
 }
 
@@ -792,11 +594,11 @@ void Track::migrateFetch(Session* session, uint64_t requestId, uint64_t timeoutM
         return;
     // Replaying a forwarded object would corrupt the downstream FETCH delta chain.
     if (fetcher->lastSent) {
-        if (!fetcher->range.fillSubscription)
-            fetcher->fetcherSession->sendRequestGoAway(fetcher->fetcherRequestId, GoAway{"", timeoutMs});
+        if (!fetcher->fillSubscription)
+            fetcher->fetcherSession->sendRequestGoAway(fetcher->fetch.requestId, GoAway{"", timeoutMs});
         return;
     }
-    auto next = openUpstreamFetch(session, *fetcher, weak_from_this());
+    auto next = session->sendFetch(fetcher->fetch, fetcher->startLocation, weak_from_this());
     if (!next)
         return;
     fetcher->publisherRequestId = *next;
@@ -804,22 +606,18 @@ void Track::migrateFetch(Session* session, uint64_t requestId, uint64_t timeoutM
     session->cancelFetch({requestId});
 }
 
-bool Track::notifyFetchOk(Session* session, const FetchOk& fetchOk)
+bool Track::notifyFetchOk(Session* session, uint64_t requestId, const moq::FetchOk& fetchOk)
 {
-    auto fetcher = findFetcher(FetcherFilter::byPublisherRequest(session, fetchOk.requestId));
+    auto fetcher = findFetcher(FetcherFilter::byPublisherRequest(session, requestId));
     if (fetcher == fetchers_.end() || fetcher->state == TrackFetcherState::WaitingPublisher || !fetcher->fetcherSession)
         return false;
     if (fetcher->state == TrackFetcherState::Accepted)
         return true;  // Upstream migration must not produce a second FETCH_OK.
-    if (!fetcher->range.fillSubscription) {
-        FetchOk downstreamOk = fetchOk;
-        downstreamOk.requestId = fetcher->fetcherRequestId;
-        if (!fetcher->fetcherSession->sendFetchOk(downstreamOk)) {
-            failFetchRelay(fetcher, "failed to send downstream FETCH_OK");
-            return false;
-        }
+    if (!fetcher->fillSubscription && !fetcher->fetcherSession->sendFetchOk(fetcher->fetch.requestId, fetchOk)) {
+        failFetchRelay(fetcher, "failed to send downstream FETCH_OK");
+        return false;
     }
-    fetcher->range.endLocation = std::min(fetcher->range.endLocation, fetchOk.endLocation);
+    fetcher->endLocation = std::min(fetcher->endLocation, fetchOk.endLocation);
     fetcher->state = TrackFetcherState::Accepted;
     finishFetchIfReady(fetcher);
     return true;
@@ -850,25 +648,21 @@ void Track::startFill(const TrackSubscriber& sub, uint64_t requestId, const moq:
         return;
 
     // Freeze the range before opening the upstream request. A later publication must not move the fill boundary.
-    Fetch fetch;
+    moq::Fetch fetch;
     fetch.requestId = requestId;
     fetch.groupOrder = fill.order.value_or(sub.groupOrder);
-    fetch.subscriberPriority = fill.priority.value_or(sub.priority);
-    fetch.range = {{trackNamespace_, trackName_},
-                   location.start,
-                   end,
-                   moq::LocationFilter{Kind::AbsoluteRange, location.start, end},
-                   fill.filters,
-                   sub.requestId,
-                   fill.timeout};
-    addFetcher(sub.session, fetch);
+    fetch.priority = fill.priority.value_or(sub.priority);
+    fetch.fullTrackName = {trackNamespace_, trackName_};
+    fetch.locationFilters.push_back({Kind::AbsoluteRange, location.start, end});
+    fetch.fillTimeout = fill.timeout;
+    addFetcher(sub.session, fetch, fill.filters, sub.requestId);
 }
 
 void Track::cancelFills(Session* session, uint64_t subscriptionId)
 {
     for (size_t i = fetchers_.size(); i > 0; --i) {
         auto it = fetchers_.begin() + (i - 1);
-        if (it->fetcherSession == session && it->range.fillSubscription == subscriptionId)
+        if (it->fetcherSession == session && it->fillSubscription == subscriptionId)
             removeFetcherInternal(it, FetcherRemoveEvent::cancelled());
     }
 }
@@ -882,7 +676,7 @@ bool Track::beginFetcherStream(TrackFetcher& fetcher)
         return false;
     }
 
-    if (!fetcher.fetcherSession->relayFetchStreamBegin(fetcher.fetcherRequestId)) {
+    if (!fetcher.fetcherSession->relayFetchStreamBegin(fetcher.fetch.requestId, fetcher.fetch.groupOrder)) {
         return false;
     }
     fetcher.fetcherStreamStarted = true;
@@ -909,32 +703,15 @@ void Track::onFetchObjectHeader(Session* source, uint64_t requestId, uint64_t st
     if (fetcher == fetchers_.end())
         return;
 
-    const FetchObjectHeader* outgoing = &header;
-    FetchObjectHeader filtered;
-    if (fetcher->range.filters) {
-        const auto subgroup = (header.flags & 0x40) ? std::nullopt : std::optional<uint64_t>{header.subgroupId};
-        fetcher->skipObject = header.flags < 128 &&
-                              !fetcher->range.filters->matches(publisher_.properties, &header.properties, subgroup, header.objectId, header.priority);
-        if (fetcher->skipObject)
-            return;
-        filtered = header;
-        if (!moq::rebaseFetchHeader(filtered, fetcher->lastSent, fetcher->groupOrder == GroupOrder::NewestFirst))
-            return failFetchRelay(fetcher, "invalid filtered FETCH order");
-        outgoing = &filtered;
-    }
+    const auto subgroup = header.type == FetchObjectHeader::Type::Subgroup ? std::optional<uint64_t>{header.subgroupId} : std::nullopt;
+    fetcher->skipObject = fetcher->filters && !header.isRangeEnd() &&
+                          !fetcher->filters->matches(publisher_.properties, &header.properties, subgroup, header.objectId, header.priority);
+    if (fetcher->skipObject)
+        return;
     fetcher->lastSent = AbsoluteLocation{header.groupId, header.objectId};
     fetcher->payloadPending = header.payloadLength != 0;
-    if (fetcher->fetcherSession->relayFetchObjectHeader(fetcher->fetcherRequestId, *outgoing) <= 0)
+    if (fetcher->fetcherSession->relayFetchObjectHeader(fetcher->fetch.requestId, header) <= 0)
         failFetchRelay(fetcher, "failed to relay downstream Fetch object header");
-}
-
-void Track::onFetchObjectStatus(Session* source, uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header)
-{
-    auto fetcher = findFetchStream(source, requestId, streamId);
-    if (fetcher == fetchers_.end())
-        return;
-    if (fetcher->fetcherSession->relayFetchObjectStatus(fetcher->fetcherRequestId, header) <= 0)
-        failFetchRelay(fetcher, "failed to relay downstream Fetch object status");
 }
 
 void Track::onFetchObjectPayload(Session* source,
@@ -952,7 +729,7 @@ void Track::onFetchObjectPayload(Session* source,
     if (fetcher->skipObject)
         return;
     fetcher->payloadPending = !objectComplete;
-    if (fetcher->fetcherSession->relayFetchObjectPayload(fetcher->fetcherRequestId, objectHeader, payload, size, objectComplete, streamEof) <= 0)
+    if (fetcher->fetcherSession->relayFetchObjectPayload(fetcher->fetch.requestId, objectHeader, payload, size, objectComplete, streamEof) <= 0)
         failFetchRelay(fetcher, "failed to relay downstream Fetch object payload");
 }
 
@@ -962,7 +739,7 @@ void Track::onFetchStreamEnd(Session* source, uint64_t requestId, uint64_t strea
     if (fetcher == fetchers_.end())
         return;
     fetcher->publisherStreamEnded = true;
-    if (!fetcher->fetcherSession->relayFetchStreamEnd(fetcher->fetcherRequestId))
+    if (!fetcher->fetcherSession->relayFetchStreamEnd(fetcher->fetch.requestId))
         failFetchRelay(fetcher, "failed to end downstream Fetch stream");
 }
 
@@ -1002,38 +779,34 @@ void Track::onFetchTimeout(Session* session, uint64_t requestId)
         removeFetcherInternal(it, FetcherRemoveEvent::requestError(RequestErrorCode::TIMEOUT, "fetch delivery timed out"));
         return;
     }
-    auto end = accepted ? it->range.endLocation : std::min(*publisher_.largest, it->range.endLocation);
-    if (end < it->range.startLocation) {
+    auto end = accepted ? it->endLocation : std::min(*publisher_.largest, it->endLocation);
+    if (end < it->startLocation) {
         removeFetcherInternal(it, FetcherRemoveEvent::requestError(RequestErrorCode::INVALID_RANGE, "empty range"));
         return;
     }
-    FetchOk ok{};
-    ok.requestId = requestId;
+    moq::FetchOk ok{};
     ok.endLocation = end;
     ok.properties = publisher_.properties;
-    if (!it->range.fillSubscription && it->state != TrackFetcherState::Accepted && !session->sendFetchOk(ok)) {
+    if (!it->fillSubscription && it->state != TrackFetcherState::Accepted && !session->sendFetchOk(requestId, std::move(ok))) {
         removeFetcherInternal(it, FetcherRemoveEvent::cancelled());
         return;
     }
     it->state = TrackFetcherState::Accepted;
     it->publisherStreamEnded = true;
     FetchObjectHeader gap;
-    gap.flags = 0x20c;
-    const bool descending = it->groupOrder == GroupOrder::NewestFirst;
+    gap.type = FetchObjectHeader::Type::EndOfTimedOutRange;
+    const bool descending = it->fetch.groupOrder == GroupOrder::NewestFirst;
     // In descending order objects within each group still increase (draft-22 section 3.2).
-    const auto startGroup = it->range.startLocation.group;
+    const auto startGroup = it->startLocation.group;
     const auto last = descending && startGroup < end.group ? AbsoluteLocation{startGroup, UINT64_MAX} : end;
     gap.groupId = last.group;
     gap.objectId = last.object;
     const bool reachedEnd = it->lastSent && *it->lastSent == last;
-    // A range marker always advances the group. Never encode a same-group marker as a new group.
-    if (!reachedEnd && it->lastSent && it->lastSent->group == last.group) {
+    if (!reachedEnd && !moq::canEncodeFetchRangeEnd(it->lastSent, last.group)) {
         removeFetcherInternal(it, FetcherRemoveEvent::requestError(RequestErrorCode::TIMEOUT, "incomplete final FETCH group"));
         return;
     }
-    if (!beginFetcherStream(*it) ||
-        (!reachedEnd && (!moq::rebaseFetchHeader(gap, it->lastSent, descending) || session->relayFetchObjectHeader(requestId, gap) <= 0)) ||
-        !session->relayFetchStreamEnd(requestId))
+    if (!beginFetcherStream(*it) || (!reachedEnd && session->relayFetchObjectHeader(requestId, gap) <= 0) || !session->relayFetchStreamEnd(requestId))
         removeFetcherInternal(it, FetcherRemoveEvent::cancelled());
 }
 
@@ -1044,14 +817,12 @@ void Track::reportFetchFailure(TrackFetcher& fetcher, RequestErrorCode code, con
         return;
 
     // A Fill reports failure on its data stream. Its subscription stays live.
-    if (fetcher.range.fillSubscription && !fetcher.fetcherStreamStarted)
+    if (fetcher.fillSubscription && !fetcher.fetcherStreamStarted)
         beginFetcherStream(fetcher);
-    if (fetcher.fetcherStreamStarted) {
-        auto reset = code == RequestErrorCode::TIMEOUT ? ResetStreamErrorCode::UNKNOWN_OBJECT_STATUS : ResetStreamErrorCode::INTERNAL_ERROR;
-        downstream->abortFetchStream(fetcher.fetcherRequestId, reset);
-    }
-    if (!fetcher.range.fillSubscription && fetcher.state != TrackFetcherState::Accepted)
-        downstream->sendRequestError({fetcher.fetcherRequestId, code, reason});
+    if (fetcher.fetcherStreamStarted)
+        downstream->abortFetchStream(fetcher.fetch.requestId, code);
+    if (!fetcher.fillSubscription && fetcher.state != TrackFetcherState::Accepted)
+        downstream->sendRequestError({fetcher.fetch.requestId, code, reason});
 }
 
 size_t Track::removeFetchers(const FetcherFilter& filter, const FetcherRemoveEvent& event)
@@ -1085,7 +856,7 @@ void Track::removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& e
         case FetcherRemoveReason::Cancelled:
             cancelFetchPublisher(removed);
             if (removed.fetcherSession && removed.fetcherStreamStarted)
-                removed.fetcherSession->abortFetchStream(removed.fetcherRequestId, ResetStreamErrorCode::CANCELLED);
+                removed.fetcherSession->abortFetchStream(removed.fetch.requestId);
             break;
         case FetcherRemoveReason::SessionClosed:
             if (removed.fetcherSession == event.session) {
@@ -1104,11 +875,11 @@ void Track::removeFetcherInternal(FetcherIt fetcher, const FetcherRemoveEvent& e
     }
 
     if (removed.fetcherSession)
-        removed.fetcherSession->clearFetchContext(removed.fetcherRequestId, Session::FetchDirection::Send);
+        removed.fetcherSession->clearFetchContext(removed.fetch.requestId, Session::FetchDirection::Send);
     if (removed.publisherSession && removed.publisherRequestId)
         removed.publisherSession->clearFetchContext(*removed.publisherRequestId, Session::FetchDirection::Receive);
 
     // Namespace-routed FETCH can be the only owner of a track, even on timeout or stream failure.
-    if (empty() && removed.fetcherSession && removed.fetcherSession->signalObserver_)
-        removed.fetcherSession->signalObserver_->onTrackEmpty(shared_from_this());
+    if (empty() && removed.fetcherSession)
+        removed.fetcherSession->onTrackEmpty(shared_from_this());
 }

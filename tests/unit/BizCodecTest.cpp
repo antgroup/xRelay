@@ -13,6 +13,7 @@
 #include "relay/biz/QuicVarint.h"
 
 namespace {
+constexpr moq::Codec kCodec{moq::Version::Draft22};
 
 FullTrackName makeFullTrackName()
 {
@@ -72,10 +73,10 @@ TEST(BizCodecTest, SetupBidiCapabilityRoundTrips)
     for (uint64_t version : {BIDI_CHANNEL_VERSION, BIDI_CHANNEL_VERSION + 1}) {
         const moq::Setup setup{{{PARAM_KEY_BIDI_CHANNEL, version}}};
         std::array<uint8_t, 32> encoded{};
-        const auto length = moq::encodeMessage(encoded.data(), encoded.size(), {moq::Type::SETUP, setup});
+        const auto length = kCodec.encodeMessage(encoded.data(), encoded.size(), {moq::Type::SETUP, setup});
         ASSERT_GT(length, 0u);
 
-        MoqControlStream stream;
+        MoqControlStream stream(kCodec);
         size_t delivered = 0;
         const auto deliver = [&](moq::Message&& message, size_t wireSize) {
             EXPECT_EQ(message.type, moq::Type::SETUP);

@@ -9,6 +9,7 @@
 #include "protocol/MoqStream.h"
 
 namespace {
+constexpr moq::Codec kCodec{moq::Version::Draft22};
 
 void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, int expectedLength)
 {
@@ -20,7 +21,7 @@ void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, i
     expected.priority = 42;
 
     std::array<uint8_t, 64> encoded{};
-    const int length = moq::encodeSubgroupHeader(encoded.data(), encoded.size(), expected);
+    const int length = kCodec.encodeSubgroupHeader(encoded.data(), encoded.size(), expected);
     ASSERT_EQ(expectedLength, length);
 
     uint64_t wireType = 0;
@@ -28,7 +29,7 @@ void expectSubgroupHeaderRoundTrip(StreamType type, uint64_t expectedSubgroup, i
     ASSERT_GT(typeLength, 0);
     EXPECT_EQ(expected.type, wireType);
 
-    moq::SubgroupDecoder parser;
+    moq::SubgroupDecoder parser(kCodec);
     SubgroupHeader actual{};
     actual.subgroupId = 99;
     ErrorCode code = ErrorCode::NO_ERROR;
@@ -81,7 +82,7 @@ TEST(MediaObjectCodecTest, EmptyNormalObjectReachesFinAtTheObjectBoundary)
 {
     const std::array<uint8_t, 6> bytes{1, 2, 128, 3, 0, 0};
     CapturingMediaCallback callback;
-    MoqMediaStream stream(1, 0x10, &callback, "[test]");
+    MoqMediaStream stream(kCodec, 1, 0x10, &callback, "[test]");
     EXPECT_EQ(stream.process(bytes.data(), bytes.size(), true), ErrorCode::NO_ERROR);
     EXPECT_EQ(callback.objectHeaders.size(), 1u);
     EXPECT_EQ(stream.parseState_, MoqMediaStream::ParseState::STREAM_FIN_DELIVERED);
@@ -94,7 +95,7 @@ TEST(MediaObjectCodecTest, FragmentedSubgroupWithoutPriorityKeepsPropertiesLocal
     for (size_t split = 0; split <= sizeof(bytes); ++split) {
         SCOPED_TRACE(split);
         CapturingMediaCallback callback;
-        MoqMediaStream stream(1, 0x35, &callback, "[test]");
+        MoqMediaStream stream(kCodec, 1, 0x35, &callback, "[test]");
         ASSERT_EQ(stream.process(bytes, split, false), ErrorCode::NO_ERROR);
         ASSERT_EQ(stream.process(bytes + split, sizeof(bytes) - split, true), ErrorCode::NO_ERROR);
         ASSERT_EQ(callback.subgroupBegins.size(), 1u);
@@ -126,16 +127,16 @@ TEST(MediaObjectCodecTest, FirstObjectSubgroupIdIsResolvedBeforeCallbacks)
     object.payloadLength = 1;
 
     std::array<uint8_t, 64> encoded{};
-    int length = moq::encodeSubgroupHeader(encoded.data(), encoded.size(), subgroup);
+    int length = kCodec.encodeSubgroupHeader(encoded.data(), encoded.size(), subgroup);
     ASSERT_GT(length, 0);
-    const int objectHeaderLength = moq::encodeObjectHeader(encoded.data() + length, encoded.size() - length, subgroup, object);
+    const int objectHeaderLength = kCodec.encodeObjectHeader(encoded.data() + length, encoded.size() - length, subgroup, object);
     ASSERT_GT(objectHeaderLength, 0);
     length += objectHeaderLength;
     encoded[length++] = 0xAB;
 
     CapturingMediaCallback callback;
     // Connection consumes the stream type before handing the rest to the media parser.
-    MoqMediaStream stream(1, subgroup.type, &callback, "[test]");
+    MoqMediaStream stream(kCodec, 1, subgroup.type, &callback, "[test]");
     ASSERT_EQ(encoded[0], subgroup.type);
     EXPECT_EQ(ErrorCode::NO_ERROR, stream.process(encoded.data() + 1, length - 1, 1));
 

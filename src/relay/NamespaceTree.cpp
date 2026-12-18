@@ -109,8 +109,20 @@ private:
 public:
     struct NamespacePublisher
     {
+        bool isActive() const
+        {
+            return session && session->isSetupOk() && session->hasConnection();
+        }
+
         Session* session = nullptr;
         uint64_t requestId = 0;
+    };
+
+    struct NamespaceSubscriber
+    {
+        Session* session;
+        uint64_t requestId;
+        bool discoveryOnly;
     };
 
     std::unordered_map<std::string, std::shared_ptr<BizTrack>> bizTracks_;
@@ -248,7 +260,7 @@ bool NamespaceTree::eraseTrackAndPrune(const NamespacePath& leafPath, std::strin
     return pruneEmptyPath(leafPath);
 }
 
-std::shared_ptr<Track> NamespaceTree::setTrackPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo)
+std::shared_ptr<Track> NamespaceTree::setTrackPublisher(const moq::Publish& publish, Session* pub, uint64_t seqTimestamp)
 {
     const FullTrackName& fullTrackName = publish.fullTrackName;
     std::shared_ptr<Track> track;
@@ -257,58 +269,32 @@ std::shared_ptr<Track> NamespaceTree::setTrackPublisher(const Publish& publish, 
         const NamespacePath& leafPath = fullTrackName.trackNamespace.segments;
         auto& node = ensureNodeUnlocked(leafPath);
         track = node.getOrCreateTrack(fullTrackName);
-        if (!track->setPublisher(publish, pub, publisherExtInfo)) {
+        // Two consecutive publications can arrive in the same millisecond.
+        if (!seqTimestamp)
+            seqTimestamp = std::max(lastSeqTimestamp_ + 1, static_cast<uint64_t>(relay::currentTimeMillis()));
+        if (!track->setPublisher(publish, pub, seqTimestamp))
             return nullptr;
-        }
+        lastSeqTimestamp_ = std::max(lastSeqTimestamp_, seqTimestamp);
 
-        publishNewTrack(track, publish);
+        publishNewTrack(track);
     }
     MOQ_LOG_INFO("[Namespace][set_track_publisher] ftn:{}", fullTrackName.describe());
     return track;
 }
 
-size_t NamespaceTree::removePublishers(const FullTrackName& fullTrackName, const PublisherFilter& filter, const PublisherRemoveEvent& event)
+void NamespaceTree::removeTrackPublisher(const FullTrackName& name, Session* session, const PublishDone& done)
 {
-    if (filter.empty()) {
-        MOQ_LOG_WARN("[Namespace][remove_publishers] reject empty filter, ftn:{}", fullTrackName.describe());
-        return 0;
-    }
-
-    std::lock_guard<std::shared_mutex> lk(mu_);
-    auto* node = findNodeUnlocked(fullTrackName.trackNamespace.segments);
-    if (!node) {
-        return 0;
-    }
-
-    if (fullTrackName.trackName.empty()) {
-        return 0;
-    }
-    auto track = node->getTrack(fullTrackName.trackName);
-    if (!track || !filter.matches(track->publisher())) {
-        return 0;
-    }
-
-    Session* publisherSession = track->publisher().session;
-    const uint64_t requestId = track->publisher().requestId;
-    PublisherRemoveEvent resolvedEvent = event;
-    if (resolvedEvent.publishDone) {
-        resolvedEvent.publishDone->requestId = requestId;
-    }
-    track->removePublisher(resolvedEvent);
-    if (event.clearSessionContext && publisherSession) {
-        publisherSession->pubTracks().erase(requestId);
-    }
-    if (track->empty()) {
-        node->eraseTrack(fullTrackName.trackName);
-    }
-    pruneEmptyPathUnlocked(fullTrackName.trackNamespace.segments);
-    return 1;
+    auto track = findTrack(name);
+    if (!track || !session || track->publisher().session != session || track->publisher().requestId != done.requestId)
+        return;
+    track->removePublisher(done);
+    pruneTrackIfEmpty(name, track);
 }
 
-Session* NamespaceTree::findTrackPublisher(const FullTrackName& fullTrackName, const PublisherFilter& filter)
+Session* NamespaceTree::findTrackPublisher(const FullTrackName& name) const
 {
-    auto track = findTrack(fullTrackName);
-    return track && filter.matches(track->publisher()) ? track->publisher().session : nullptr;
+    auto track = findTrack(name);
+    return track ? track->publisher().session : nullptr;
 }
 
 RequestErrorCode NamespaceTree::addNamespacePublisher(const PublishNamespace& publishNamespace, Session* publisher)
@@ -328,7 +314,7 @@ RequestErrorCode NamespaceTree::addNamespacePublisher(const PublishNamespace& pu
         }
         MOQ_LOG_WARN(
             "[Namespace][add_namespace_publisher] session already published namespace, ns:{} existingRequestId:{} incomingRequestId:{} session:{}",
-            publishNamespace.trackNamespace.describe(), current->requestId, publishNamespace.requestId, publisher->logPrefix_);
+            publishNamespace.trackNamespace.describe(), current->requestId, publishNamespace.requestId, publisher->logPrefix());
         return RequestErrorCode::UNINTERESTED;
     }
 
@@ -336,7 +322,7 @@ RequestErrorCode NamespaceTree::addNamespacePublisher(const PublishNamespace& pu
     if (publishers.size() == 1)
         notifyNamespaceUnlocked(publishNamespace.trackNamespace, false);
     MOQ_LOG_INFO("[Namespace][add_namespace_publisher] ns:{} requestId:{} session:{}", publishNamespace.trackNamespace.describe(),
-                 publishNamespace.requestId, publisher->logPrefix_);
+                 publishNamespace.requestId, publisher->logPrefix());
     return RequestErrorCode::NO_ERROR;
 }
 
@@ -366,16 +352,27 @@ bool NamespaceTree::removeNamespacePublisher(const TrackNamespace& trackNamespac
         notifyNamespaceUnlocked(trackNamespace, true);
     pruneEmptyPathUnlocked(trackNamespace.segments);
     MOQ_LOG_INFO("[Namespace][remove_namespace_publisher] ns:{} requestId:{} session:{}", trackNamespace.describe(), requestId,
-                 publisher->logPrefix_);
+                 publisher->logPrefix());
     return true;
 }
 
 Session* NamespaceTree::findNamespacePublisher(const TrackNamespace& trackNamespace) const
 {
-    auto publishers = findNamespacePublishers(trackNamespace);
-    // Exact matches take precedence. Otherwise findNamespacePublishers()
-    // collects candidates from the root toward the requested namespace.
-    return publishers.empty() ? nullptr : publishers.back();
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    const Node* current = root_.get();
+    Session* publisher = nullptr;
+    for (const auto& segment : trackNamespace.segments) {
+        current = current->getChild(segment);
+        if (!current)
+            break;
+
+        // Keep the last active publisher at the deepest matching prefix.
+        for (const auto& entry : current->namespacePublishers_) {
+            if (entry.isActive())
+                publisher = entry.session;
+        }
+    }
+    return publisher;
 }
 
 std::vector<Session*> NamespaceTree::findNamespacePublishers(const TrackNamespace& trackNamespace) const
@@ -385,10 +382,7 @@ std::vector<Session*> NamespaceTree::findNamespacePublishers(const TrackNamespac
     std::vector<Session*> publishers;
     const auto appendPublishers = [&publishers](const Node* node) {
         for (const auto& entry : node->namespacePublishers_) {
-            if (!entry.session || !entry.session->isSetupOk() || !entry.session->hasConnection()) {
-                continue;
-            }
-            if (std::find(publishers.begin(), publishers.end(), entry.session) == publishers.end()) {
+            if (entry.isActive() && std::find(publishers.begin(), publishers.end(), entry.session) == publishers.end()) {
                 publishers.push_back(entry.session);
             }
         }
@@ -409,7 +403,7 @@ std::vector<Session*> NamespaceTree::findNamespacePublishers(const TrackNamespac
     return publishers;
 }
 
-bool NamespaceTree::addTrackSubscriber(const Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo)
+bool NamespaceTree::addTrackSubscriber(const moq::Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo)
 {
     const NamespacePath& leafPath = subscribe.fullTrackName.trackNamespace.segments;
     std::shared_ptr<Track> track;
@@ -447,120 +441,54 @@ bool NamespaceTree::updateTrackSubscriber(const FullTrackName& fullTrackName,
     return updated;
 }
 
-size_t NamespaceTree::removeSubscribers(const FullTrackName& fullTrackName, const SubscriberFilter& filter, const SubscriberRemoveEvent& event)
+void NamespaceTree::removeTrackSubscriber(const FullTrackName& name, Session* session, uint64_t requestId)
 {
-    if (filter.empty()) {
-        MOQ_LOG_WARN("[Namespace][remove_subscribers] reject empty filter, ftn:{}", fullTrackName.describe());
-        return 0;
-    }
-
-    std::lock_guard<std::shared_mutex> lk(mu_);
-    auto* node = findNodeUnlocked(fullTrackName.trackNamespace.segments);
-    if (!node) {
-        return 0;
-    }
-
-    size_t removedCount = 0;
-    if (fullTrackName.trackName.empty()) {
-        auto& subscribers = node->namespaceSubscribers_;
-        std::vector<NamespaceSubscriber> removedNamespaceSubscribers;
-        for (auto it = subscribers.begin(); it != subscribers.end();) {
-            if (!filter.matches(*it)) {
-                ++it;
-                continue;
-            }
-            removedNamespaceSubscribers.push_back(*it);
-            it = subscribers.erase(it);
-            ++removedCount;
-        }
-
-        for (const auto& subscriber : removedNamespaceSubscribers) {
-            if (event.shouldClearSessionContext() && subscriber.session) {
-                subscriber.session->subNamespaces().erase(subscriber.requestId);
-            }
-        }
-    }
-    else {
-        auto track = node->getTrack(fullTrackName.trackName);
-        if (!track) {
-            return 0;
-        }
-        removedCount = track->removeSubscribers(filter, event);
-        if (removedCount > 0 && track->empty()) {
-            node->eraseTrack(fullTrackName.trackName);
-        }
-    }
-
-    if (removedCount > 0) {
-        pruneEmptyPathUnlocked(fullTrackName.trackNamespace.segments);
-    }
-    return removedCount;
+    auto track = findTrack(name);
+    if (track && track->removeSubscriber(session, requestId))
+        pruneTrackIfEmpty(name, track);
 }
 
-void NamespaceTree::rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error)
+void NamespaceTree::rejectPendingSubscribers(const FullTrackName& name, RequestErrorCode error)
 {
-    std::lock_guard<std::shared_mutex> lk(mu_);
-    const auto& path = fullTrackName.trackNamespace.segments;
-    auto* node = findNodeUnlocked(path);
-    if (!node)
-        return;
-    if (auto track = node->getTrack(fullTrackName.trackName)) {
+    if (auto track = findTrack(name)) {
         track->rejectPendingSubscribers(error);
-        if (track->empty()) {
-            node->eraseTrack(fullTrackName.trackName);
-            pruneEmptyPathUnlocked(path);
-        }
+        pruneTrackIfEmpty(name, track);
     }
 }
 
-bool NamespaceTree::isNamespaceSubscriber(const FullTrackName& fullTrackName, Session* sub) const
-{
-    std::shared_lock<std::shared_mutex> lk(mu_);
-    const NamespacePath& leafPath = fullTrackName.trackNamespace.segments;
-    auto* node = findNodeUnlocked(leafPath);
-    if (!node || !sub) {
-        return false;
-    }
-
-    auto track = node->getTrack(fullTrackName.trackName);
-    if (!track) {
-        return false;
-    }
-
-    for (const auto& subscriber : track->subscribers()) {
-        if (subscriber.session == sub) {
-            return subscriber.viaNamespace;
-        }
-    }
-    return false;
-}
-
-bool NamespaceTree::addNamespaceSubscriber(const SubscribeNamespace& subscribeNamespace, Session* sub, const SubscribeExtInfo& subscribeExtInfo)
+void NamespaceTree::addNamespaceSubscriber(const SubscribeNamespace& request, Session* session)
 {
     std::lock_guard<std::shared_mutex> lk(mu_);
-    auto& node = ensureNodeUnlocked(subscribeNamespace.trackNamespacePrefix.segments);
-    for (auto& subscriber : node.namespaceSubscribers_) {
-        if (subscriber.session == sub && subscriber.requestId == subscribeNamespace.requestId) {
-            return true;
-        }
+    auto& subscribers = ensureNodeUnlocked(request.trackNamespacePrefix.segments).namespaceSubscribers_;
+    for (const auto& sub : subscribers) {
+        if (sub.session == session && sub.requestId == request.requestId)
+            return;
     }
-    NamespaceSubscriber subscriber;
-    subscriber.session = sub;
-    subscriber.requestId = subscribeNamespace.requestId;
-    subscriber.subscribeOkSent = true;
-    subscriber.seqTimestamp = subscribeExtInfo.seqTimestamp;
-    subscriber.discoveryOnly = subscribeNamespace.discoveryOnly;
-    subscriber.forward = subscribeNamespace.forward;
-    node.namespaceSubscribers_.push_back(subscriber);
+    subscribers.push_back({session, request.requestId, request.discoveryOnly});
+}
+
+bool NamespaceTree::removeNamespaceSubscriber(const TrackNamespace& prefix, Session* session, uint64_t requestId)
+{
+    std::lock_guard<std::shared_mutex> lk(mu_);
+    auto* node = findNodeUnlocked(prefix.segments);
+    if (!node)
+        return false;
+    auto& subscribers = node->namespaceSubscribers_;
+    auto it = std::find_if(subscribers.begin(), subscribers.end(),
+                           [session, requestId](const auto& sub) { return sub.session == session && sub.requestId == requestId; });
+    if (it == subscribers.end())
+        return false;
+    subscribers.erase(it);
+    pruneEmptyPathUnlocked(prefix.segments);
     return true;
 }
 
-std::shared_ptr<Track> NamespaceTree::addTrackFetcher(const Fetch& fetch, Session* session, Session* publisher)
+std::shared_ptr<Track> NamespaceTree::addTrackFetcher(const moq::Fetch& fetch, Session* session, Session* publisher, moq::Filters filters)
 {
-    const FullTrackName& fullTrackName = fetch.range.fullTrackName;
+    const FullTrackName& fullTrackName = fetch.fullTrackName;
 
     auto track = ensureTrack(fullTrackName);
-    if (!track->addFetcher(session, fetch)) {
+    if (!track->addFetcher(session, fetch, std::move(filters))) {
         pruneTrackIfEmpty(fullTrackName, track);
         return nullptr;
     }
@@ -570,14 +498,15 @@ std::shared_ptr<Track> NamespaceTree::addTrackFetcher(const Fetch& fetch, Sessio
     return track;
 }
 
-bool NamespaceTree::notifyFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk)
+bool NamespaceTree::notifyFetchOk(Session* session, const moq::Fetch& fetch, const moq::FetchOk& fetchOk)
 {
+    const auto& fullTrackName = fetch.fullTrackName;
     auto track = findTrack(fullTrackName);
     if (!track) {
         return false;
     }
 
-    const bool notified = track->notifyFetchOk(session, fetchOk);
+    const bool notified = track->notifyFetchOk(session, fetch.requestId, fetchOk);
     pruneTrackIfEmpty(fullTrackName, track);
     return notified;
 }
@@ -594,7 +523,7 @@ size_t NamespaceTree::removeFetchers(const FullTrackName& fullTrackName, const F
     return removed;
 }
 
-void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, bool forward)
+void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, uint64_t requestId)
 {
     std::lock_guard<std::shared_mutex> lk(mu_);
     Node* node = findNodeUnlocked(trackNamespace.segments);
@@ -606,28 +535,7 @@ void NamespaceTree::publishExistingTracks(const TrackNamespace& trackNamespace, 
             if (!track->publisher().session || track->publisher().session == session) {
                 continue;
             }
-            FullTrackName fullTrackName;
-            fullTrackName.trackNamespace = track->trackNamespace_;
-            fullTrackName.trackName = track->trackName_;
-            auto subscriberIt = std::find_if(track->subscribers().begin(), track->subscribers().end(),
-                                             [session](const TrackSubscriber& subscriber) { return subscriber.session == session; });
-            if (subscriberIt != track->subscribers().end()) {
-                MOQ_LOG_INFO("[Namespace][publish_existing_tracks_to_subscriber] skip existing subscriber, ftn:{}, session:{}",
-                             fullTrackName.describe(), session->logPrefix_);
-                continue;
-            }
-            Publish publish;
-            publish.fullTrackName = fullTrackName;
-            publish.trackAlias = track->sourceAlias_;  // sendPublish assigns the downstream alias.
-            publish.groupOrder = GroupOrder::OldestFirst;
-            publish.forward = forward;
-            publish.properties = track->publisher().properties;
-            publish.largest = track->publisher().largest;
-            RelayParameters publishParams;
-            if (track->getPublishParamsCache(publishParams)) {
-                publish.params = publishParams;
-            }
-            session->sendPublish(publish);
+            session->sendPublish(requestId, track->makePublish(), track->publisher().seqTimestamp);
         }
         for (auto& [childName, child] : cur->children()) {
             visit(child.get());
@@ -655,28 +563,16 @@ void NamespaceTree::sendExistingNamespaces(const TrackNamespace& prefix, Session
     visit(node);
 }
 
-void NamespaceTree::publishNewTrack(const std::shared_ptr<Track>& track, const Publish& sourcePublish)
+void NamespaceTree::publishNewTrack(const std::shared_ptr<Track>& track)
 {
     Node* cur = root_.get();
-    const auto& path = sourcePublish.fullTrackName.trackNamespace.segments;
+    const auto& path = track->trackNamespace_.segments;
     for (size_t depth = 0; cur; ++depth) {
-        for (auto& subscriber : cur->namespaceSubscribers_) {
-            if (subscriber.discoveryOnly || !subscriber.session || subscriber.session == track->publisher().session ||
-                subscriber.subscribeErrorSent || !subscriber.subscribeOkSent) {
+        for (const auto& subscriber : cur->namespaceSubscribers_) {
+            if (subscriber.discoveryOnly || subscriber.session == track->publisher().session) {
                 continue;
             }
-            Publish publish;
-            publish.fullTrackName = sourcePublish.fullTrackName;
-            publish.trackAlias = track->sourceAlias_;
-            publish.groupOrder = GroupOrder::OldestFirst;
-            publish.forward = subscriber.forward;
-            publish.properties = track->publisher().properties;
-            publish.largest = track->publisher().largest;
-            RelayParameters publishParams;
-            if (track->getPublishParamsCache(publishParams)) {
-                publish.params = publishParams;
-            }
-            subscriber.session->sendPublish(publish);
+            subscriber.session->sendPublish(subscriber.requestId, track->makePublish(), track->publisher().seqTimestamp);
         }
         if (depth == path.size())
             break;

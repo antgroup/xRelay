@@ -26,7 +26,6 @@ public:
     virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) {}
     virtual void onFetchStreamBegin(uint64_t requestId, uint64_t streamId) {}
     virtual void onFetchObjectHeader(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) {}
-    virtual void onFetchObjectStatus(uint64_t requestId, uint64_t streamId, const FetchObjectHeader& header) {}
     virtual void onFetchObjectPayload(uint64_t requestId,
                                       uint64_t streamId,
                                       const FetchObjectHeader& objectHeader,

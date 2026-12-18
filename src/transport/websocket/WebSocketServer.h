@@ -35,7 +35,7 @@ public:
                 StreamId streamId = 0,
                 size_t extraBytes = 0);
 
-    StreamId openStream(uint64_t id, MCStreamType type);
+    StreamId openStream(uint64_t id, MCStreamType type, std::optional<moq::Type> requestType);
     void closeConnection(uint64_t id, uint16_t code = 1000);
     void resetStream(uint64_t id, StreamId streamId, uint64_t reason);
     void setSessionReady(uint64_t id);

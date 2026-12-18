@@ -24,28 +24,28 @@ public:
     bool eraseTrack(const NamespacePath& leafPath, std::string_view trackId);
     bool eraseTrackAndPrune(const NamespacePath& leafPath, std::string_view trackId);
 
-    std::shared_ptr<Track> setTrackPublisher(const Publish& publish, Session* pub, const PublisherExtInfo& publisherExtInfo);
-    size_t removePublishers(const FullTrackName& fullTrackName, const PublisherFilter& filter, const PublisherRemoveEvent& event);
-    Session* findTrackPublisher(const FullTrackName& fullTrackName, const PublisherFilter& filter = {});
+    std::shared_ptr<Track> setTrackPublisher(const moq::Publish& publish, Session* pub, uint64_t seqTimestamp = 0);
+    void removeTrackPublisher(const FullTrackName& name, Session* session, const PublishDone& done);
+    Session* findTrackPublisher(const FullTrackName& name) const;
     RequestErrorCode addNamespacePublisher(const PublishNamespace& publishNamespace, Session* publisher);
     bool removeNamespacePublisher(const TrackNamespace& trackNamespace, Session* publisher, uint64_t requestId);
     Session* findNamespacePublisher(const TrackNamespace& trackNamespace) const;
     std::vector<Session*> findNamespacePublishers(const TrackNamespace& trackNamespace) const;
 
-    bool addTrackSubscriber(const Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo);
+    bool addTrackSubscriber(const moq::Subscribe& subscribe, Session* sub, const SubscribeExtInfo& subscribeExtInfo);
     bool updateTrackSubscriber(const FullTrackName& fullTrackName, Session* sub, uint64_t requestId, const SubscribeUpdate& subscribeUpdate);
-    size_t removeSubscribers(const FullTrackName& fullTrackName, const SubscriberFilter& filter, const SubscriberRemoveEvent& event);
+    void removeTrackSubscriber(const FullTrackName& name, Session* session, uint64_t requestId);
     void rejectPendingSubscribers(const FullTrackName& fullTrackName, RequestErrorCode error);
-    bool isNamespaceSubscriber(const FullTrackName& fullTrackName, Session* sub) const;
-    bool addNamespaceSubscriber(const SubscribeNamespace& subscribeNamespace, Session* sub, const SubscribeExtInfo& subscribeExtInfo);
+    void addNamespaceSubscriber(const SubscribeNamespace& request, Session* session);
+    bool removeNamespaceSubscriber(const TrackNamespace& prefix, Session* session, uint64_t requestId);
 
-    std::shared_ptr<Track> addTrackFetcher(const Fetch& fetch, Session* session, Session* publisher);
-    bool notifyFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk);
+    std::shared_ptr<Track> addTrackFetcher(const moq::Fetch& fetch, Session* session, Session* publisher, moq::Filters filters);
+    bool notifyFetchOk(Session* session, const moq::Fetch& fetch, const moq::FetchOk& fetchOk);
     size_t removeFetchers(const FullTrackName& fullTrackName, const FetcherFilter& filter, const FetcherRemoveEvent& event);
 
-    void publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, bool forward = true);
+    void publishExistingTracks(const TrackNamespace& trackNamespace, Session* session, uint64_t requestId);
     void sendExistingNamespaces(const TrackNamespace& prefix, Session* session, uint64_t requestId);
-    void publishNewTrack(const std::shared_ptr<Track>& track, const Publish& publish);
+    void publishNewTrack(const std::shared_ptr<Track>& track);
 
     std::shared_ptr<BizTrack> addBizEndpoint(const FullTrackName& name, Session& session, StreamId streamId);
     void removeBizEndpoint(const FullTrackName& name, Session& session, StreamId streamId);
@@ -58,5 +58,6 @@ private:
     void notifyNamespaceUnlocked(const TrackNamespace& name, bool done);
 
     std::unique_ptr<Node> root_;
+    uint64_t lastSeqTimestamp_ = 0;
     mutable std::shared_mutex mu_;
 };

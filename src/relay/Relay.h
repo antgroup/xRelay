@@ -39,7 +39,7 @@ public:
     void disconnectAllSessions();
 
     // implementation of TransportObserver
-    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type) override;
+    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connId, ConnectionType type, moq::Version version) override;
     virtual void onConnectionDestroy(uint64_t connId) override;
     virtual void onError(const std::string& error, uint64_t connId) override;
     size_t moqStreamLimit() const override
@@ -53,27 +53,26 @@ public:
     virtual void onPublishNamespaceDone(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) override;
     virtual RequestErrorCode onSubscribeNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) override;
     virtual void syncNamespace(Session* session, const SubscribeNamespace& subscribeNamespace) override;
-    virtual RequestErrorCode
-    onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, std::optional<uint64_t> requestId = std::nullopt) override;
+    virtual void onUnsubscribeNamespace(Session* session, const TrackNamespace& trackNamespace, uint64_t requestId) override;
 
-    virtual std::shared_ptr<Track> onPublish(Session* session, const Publish& publish) override;
-    virtual void onPublishOk(Session* session, const Publish& publish, const PublishOk& publishOk) override;
+    virtual std::shared_ptr<Track> onPublish(Session* session, const moq::Publish& publish, uint64_t seqTimestamp) override;
+    virtual void onPublishOk(Session* session, const moq::Publish& publish, const SubscribeExtInfo& info) override;
     void onPublishDraining(Session* session, const FullTrackName& name, const PublishDone& done) override;
     virtual RequestErrorCode onPublishDone(Session* session, const FullTrackName& fullTrackName, const PublishDone& publishDone) override;
 
-    virtual RequestErrorCode onSubscribe(Session* session, const Subscribe& subscribe) override;
+    virtual RequestErrorCode onSubscribe(Session* session, const moq::Subscribe& subscribe, const SubscribeExtInfo& info) override;
     virtual std::shared_ptr<Track>
-    onSubscribeOk(Session* session, const SubscribeOk& ok, const Subscribe& subscribe, std::optional<uint64_t> replacedRequestId) override;
+    onSubscribeOk(Session* session, const moq::SubscribeOk& ok, const moq::Subscribe& subscribe, std::optional<uint64_t> replacedRequestId) override;
     void onSubscribeError(Session* session, const FullTrackName& fullTrackName, RequestErrorCode error) override;
     void onPublisherLocation(Session*, const FullTrackName&, uint64_t, AbsoluteLocation) override;
     virtual void onSubscribeUpdate(Session* session, const FullTrackName& fullTrackName, const SubscribeUpdate& subscribeUpdate) override;
     virtual RequestErrorCode onUnsubscribe(Session* session, const FullTrackName& fullTrackName, uint64_t requestId) override;
     virtual std::optional<moq::RequestOk> trackStatus(const FullTrackName& name) override;
 
-    virtual void onFetch(Session* session, const Fetch& fetch) override;
+    virtual void onFetch(Session* session, const moq::Fetch& fetch, moq::Filters filters) override;
     void onTrackEmpty(const std::shared_ptr<Track>& track) override;
     bool onFetchPriority(Session* session, const FullTrackName& name, uint64_t id, uint8_t priority) override;
-    virtual void onFetchOk(Session* session, const FullTrackName& fullTrackName, const FetchOk& fetchOk) override;
+    virtual void onFetchOk(Session* session, const moq::Fetch& fetch, const moq::FetchOk& fetchOk) override;
     virtual void onFetchError(Session* session, const FullTrackName& fullTrackName, const RequestError& error) override;
     virtual void onFetchCancel(Session* session, const FullTrackName& fullTrackName, const FetchCancel& fetchCancel) override;
 

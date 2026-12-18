@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace {
+constexpr moq::Codec kCodec{moq::Version::Draft22};
 using namespace std::chrono_literals;
 
 uint16_t availableLoopbackUdpPort()
@@ -124,8 +125,9 @@ public:
     };
     std::map<uint64_t, std::shared_ptr<Receiver>> receivers;
 
-    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
+    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType, moq::Version version) override
     {
+        EXPECT_EQ(moq::Version::Draft22, version);
         std::lock_guard<std::mutex> lock(mutex);
         applicationThread = std::this_thread::get_id();
         closed.erase(id);
@@ -274,8 +276,9 @@ public:
     Transport* service = nullptr;
     std::promise<uint64_t> connected;
 
-    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType type) override
+    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType type, moq::Version version) override
     {
+        EXPECT_EQ(moq::Version::Draft22, version);
         EXPECT_EQ(type, ConnectionType::Quic);
         connected.set_value(id);
         return weak_from_this();
@@ -326,6 +329,25 @@ struct QuicLoopback
     }
 };
 
+TEST(TransportQueueTest, MoqListenerRejectsUnrecognizedAlpn)
+{
+    Logger::instance().init(spdlog::level::off, "_native_test", "/tmp");
+    Certificate certificate;
+    ASSERT_TRUE(certificate.generate(1));
+    Relay relay{RelayConfig("")};
+    TransportConfig config;
+    config.listenPort = availableLoopbackUdpPort();
+    ASSERT_NE(config.listenPort, 0);
+    config.quicThreads = 1;
+    config.certFile = certificate.certPath;
+    config.certKeyFile = certificate.keyPath;
+    config.obs = &relay;
+    config.quicProName = "moqt-unsupported";
+    std::unique_ptr<Transport> server(Transport::create(config));
+    ASSERT_NE(server, nullptr);
+    EXPECT_FALSE(server->start());
+}
+
 TEST(TransportQueueTest, NativeSetupAndIndependentRequestsOverQuic)
 {
     class Server final : public Relay {
@@ -358,7 +380,7 @@ TEST(TransportQueueTest, NativeSetupAndIndependentRequestsOverQuic)
         }
         void onStreamData(uint64_t, StreamId id, const uint8_t* bytes, size_t size, bool fin, bool) override
         {
-            auto result = decoders[id].process(bytes, size, fin, [&](moq::Message&& frame, size_t) {
+            auto result = decoders.try_emplace(id, kCodec).first->second.process(bytes, size, fin, [&](moq::Message&& frame, size_t) {
                 if (id == control) {
                     EXPECT_EQ(frame.type, moq::Type::SETUP);
                     setup.set_value();
@@ -593,7 +615,7 @@ TEST_F(NativeQuicTest, NativePublishSubscribeAndForwardOverQuic)
         auto processed = std::make_shared<std::promise<bool>>();
         ASSERT_TRUE(server->runInReactor([relay = relay, processed] {
             const auto status = relay->trackStatus({TrackNamespace({"a"}), "v"});
-            processed->set_value(status && !status->parameters.empty());
+            processed->set_value(status && status->largest);
         }));
         auto result = processed->get_future();
         ASSERT_EQ(result.wait_until(deadline), std::future_status::ready);
@@ -623,7 +645,7 @@ TEST_F(NativeQuicTest, NativePublishSubscribeAndForwardOverQuic)
         ASSERT_GT(replies.size(), 11u);
         moq::Message done;
         size_t consumed = 0;
-        ASSERT_EQ(moq::decodeMessage(replies.data() + 11, replies.size() - 11, done, consumed), ErrorCode::NO_ERROR);
+        ASSERT_EQ(kCodec.decodeMessage(replies.data() + 11, replies.size() - 11, done, consumed), ErrorCode::NO_ERROR);
         ASSERT_EQ(done.type, moq::Type::PUBLISH_DONE);
         EXPECT_EQ(std::get<moq::PublishDone>(done.body).streamCount, 1u);
         EXPECT_EQ(consumed, replies.size() - 11);
@@ -653,8 +675,10 @@ TEST_F(NativeQuicTest, NativeNamespaceRoutingAndFetchOverQuic)
     const auto source = pub->receiveRequest({0x16, 0, 15, 3, 2, 1, 'a', 1, 'b', 1, 'v', 1, 0x21, 4, 7, 0, 1, 2});
     ASSERT_NE(source, 0u);
     const auto data = pub->endpoint->openStream(pub->conn, MCUniStream);
-    pub->send(data, {5, 3, 0x1c, 7});
-    pub->send(data, {0, 128, 1, 'x', 0, 1, 'y'}, true);
+    // Send an explicit subgroup zero and repeat the priority. The relay encodes
+    // the same objects with the downstream request ID and compact headers.
+    pub->send(data, {5, 3, 0x1f, 7});
+    pub->send(data, {0, 0, 128, 1, 'x', 0x10, 128, 1, 'y'}, true);
     const Bytes expected{5, 8, 0x1c, 7, 0, 128, 1, 'x', 0, 1, 'y'};
     ASSERT_TRUE(sub->wait(
         [&] { return std::any_of(sub->finished.begin(), sub->finished.end(), [&](StreamId id) { return sub->received[id] == expected; }); }));
@@ -743,8 +767,9 @@ TEST(TransportQueueTest, ExpiredConnectionObserverSkipsQueuedDataButStillReports
                 secondRead.set_value();
             return 0;
         }
-        std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType) override
+        std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t id, ConnectionType, moq::Version version) override
         {
+            EXPECT_EQ(moq::Version::Draft22, version);
             connected.set_value(id);
             return receiver;
         }

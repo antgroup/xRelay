@@ -197,7 +197,8 @@ protected:
             callbacks.datagram = [&](const uint8_t* data, size_t size) { datagrams.emplace_back(reinterpret_cast<const char*>(data), size); };
             callbacks.close = [&](uint16_t code, const char*) { closeCode = code; };
             callbacks.discardPending = [&](uint64_t id) { discarded.push_back(id); };
-            connection = std::make_shared<WebSocketConnection>(42, reactor.get(), std::move(callbacks), maxStreams, maxPending);
+            connection =
+                std::make_shared<WebSocketConnection>(42, moq::Version::Draft22, reactor.get(), std::move(callbacks), maxStreams, maxPending);
             created.clear();
             closed.clear();
             received.clear();

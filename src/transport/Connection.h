@@ -102,7 +102,6 @@ public:
 
     virtual void onFetchStreamBegin(MediaStreamContext stream, uint64_t request) {}
     virtual void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) {}
-    virtual void onFetchObjectStatus(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) {}
     virtual void onFetchObjectPayload(MediaStreamContext stream,
                                       uint64_t request,
                                       const FetchObjectHeader& object,
@@ -137,7 +136,11 @@ public:
  */
 class Connection : private MediaCallback {
 public:
-    explicit Connection(uint64_t connId);
+    Connection(uint64_t connId, moq::Version version);
+    moq::Version version() const
+    {
+        return codec_.version();
+    }
     virtual ~Connection();
     virtual void close() = 0;
     virtual void closeWithError(uint16_t)
@@ -168,7 +171,7 @@ public:
      * Return StreamId synchronously; report successful activation through onStreamCreate.
      */
     StreamId openStream(const MCStreamType stype);
-    bool openStreamWithId(StreamId streamId, MCStreamType type);
+    bool openStreamWithId(StreamId streamId, MCStreamType type, std::optional<moq::Type> requestType = std::nullopt);
     /**
      * @brief Close a stream by its application stream ID.
      *
@@ -240,7 +243,7 @@ public:
     ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin);
     ssize_t relayEndOfStream(const SubgroupHeader& subgroup);
 
-    ssize_t relayFetchStreamBegin(uint64_t requestId);
+    ssize_t relayFetchStreamBegin(uint64_t requestId, GroupOrder order);
     ssize_t relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object);
     ssize_t relayFetchObjectPayload(uint64_t requestId, const uint8_t* data, size_t size, bool fin);
     ssize_t relayFetchStreamEnd(uint64_t requestId);
@@ -347,7 +350,6 @@ private:
     void onEndOfStream(const SubgroupHeader& subgroup) override;
     void onFetchStreamBegin(uint64_t request, uint64_t streamId) override;
     void onFetchObjectHeader(uint64_t request, uint64_t streamId, const FetchObjectHeader& object) override;
-    void onFetchObjectStatus(uint64_t request, uint64_t streamId, const FetchObjectHeader& object) override;
     void onFetchObjectPayload(uint64_t request,
                               uint64_t streamId,
                               const FetchObjectHeader& object,
@@ -367,6 +369,7 @@ private:
     void setObserverOnReactor(StreamId streamId, QuicStreamObserver* observer);
 
     uint64_t id_;
+    moq::Codec codec_;
     void* userData_ = nullptr;
     Reactor* reactor_ = nullptr;
 
@@ -381,7 +384,13 @@ private:
     std::set<StreamId> waitingSubgroups_;
     std::unordered_map<uint64_t, uint64_t> inboundAliases_;
 
-    std::map<uint64_t, StreamId> fetchSendStreams_;  // stream ID 0 records an accepted payload FIN
+    struct FetchSendStream
+    {
+        StreamId id;  // 0 records an accepted payload FIN until the stream-end event.
+        GroupOrder order;
+        moq::FetchHistory previous;
+    };
+    std::map<uint64_t, FetchSendStream> fetchSendStreams_;
     std::map<SubgroupKey, StreamId> subgroups_;
     std::map<uint64_t, uint64_t> subgroupCounts_;
 

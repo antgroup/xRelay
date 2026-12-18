@@ -211,6 +211,10 @@ public:
     {
         if (!stopping_)
             return true;
+        // Raw byte observers may register their own ALPN. Only accept the MoQT
+        // identifier when the transport is responsible for decoding frames.
+        if (config_.listenPort > 0 && moqStreamLimit() && config_.quicProName != kMoqProtocol.alpn)
+            return false;
         stopping_ = false;
         if (!TaskQueue::create(Reactor::QueueType::CondVar)) {
             stop();
@@ -409,10 +413,10 @@ public:
             closeConnection(id);
     }
 
-    StreamId openStream(uint64_t id, MCStreamType type) override
+    StreamId openStream(uint64_t id, MCStreamType type, std::optional<moq::Type> requestType) override
     {
         if (auto ws = webSocket(id))
-            return ws->openStream(id, type);
+            return ws->openStream(id, type, requestType);
         if (type != MCUniStream && type != MCBidiStream)
             return 0;
         std::lock_guard<std::mutex> lock(submitMutex_);
@@ -433,8 +437,8 @@ public:
             // keeps the connection live until the ID has been reserved.
             streamId = entry->conn->allocateStreamId();
         }
-        return owner->post([this, entry, id, streamId, type] {
-            if (auto* conn = entry->conn; conn && !entry->closed && !conn->openStreamWithId(streamId, type)) {
+        return owner->post([this, entry, id, streamId, type, requestType] {
+            if (auto* conn = entry->conn; conn && !entry->closed && !conn->openStreamWithId(streamId, type, requestType)) {
                 if (!emit(id, [id, streamId, type](ConnectionObserver& obs) { obs.onStreamOpenFailed(id, streamId, type); }))
                     conn->close();
             }
@@ -530,15 +534,16 @@ public:
     {
         updateInboundState(id, [request, enabled](Connection& conn) { conn.setFetchDescending(request, enabled); });
     }
-    ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId) override
+    ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId, GroupOrder order) override
     {
-        return writeFetch(id, requestId, nullptr, 0, [requestId](Connection& conn, const auto&) { return conn.relayFetchStreamBegin(requestId); });
+        return writeFetch(id, requestId, nullptr, 0,
+                          [requestId, order](Connection& conn, const auto&) { return conn.relayFetchStreamBegin(requestId, order); });
     }
     ssize_t relayFetchObjectHeader(uint64_t id, uint64_t requestId, const FetchObjectHeader& object) override
     {
         return writeFetch(
             id, requestId, nullptr, 0, [requestId, object](Connection& conn, const auto&) { return conn.relayFetchObjectHeader(requestId, object); },
-            propertyBytes(object.properties) + object.wireHeader.size());
+            propertyBytes(object.properties));
     }
     ssize_t relayFetchObjectPayload(uint64_t id, uint64_t requestId, const uint8_t* data, size_t size, bool fin) override
     {
@@ -737,13 +742,13 @@ public:
         conn->setObserver(owner);
         ConnectionType type = conn->transType() == QuicConnTypeWt ? ConnectionType::WebTransport : ConnectionType::Quic;
         conn->setIngressObserver(this);
-        onConnectionCreate(id, type);
+        onConnectionCreate(id, type, conn->version());
     }
-    void onConnectionCreate(uint64_t id, ConnectionType type)
+    void onConnectionCreate(uint64_t id, ConnectionType type, moq::Version version)
     {
-        auto announce = [this, id, type] {
+        auto announce = [this, id, type, version] {
             if (config_.obs)
-                connectionObservers_.emplace(id, config_.obs->onConnectionCreate(id, type));
+                connectionObservers_.emplace(id, config_.obs->onConnectionCreate(id, type, version));
         };
         if (type == ConnectionType::WebSocket) {
             auto ticket = reserveLifecycle();
@@ -914,12 +919,7 @@ public:
     void onFetchObjectHeader(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override
     {
         postIngress([=](ConnectionObserver& observer) { observer.onFetchObjectHeader(stream, request, object); },
-                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
-    }
-    void onFetchObjectStatus(MediaStreamContext stream, uint64_t request, const FetchObjectHeader& object) override
-    {
-        postIngress([=](ConnectionObserver& observer) { observer.onFetchObjectStatus(stream, request, object); },
-                    sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size());
+                    sizeof(object) + propertyBytes(object.properties));
     }
     void onFetchObjectPayload(MediaStreamContext stream,
                               uint64_t request,
@@ -936,7 +936,7 @@ public:
             [=, bytes = std::move(bytes)](ConnectionObserver& observer) {
                 observer.onFetchObjectPayload(stream, request, object, bytes.data(), bytes.size(), complete, fin);
             },
-            sizeof(object) + propertyBytes(object.properties) + object.wireHeader.size() + size);
+            sizeof(object) + propertyBytes(object.properties) + size);
     }
     void onFetchStreamEnd(MediaStreamContext stream, uint64_t request) override
     {
@@ -1086,7 +1086,7 @@ bool TransportImpl::startWebSocket()
     WebSocketServer::Observer observer;
     observer.onCreate = [this](Connection& conn) {
         conn.setIngressObserver(this);
-        onConnectionCreate(conn.getConnId(), ConnectionType::WebSocket);
+        onConnectionCreate(conn.getConnId(), ConnectionType::WebSocket, conn.version());
     };
     observer.onDestroy = [this](uint64_t id) { onConnectionDestroy(id); };
     observer.onStreamCreate = [this](Connection& conn, StreamId stream, MCStreamType type, CreateDir direction, WebSocketServer::Receipt receipt) {
