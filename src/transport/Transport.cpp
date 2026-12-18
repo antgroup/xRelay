@@ -110,8 +110,10 @@ public:
         } while (!pendingBytes->compare_exchange_weak(used, used + charge));
         std::unique_ptr<QueueTask> task(
             QueueTask::create([ticket = TaskCharge(pendingBytes, charge), operation = std::move(operation)]() mutable { operation(); }));
-        if (batch)
+        if (batch) {
+            task->lastInBatch = false;
             batch->push_back(task.get());
+        }
         else if (!reactor || reactor->pushQueue(task.get()) != 0)
             return false;
         task.release();
@@ -183,6 +185,7 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
     {
         if (fanoutTasks.empty())
             return;
+        static_cast<QueueTask*>(fanoutTasks.back())->lastInBatch = true;
         if (reactor->pushQueueBatch(fanoutTasks) != 0) {
             for (auto* task : fanoutTasks)
                 delete static_cast<QueueTask*>(task);
@@ -213,10 +216,11 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
     }
     bool onQueueData(void* data, void* context) override
     {
+        // Read the batch boundary before the task is destroyed. H3 writes need
+        // an engine turn even when the last command skips a closed connection.
+        const bool lastInBatch = !data || static_cast<QueueTask*>(data)->lastInBatch;
         const bool keep = TaskQueue::onQueueData(data, context);
-        // WT writes use raw H3 transport streams: xqc_stream_send intentionally
-        // leaves engine dispatch to its caller. Commands run outside packet receive.
-        if (server)
+        if (server && lastInBatch)
             server->loop();
         return keep;
     }
@@ -555,7 +559,7 @@ public:
             return -1;
         // Charge every subscriber for the full fragment even though the task only captures a reference.
         const auto admitted =
-            writeSubgroup(id, [subgroup, payload, fin](Connection& conn) { return conn.relayObjectPayload(subgroup, payload, fin); }, size);
+            writeSubgroup(id, [subgroup, payload = payload, fin](Connection& conn) { return conn.relayObjectPayload(subgroup, payload, fin); }, size);
         return admitted > 0 && size ? static_cast<ssize_t>(size) : admitted;
     }
     ssize_t relayEndOfStream(uint64_t id, const SubgroupHeader& subgroup) override
