@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <thread>
+#include <time.h>
 
 namespace {
 thread_local int interruptEventfd = -1;
@@ -79,6 +80,25 @@ TEST(ReactorTimerTest, DrainsOrphanedExpirationAndReusesTimer)
 
     ASSERT_TRUE(reactor.setTimerOnce(2000, &observer, &payload));
     EXPECT_EQ(completion.wait_for(3s), std::future_status::ready);
+}
+
+TEST(ReactorTimerTest, ExpiredAbsoluteDeadlineDoesNotRestartTheDelay)
+{
+    std::promise<uint64_t> fired;
+    auto completion = fired.get_future();
+    TimerObserver observer;
+    ReactorLinux reactor;
+    observer.once = [&](uint64_t delay, void*) { fired.set_value(delay); };
+
+    // Simulate resuming after the requested deadline with no other events to wake the loop.
+    constexpr uint64_t delayUs = 30000000;
+    timespec now{};
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &now), 0);
+    const uint64_t expiredDeadlineUs = now.tv_sec * 1000000ULL + now.tv_nsec / 1000;
+    ASSERT_TRUE(reactor.setTimerOnce(delayUs, &observer, nullptr, expiredDeadlineUs));
+    ASSERT_TRUE(reactor.start("expired-timer"));
+    ASSERT_EQ(completion.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(completion.get(), delayUs);
 }
 
 TEST(ReactorTimerTest, RearmsOneShotFromCallback)

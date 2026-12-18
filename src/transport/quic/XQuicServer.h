@@ -13,7 +13,6 @@
 #include "xquic/xquic.h"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -25,6 +24,7 @@
 #include <string_view>
 #include <sys/ioctl.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -204,6 +204,7 @@ public:
         // Transport joins the Reactor before destroying transport resources.
         if (reactor_) {
             reactor_->cancelTimerOnce(this);
+            nextWakeUs_ = 0;
         }
         if (engine_) {
             xqc_engine_destroy(engine_);
@@ -291,7 +292,16 @@ public:
 
     void onSetEventTimer(xqc_usec_t wakeAfter)
     {
-        reactor_->setTimerOnce(wakeAfter, this, this);
+        // Cache exactly the deadline armed in timerfd, even if preempted before settime.
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const uint64_t nowUs = now.tv_sec * 1000000ULL + (now.tv_nsec + 999) / 1000;
+        const uint64_t delayUs = std::max<xqc_usec_t>(Reactor::kMinWakeTimeUs, wakeAfter);
+        const uint64_t dueUs = nowUs + std::min(delayUs, UINT64_MAX - nowUs);
+        if (nextWakeUs_ && nextWakeUs_ <= dueUs)
+            return;
+        if (reactor_->setTimerOnce(delayUs, this, this, dueUs))
+            nextWakeUs_ = dueUs;
     }
     ////////implemtation of reactor obs
     bool onTimeout(int id)
@@ -321,6 +331,7 @@ public:
 
     bool onTimerOnce(uint64_t wakeTimeUs, void* userData)
     {
+        nextWakeUs_ = 0;
         if (!engine_)
             return true;
         xqc_engine_main_logic(engine_);
@@ -732,6 +743,7 @@ private:
     EVP_PKEY* parsedKey_ = nullptr;
     QuicServerConfig config_;
     xqc_engine_t* engine_ = nullptr;
+    uint64_t nextWakeUs_ = 0;
     std::atomic<bool> running_{false};
     int fd_ = 0;
     Address listenAddress_;

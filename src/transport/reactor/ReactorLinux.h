@@ -134,30 +134,21 @@ public:
      *
      * Do not call wake_(); timerfd expiration automatically triggers an epoll event.
      */
-    bool setTimerOnce(uint64_t wakeTimeUs, ReactorObserver* obs, void* userData) override
+    bool setTimerOnce(uint64_t wakeTimeUs, ReactorObserver* obs, void* userData, uint64_t deadlineUs = 0) override
     {
         if (!obs)
             return false;
         if (!ensureEpoll())
             return false;
 
-        // Enforce a minimum delay to avoid excessive CPU usage from very short timers.
-        // xquic may supply zero or very small delays, causing repeated immediate timerfd wakeups.
-        const uint64_t kMinWakeTimeUs = 1000;  // Minimum delay: 1ms.
-        if (wakeTimeUs < kMinWakeTimeUs) {
-            // Silently handle excessively short timers to avoid flooding the logs.
+        if (wakeTimeUs < kMinWakeTimeUs)
             wakeTimeUs = kMinWakeTimeUs;
-        }
 
+        // An absolute deadline may already have passed while waiting to arm the timer.
+        const uint64_t timerUs = deadlineUs ? deadlineUs : wakeTimeUs;
         itimerspec its{};
-        its.it_value.tv_sec = wakeTimeUs / 1000000ULL;
-        its.it_value.tv_nsec = (wakeTimeUs % 1000000ULL) * 1000ULL;  // us -> ns
-        // one-shot: it_interval = 0
-
-        // A zero timerfd it_value means cancel, so it cannot represent an immediate trigger.
-        if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
-            its.it_value.tv_nsec = 1;  // Minimum 1ns: trigger as soon as possible.
-        }
+        its.it_value.tv_sec = timerUs / 1000000ULL;
+        its.it_value.tv_nsec = (timerUs % 1000000ULL) * 1000ULL;
 
         // Dispatch takes the same lock before reading the timerfd or its registration.
         std::lock_guard<std::mutex> lk(timerMtx_);
@@ -181,7 +172,7 @@ public:
             tfd = it->second.tfd;
         }
 
-        if (timerfd_settime(tfd, 0, &its, nullptr) != 0) {
+        if (timerfd_settime(tfd, deadlineUs ? TFD_TIMER_ABSTIME : 0, &its, nullptr) != 0) {
             if (isNewTimer) {
                 epoll_ctl(epfd_, EPOLL_CTL_DEL, tfd, nullptr);
                 close(tfd);
