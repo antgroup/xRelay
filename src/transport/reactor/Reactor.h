@@ -216,6 +216,9 @@ public:
      */
     virtual int pushQueue(void* data) = 0;
 
+    // Append all items in order and notify once. Ownership transfers only on success.
+    virtual int pushQueueBatch(const std::vector<void*>& items) = 0;
+
     /**
      * @brief Start the Reactor.
      *

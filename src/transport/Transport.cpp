@@ -82,7 +82,7 @@ public:
         reactor.reset(Reactor::create());
         return reactor && reactor->enableQueue(this, this, type);
     }
-    bool post(std::function<void()> operation, size_t bytes = 0)
+    bool post(std::function<void()> operation, size_t bytes = 0, std::vector<void*>* batch = nullptr)
     {
         const size_t charge = bytes + taskCharge;
         if (bytes > queueLimit || charge > queueLimit)
@@ -93,11 +93,12 @@ public:
                 return false;
         } while (!pendingBytes->compare_exchange_weak(used, used + charge));
         auto ticket = std::shared_ptr<void>(nullptr, [counter = pendingBytes, charge](void*) { counter->fetch_sub(charge); });
-        auto* task = new std::function<void()>([ticket, operation = std::move(operation)] { operation(); });
-        if (!reactor || reactor->pushQueue(task) != 0) {
-            delete task;
+        auto task = std::make_unique<std::function<void()>>([ticket, operation = std::move(operation)] { operation(); });
+        if (batch)
+            batch->push_back(task.get());
+        else if (!reactor || reactor->pushQueue(task.get()) != 0)
             return false;
-        }
+        task.release();
         return true;
     }
     void drain()
@@ -159,6 +160,19 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
     std::unique_ptr<QuicServer> server;
     std::unique_ptr<QuicClient> client;
 
+    // Protected by TransportImpl::submitMutex_. Each task already holds its own budget.
+    std::vector<void*> fanoutTasks;
+
+    void flushFanout()
+    {
+        if (fanoutTasks.empty())
+            return;
+        if (reactor->pushQueueBatch(fanoutTasks) != 0) {
+            for (auto* task : fanoutTasks)
+                delete static_cast<std::function<void()>*>(task);
+        }
+        fanoutTasks.clear();
+    }
     std::shared_ptr<ConnectionEntry> find(uint64_t id)
     {
         std::lock_guard<std::mutex> lock(registryMutex);
@@ -313,6 +327,7 @@ public:
         const auto id = owner->ids.acquire();
         if (!id)
             return 0;
+        owner->flushFanout();
         bool accepted = owner->post(
             [owner, id, config, token = std::move(token)] {
                 QuicClientConnConfig cfg;
@@ -344,6 +359,7 @@ public:
         auto entry = owner ? owner->find(id) : nullptr;
         if (!entry || entry->closed || entry->closeQueued.exchange(true))
             return;
+        owner->flushFanout();
         // Coalesce close and use its lifetime reservation, so a full data queue cannot lose it.
         auto* task = new std::function<void()>([entry, code] {
             if (entry->conn && !entry->closed) {
@@ -425,6 +441,7 @@ public:
         auto* owner = ownerOf(id);
         if (!owner)
             return 0;
+        owner->flushFanout();
         std::shared_ptr<ConnectionEntry> entry;
         StreamId streamId;
         {
@@ -685,6 +702,7 @@ public:
         if (stopping_)
             return;
         config_.setLogLevel(level);
+        flushFanout();
         for (auto& owner : owners_) {
             owner->post([server = owner->server.get(), mapped = config_.logLevel] { server->setLogLevel(mapped); });
         }
@@ -697,6 +715,7 @@ public:
             std::lock_guard<std::mutex> lock(submitMutex_);
             if (stopping_.exchange(true))
                 return;
+            flushFanout();
         }
         if (udp_)
             udp_->stopReceiving();
@@ -876,8 +895,8 @@ public:
     }
     void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
-        postIngress([=](ConnectionObserver& observer) { observer.onObjectHeader(stream, subgroup, object); },
-                    sizeof(object) + propertyBytes(object.properties));
+        postFanout([=](ConnectionObserver& observer) { observer.onObjectHeader(stream, subgroup, object); },
+                   sizeof(object) + propertyBytes(object.properties));
     }
     void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
@@ -891,8 +910,8 @@ public:
                          bool complete,
                          bool fin) override
     {
-        postIngress([=](ConnectionObserver& observer) { observer.onObjectPayload(stream, subgroup, object, payload, complete, fin); },
-                    sizeof(object) + propertyBytes(object.properties) + payload->size());
+        postFanout([=](ConnectionObserver& observer) { observer.onObjectPayload(stream, subgroup, object, payload, complete, fin); },
+                   sizeof(object) + propertyBytes(object.properties) + payload->size());
     }
     void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) override
     {
@@ -1017,6 +1036,28 @@ private:
         std::lock_guard<std::mutex> admission(submitMutex_);
         return !stopping_ && websocket_ && ConnShardId(id) == websocket_->getShardId() ? websocket_ : nullptr;
     }
+    template <class Event>
+    void postFanout(Event event, size_t bytes)
+    {
+        postIngress(
+            [this, event = std::move(event)](ConnectionObserver& observer) {
+                // Group only the sends produced by this application callback.
+                inFanout_ = true;
+                event(observer);
+                inFanout_ = false;
+                std::lock_guard<std::mutex> lock(submitMutex_);
+                if (!stopping_)
+                    flushFanout();
+            },
+            bytes);
+    }
+    void flushFanout()
+    {
+        for (auto& owner : owners_)
+            owner->flushFanout();
+        if (clientOwner_)
+            clientOwner_->flushFanout();
+    }
     bool submit(uint64_t id, std::function<void(Connection&)> operation, size_t bytes = 0)
     {
         std::lock_guard<std::mutex> lock(submitMutex_);
@@ -1026,12 +1067,15 @@ private:
         auto entry = owner ? owner->find(id) : nullptr;
         if (!entry || entry->closed || entry->closeQueued)
             return false;
+        const bool batch = reactor->isOnReactorThread() && inFanout_;
+        if (!batch)
+            owner->flushFanout();
         return owner->post(
             [entry, operation = std::move(operation)] {
                 if (entry->conn && !entry->closed)
                     operation(*entry->conn);
             },
-            bytes);
+            bytes, batch ? &owner->fanoutTasks : nullptr);
     }
     template <class Result, class Operation>
     Result query(uint64_t id, Operation operation, Result fallback)
@@ -1046,6 +1090,7 @@ private:
             auto entry = owner ? owner->find(id) : nullptr;
             if (!entry || entry->closed || entry->closeQueued)
                 return fallback;
+            owner->flushFanout();
             if (owner->reactor->isOnReactorThread())
                 return entry->conn ? operation(*entry->conn) : fallback;
             if (!owner->post(
@@ -1069,6 +1114,7 @@ private:
     // Only the application queue accesses these bindings. The owner cannot
     // reuse an ID until its terminal callback has erased the binding.
     std::unordered_map<uint64_t, std::weak_ptr<ConnectionObserver>> connectionObservers_;
+    bool inFanout_ = false;  // Application thread only.
     std::shared_ptr<std::atomic<size_t>> lifecycleBytes_ = std::make_shared<std::atomic<size_t>>(0);
 
     std::mutex registryMutex_;

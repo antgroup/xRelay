@@ -95,6 +95,13 @@ xRelay does not authenticate clients.
 
 ## Queue limits and shutdown
 
+During each object header or payload callback, the application Reactor groups
+outgoing QUIC commands by owner. It submits each group in order with one queue
+notification before returning from the callback. Synchronous queries, stream
+opens and connection closes flush earlier commands for that owner first.
+UDP packets still enter the owner queue individually. Each producer signals its
+own submission even if the queue already contains work.
+
 Each QUIC owner queue and the application queue charges payload bytes plus a
 task overhead against a 16 MiB budget. Connection teardown has separately
 reserved capacity. WS/WSS also applies [per-connection and per-stream limits](GettingStarted.md#configuration-and-deployment).

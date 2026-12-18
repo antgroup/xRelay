@@ -9,6 +9,21 @@
 #include <thread>
 
 namespace {
+thread_local int interruptEventfd = -1;
+}
+
+extern "C" int __real_eventfd_write(int fd, eventfd_t value);
+extern "C" int __wrap_eventfd_write(int fd, eventfd_t value)
+{
+    if (fd == interruptEventfd) {
+        interruptEventfd = -1;
+        errno = EINTR;
+        return -1;
+    }
+    return __real_eventfd_write(fd, value);
+}
+
+namespace {
 using namespace std::chrono_literals;
 
 class TimerObserver : public ReactorObserver {
@@ -102,5 +117,46 @@ TEST(ReactorTimerTest, DispatchesImmediatePeriodicTimer)
     ASSERT_GE(id, 0);
     ASSERT_EQ(completion.wait_for(3s), std::future_status::ready);
     EXPECT_EQ(completion.get(), id);
+}
+
+TEST(ReactorQueueTest, RetriesInterruptedNotificationsAndRearmsWithoutAnotherProducer)
+{
+    struct Observer : TimerObserver
+    {
+        std::vector<void*> received;
+        bool onQueueData(void* data, void*) override
+        {
+            received.push_back(data);
+            return true;
+        }
+    } observer;
+    ReactorLinux reactor;
+    ASSERT_TRUE(reactor.enableQueue(&observer, nullptr, Reactor::QueueType::EventFd));
+    const int fd = reactor.qeventfd_;
+    int items[257]{};
+    std::vector<void*> expected;
+    for (auto& item : items)
+        expected.push_back(&item);
+
+    interruptEventfd = fd;
+    ASSERT_EQ(reactor.pushQueue(expected.front()), 0);
+    EXPECT_EQ(interruptEventfd, -1);
+    interruptEventfd = fd;
+    ASSERT_EQ(reactor.pushQueueBatch({expected.begin() + 1, expected.end()}), 0);
+    EXPECT_EQ(interruptEventfd, -1);
+
+    // Drain both producer notifications before consuming the first 256 items.
+    eventfd_t count;
+    ASSERT_EQ(eventfd_read(fd, &count), 0);
+    EXPECT_EQ(count, 2u);
+    interruptEventfd = fd;
+    reactor.handleQueue();
+    EXPECT_EQ(interruptEventfd, -1);
+    ASSERT_EQ(observer.received.size(), 256u);
+    ASSERT_EQ(eventfd_read(fd, &count), 0);
+    EXPECT_EQ(count, 1u);
+    reactor.handleQueue();
+    EXPECT_EQ(observer.received, expected);
+    EXPECT_TRUE(reactor.takePendingQueueItems().empty());
 }
 }  // namespace

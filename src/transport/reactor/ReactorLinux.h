@@ -322,13 +322,22 @@ public:
             q_.push_back(data);
         }
 
-        if (queueOnly_) {
-            queueReady_.notify_one();
+        notifyQueue();
+        return 0;
+    }
+
+    int pushQueueBatch(const std::vector<void*>& items) override
+    {
+        if (!queueEnabled_)
+            return -1;
+        if (items.empty())
+            return 0;
+        {
+            std::lock_guard<std::mutex> lock(qmtx_);
+            q_.insert(q_.end(), items.begin(), items.end());
         }
-        else {
-            uint64_t one = 1;
-            (void)write(qeventfd_, &one, sizeof(one));  // ignore EAGAIN
-        }
+        // A previous producer may still be between unlocking and notifying.
+        notifyQueue();
         return 0;
     }
 
@@ -568,22 +577,31 @@ private:
 
     void wake()
     {
-        if (wakeEventfd_ < 0)
-            return;
-        uint64_t one = 1;
-        (void)write(wakeEventfd_, &one, sizeof(one));
+        if (wakeEventfd_ >= 0)
+            signalEventfd(wakeEventfd_);
+    }
+
+    void notifyQueue()
+    {
+        if (queueOnly_)
+            queueReady_.notify_one();
+        else
+            signalEventfd(qeventfd_);
+    }
+
+    static void signalEventfd(int efd)
+    {
+        // EAGAIN means the counter is already readable. EINTR leaves no notification.
+        int result;
+        do {
+            result = eventfd_write(efd, 1);
+        } while (result < 0 && errno == EINTR);
     }
 
     static void drainEventfd(int efd)
     {
-        uint64_t v;
-        while (true) {
-            ssize_t n = read(efd, &v, sizeof(v));
-            if (n == (ssize_t)sizeof(v))
-                continue;
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                break;
-            break;
+        eventfd_t value;
+        while (eventfd_read(efd, &value) == 0 || errno == EINTR) {
         }
     }
 
@@ -632,11 +650,12 @@ private:
             }
             qobs_->onQueueData(item, qctx_);
         }
-        std::lock_guard<std::mutex> lock(qmtx_);
-        if (!q_.empty()) {
-            uint64_t one = 1;
-            (void)write(qeventfd_, &one, sizeof(one));
+        {
+            std::lock_guard<std::mutex> lock(qmtx_);
+            if (q_.empty())
+                return;
         }
+        signalEventfd(qeventfd_);
     }
 
     static uint32_t epollEvents(uint32_t events)
