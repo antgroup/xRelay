@@ -82,7 +82,8 @@ public:
         reactor.reset(Reactor::create());
         return reactor && reactor->enableQueue(this, this, type);
     }
-    bool post(std::function<void()> operation, size_t bytes = 0, std::vector<void*>* batch = nullptr)
+    template <class Operation>
+    bool post(Operation operation, size_t bytes = 0, std::vector<void*>* batch = nullptr)
     {
         const size_t charge = bytes + taskCharge;
         if (bytes > queueLimit || charge > queueLimit)
@@ -93,7 +94,7 @@ public:
                 return false;
         } while (!pendingBytes->compare_exchange_weak(used, used + charge));
         auto ticket = std::shared_ptr<void>(nullptr, [counter = pendingBytes, charge](void*) { counter->fetch_sub(charge); });
-        auto task = std::make_unique<std::function<void()>>([ticket, operation = std::move(operation)] { operation(); });
+        auto task = std::make_unique<std::function<void()>>([ticket, operation = std::move(operation)]() mutable { operation(); });
         if (batch)
             batch->push_back(task.get());
         else if (!reactor || reactor->pushQueue(task.get()) != 0)
@@ -1058,7 +1059,8 @@ private:
         if (clientOwner_)
             clientOwner_->flushFanout();
     }
-    bool submit(uint64_t id, std::function<void(Connection&)> operation, size_t bytes = 0)
+    template <class Operation>
+    bool submit(uint64_t id, Operation operation, size_t bytes = 0)
     {
         std::lock_guard<std::mutex> lock(submitMutex_);
         if (stopping_)
@@ -1071,7 +1073,7 @@ private:
         if (!batch)
             owner->flushFanout();
         return owner->post(
-            [entry, operation = std::move(operation)] {
+            [entry, operation = std::move(operation)]() mutable {
                 if (entry->conn && !entry->closed)
                     operation(*entry->conn);
             },
