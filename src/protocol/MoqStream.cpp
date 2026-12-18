@@ -149,7 +149,7 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
     int ret = 0;
     finReceived_ |= fin == 1;
     const bool endOfStream = finReceived_;
-    while (connError_ == ErrorCode::NO_ERROR && (writePos_ - readPos_ > 0 || parseState_ == ParseState::WAIT_ALIAS)) {
+    while (connError_ == ErrorCode::NO_ERROR && (readPos_ < writePos_ || parseState_ == ParseState::WAIT_ALIAS)) {
         switch (parseState_) {
             case ParseState::OBJECT_STREAM: {
                 ret = subgroupDecoder_.parseSubgroupHeader(buffer_ + readPos_, writePos_ - readPos_, subgroupHeader_, subgroupOptions_, connError_);
