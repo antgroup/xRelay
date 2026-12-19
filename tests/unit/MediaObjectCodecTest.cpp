@@ -7,6 +7,7 @@
 
 #include "protocol/MoqCodec.h"
 #include "protocol/MoqStream.h"
+#include "util/Logger.h"
 
 namespace {
 constexpr moq::Codec kCodec{moq::Version::Draft22};
@@ -77,6 +78,51 @@ public:
     std::vector<SubgroupHeader> objectHeaders;
     std::vector<SubgroupObjectHeader> objects;
 };
+
+TEST(MediaObjectCodecTest, RejectsInvalidMediaBufferPositions)
+{
+    MoqMediaStream stream(kCodec, 1, 0x10, nullptr, "[test]");
+    stream.readPos_ = 1;
+    EXPECT_EQ(stream.process(nullptr, 0, false), ErrorCode::INTERNAL_ERROR);
+    stream.writePos_ = sizeof(stream.buffer_) + 1;
+    EXPECT_EQ(stream.process(nullptr, 0, false), ErrorCode::INTERNAL_ERROR);
+}
+
+TEST(MediaObjectCodecTest, RejectsOversizedInputBeforeCompactingUnreadData)
+{
+    ASSERT_TRUE(Logger::instance().init(spdlog::level::off, "_media_object_test", "/tmp"));
+    CapturingMediaCallback callback;
+    MoqMediaStream stream(kCodec, 1, 0x10, &callback, "[test]");
+    const uint8_t bytes[] = {1, 2, 128, 3};
+    ASSERT_EQ(stream.process(bytes, sizeof(bytes), false), ErrorCode::NO_ERROR);
+    ASSERT_EQ(stream.readPos_, 3u);
+    ASSERT_EQ(stream.writePos_, 4u);
+    EXPECT_EQ(stream.process(bytes, SIZE_MAX, false), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(stream.process(bytes, sizeof(stream.buffer_), false), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(stream.readPos_, 3u);
+    EXPECT_EQ(stream.writePos_, 4u);
+    const uint8_t tail[] = {1, 'a'};
+    ASSERT_EQ(stream.process(tail, sizeof(tail), true), ErrorCode::NO_ERROR);
+    ASSERT_EQ(callback.objects.size(), 1u);
+    EXPECT_EQ(callback.objects.front().objectId, 3u);
+}
+
+TEST(MediaObjectCodecTest, CompactsPartialHeaderAndFillsMediaBufferExactly)
+{
+    CapturingMediaCallback callback;
+    MoqMediaStream stream(kCodec, 1, 0x10, &callback, "[test]");
+    const uint8_t bytes[] = {1, 2, 128, 3};
+    ASSERT_EQ(stream.process(bytes, sizeof(bytes), false), ErrorCode::NO_ERROR);
+    std::vector<uint8_t> tail(sizeof(stream.buffer_) - 1);
+    const auto payloadSize = tail.size() - 3;
+    ASSERT_EQ(moq::writeVi64(tail.data(), tail.size(), payloadSize), 3u);
+    ASSERT_EQ(stream.process(tail.data(), tail.size(), true), ErrorCode::NO_ERROR);
+    EXPECT_EQ(stream.readPos_, sizeof(stream.buffer_));
+    EXPECT_EQ(stream.writePos_, sizeof(stream.buffer_));
+    ASSERT_EQ(callback.objects.size(), 1u);
+    EXPECT_EQ(callback.objects.front().objectId, 3u);
+    EXPECT_EQ(callback.objects.front().payloadLength, payloadSize);
+}
 
 TEST(MediaObjectCodecTest, EmptyNormalObjectReachesFinAtTheObjectBoundary)
 {
