@@ -105,7 +105,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/build_deps/runtime-licenses /opt/xrelay/licenses/
 COPY --from=builder /src/build/relay /opt/xrelay/bin/relay
-COPY --from=builder /src/build/src/quic_server/libQService.so /opt/xrelay/lib/
+COPY --from=builder /src/build/src/transport/libQService.so /opt/xrelay/lib/
 
 
 COPY --from=builder /src/build/tests/integration/stress_pubsub_client /opt/xrelay/bin/

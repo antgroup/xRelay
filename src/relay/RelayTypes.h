@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "protocol/MoqTypes.h"
+#include <chrono>
+#include <limits>
+
+enum class RequestErrorCode : uint32_t {
+    // Shared error codes (same semantic meaning across request types)
+    INTERNAL_ERROR = 0,
+    UNAUTHORIZED = 1,
+    TIMEOUT = 2,
+    NOT_SUPPORTED = 3,
+    TRACK_NOT_EXIST = 4,
+    INVALID_RANGE = 5,
+
+    // Fetch-specific codes
+    NO_OBJECTS = 6,
+
+    // SubscribeAnnounces-specific codes
+    NAMESPACE_PREFIX_UNKNOWN = 7,  // Same value as TRACK_NOT_EXIST
+
+    // Announce-specific codes
+    UNINTERESTED = 8,  // Same value as TRACK_NOT_EXIST
+
+    NO_ERROR = 9,
+    UNSUPPORTED_EXTENSION = 0x33,
+    RELAY_MIGRATING = 10,  // Relay migration is in progress; reject new requests.
+    CONN_NOT_EXIST = 11,
+    TOO_MANY_REQUESTS = 12,  // Relay is overloaded; reject new requests.
+    // Special values
+    CANCELLED = std::numeric_limits<uint32_t>::max(),
+};
+
+struct PublishDone
+{
+    uint64_t requestId;
+    PublishDoneStatusCode statusCode;
+    uint64_t streamCount{0};
+    std::string reasonPhrase;
+};
+
+struct UnSubscribe
+{
+    uint64_t requestId;
+};
+
+struct FetchCancel
+{
+    uint64_t requestId{0};
+};
+
+struct PublishNamespace
+{
+    uint64_t requestId;
+    TrackNamespace trackNamespace;
+};
+
+struct PublishNamespaceDone
+{
+    TrackNamespace trackNamespace;
+};
+
+struct SubscribeNamespace
+{
+    uint64_t requestId;
+    TrackNamespace trackNamespacePrefix;
+    bool discoveryOnly = false;
+    bool forward = true;
+    moq::Filters filters;
+};
+
+struct SubscribeUpdate
+{
+    uint64_t requestId{0};
+    uint64_t subscriptionRequestId{0};
+    std::optional<bool> forward;
+    moq::Filters filters;
+    bool changeFilters = false;
+    std::optional<uint8_t> subscriberPriority;
+    std::optional<moq::LocationFilter> filter;
+    std::optional<uint64_t> newGroup;
+    std::optional<moq::Fill> fill;
+    moq::DeliveryTimeouts timeouts;
+
+    bool hasPublisherUpdate() const
+    {
+        return forward.has_value() || newGroup.has_value() || subscriberPriority.has_value();
+    }
+};
+
+struct RequestOk
+{
+    uint64_t requestId;
+};
+
+using SubscribeNamespaceOk = RequestOk;
+using PublishNamespaceOk = RequestOk;
+
+struct RequestError
+{
+    uint64_t requestId;
+    RequestErrorCode errorCode;
+    std::string reasonPhrase;
+};
+
+struct GoAway
+{
+    std::string newSessionUri;
+    uint64_t timeoutMs = 0;
+};
+
+namespace relay {
+inline int64_t currentTimeMillis()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// FNV-1a 64-bit hash, stable across platforms,
+// for mapping strings to deterministic 64-bit keys.
+inline uint64_t hashString(const std::string& str)
+{
+    constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ULL;
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    uint64_t hash = kFnvOffsetBasis;
+    for (const unsigned char ch : str) {
+        hash ^= ch;
+        hash *= kFnvPrime;
+    }
+    return hash;
+}
+
+// Encode six-character IDs in base36 (0-9a-z), with 36^6, approximately 2.18e9, possible values.
+// hash6: map FNV-1a to six base36 characters, stable across Relays for the same string (track-level subscription/cascade identity).
+inline std::string hash6(const std::string& str)
+{
+    constexpr char kBase36[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    constexpr uint64_t kMod = 2176782336ULL;  // 36^6
+    uint64_t v = hashString(str) % kMod;
+    std::string out(6, '0');
+    for (int i = 5; i >= 0; --i) {
+        out[i] = kBase36[v % 36];
+        v /= 36;
+    }
+    return out;
+}
+
+}  // namespace relay

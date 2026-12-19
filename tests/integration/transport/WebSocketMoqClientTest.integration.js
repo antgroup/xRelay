@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
-const {Client, MoqType, Type, concat, encodeEnvelope, encodeVarint, subgroup} = require("./WebSocketMoqClient.js");
+const {Client, MoqType, Type, concat, encodeEnvelope, vi64, subgroup} = require("./WebSocketMoqClient.js");
 const {nativeWebSocketClass} = require("./WebSocketMoqClientTest.Native.js");
 const sha = data => crypto.createHash("sha256").update(data).digest("hex");
 const config = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -60,7 +60,7 @@ async function main() {
     }
     if (event.kind === "control" && event.type === MoqType.FETCH) {
       if (JSON.stringify(event.track) !== JSON.stringify(fullTrack)) errors.push(new Error("Fetch reached the wrong track"));
-      else runHandler(publisher.sendFetchResponse(event.requestId, {group: 12n, object: 0n}, [{group: 12n, object: 0n, payload: fetchPayload}]));
+      else runHandler(publisher.sendFetchResponse(event, {group: 12n, object: 0n}, [{group: 12n, object: 0n, payload: fetchPayload}]));
     }
     if (event.kind === "error") errors.push(new Error(event.message));
   });
@@ -73,7 +73,7 @@ async function main() {
   const cases = new Set(config.cases || ["media", "datagram", "namespace", "fetch", "bidi"]);
   for (const name of cases) if (!["media", "datagram", "namespace", "fetch", "bidi"].includes(name)) throw new Error("unknown integration case");
   const topology = [config.publisher, config.subscriber].map(endpoint => endpoint.transport || "websocket").join(" -> ");
-  await check("standalone draft-14 SETUP (" + topology + ")", async () => {
+  await check("standalone draft-22 SETUP (" + topology + ")", async () => {
     await publisher.connect(config.publisher.url || config.url, connectionOptions(config.publisher));
     await subscriber.connect(config.subscriber.url || config.url, connectionOptions(config.subscriber));
   });
@@ -105,7 +105,7 @@ async function main() {
 
       const object = expect(subscriber, event => event.kind === "object" && event.objectKind === "subgroup" && event.group === group);
       const resumedPayload = Uint8Array.of(31, 32);
-      const tail = concat(firstObject.subarray(-1), encodeVarint(0n), encodeVarint(BigInt(resumedPayload.length)), resumedPayload);
+      const tail = concat(firstObject.subarray(-1), vi64(0n), vi64(BigInt(resumedPayload.length)), resumedPayload);
       await publisher.transport.sendStream(stream.id, tail, true);
       const resumed = await object;
       assert.equal(resumed.object, 1n);
@@ -145,6 +145,10 @@ async function main() {
   });
   if (cases.has("namespace")) await check("Namespace subscription fans out a new Track and its Object", async () => {
     await subscriber.subscribeNamespace(config.namespacePrefix);
+    const discovered = expect(subscriber, event => event.kind === "control" && event.type === MoqType.NAMESPACE);
+    await publisher.publishNamespace(fullTrack.namespace);
+    assert.deepEqual((await discovered).suffix, [config.publisher.uid]);
+    await subscriber.subscribeTracks(config.namespacePrefix);
     const announced = expect(subscriber, event => event.kind === "control" && event.type === MoqType.PUBLISH && event.track.name === namespaceTrack.name);
     await publisher.publish(namespaceTrack, 42n); const announcement = await announced; await namespaceAck;
     let receivedObject;
@@ -153,7 +157,7 @@ async function main() {
       receivedObject = event; return true;
     });
     const payload = mediaPayload.slice(0, 219);
-    // PUBLISH_OK queued on the subscriber is not a cross-connection barrier.
+    // REQUEST_OK queued on the subscriber is not a cross-connection barrier.
     // Model a bounded live publisher: groups advance every 25 ms until delivery.
     // Only an actual matching object proves the Relay has activated forwarding.
     let sentGroups = 0;

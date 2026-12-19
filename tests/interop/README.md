@@ -1,184 +1,32 @@
-# MoQ Interoperability Tests
+# Draft-22 interoperability
 
 English | [简体中文](README.zh-CN.md)
 
-This directory validates xRelay using two independent test suites:
+## aiomoqt
 
-- **Protocol control interoperability**: uses Cloudflare `moq-rs`, `aiomoqt`,
-  and Meta `moxygen` draft-14 clients compatible with the
-  [englishm/moq-interop-runner](https://github.com/englishm/moq-interop-runner)
-  interface to verify control-plane interactions between xRelay and
-  independent MOQT implementations.
-- **Object forwarding**: uses the OpenMOQ/moxygen conformance tests published
-  by [openmoq/moq-relay-test](https://github.com/openmoq/moq-relay-test) to verify
-  data-plane forwarding of Objects, Groups, Subgroups, and Datagrams.
+Run [aiomoqt](https://github.com/gmarzot/aiomoqt) against a [local xRelay](../../docs/GettingStarted.md). The script connects to the loopback address over native QUIC and WebTransport on the same UDP port. It disables certificate verification for the local test certificate.
 
-The test environment includes the following Compose services:
-
-- `runtime`: runs the xRelay image under test.
-- `protocol-control-cloudflare`: runs the Cloudflare `moq-rs` draft-14 client.
-- `protocol-control-aiomoqt`: runs the Python/aiopquic `aiomoqt` draft-14 client.
-- `protocol-control-moxygen`: runs the Meta C++/mvfst `moxygen` draft-14 client.
-- `object-forwarding-test`: runs the OpenMOQ object forwarding tests.
-
-Each test service belongs to a separate Compose profile. The three
-protocol-control clients use the same test Namespace and must run sequentially,
-not in parallel.
-
-## Build xRelay
-
-Run the following commands from the repository root of a Git checkout. The host
-needs Git, Bash, `tar`, `patch`, `sha256sum`, and Docker with Compose support.
-
-First initialize the pinned submodules and prepare the dependency source
-snapshots. The Dockerfile copies `build_deps/xquic-src` and
-`build_deps/libwebsockets-src` from the host; it does not fetch or prepare them
-inside the image.
+Use Ubuntu 24.04 with Python 3.12 and `python3-venv`. From the repository root, run
 
 ```bash
-git submodule update --init \
-  third_party/boringssl \
-  third_party/xquic \
-  third_party/gtest \
-  third_party/libwebsockets \
-  third_party/libconfig
-
-./scripts/prepare_xquic.sh
-./scripts/prepare_libwebsockets.sh
+python3 -m venv /tmp/xrelay-interop
+source /tmp/xrelay-interop/bin/activate
+python -m pip install --only-binary=:all: aiomoqt==0.14.1 aiopquic==0.7.1
+./tests/interop/run.sh 8800
 ```
 
-Repeat this preparation after switching branches or updating dependency
-revisions. If either preparation script fails, resolve the error before building
-the image; missing snapshots cause Docker `COPY` errors. See the
-[Docker build guide](../../docs/build-with-docker.md) for details.
+Each transport runs ten cases. FETCH and JOIN retrieve historical objects from a live publisher. The other cases cover SETUP, a 500 ms rendezvous timeout with no publisher, namespace publication, routed subscriptions, namespace discovery, direct track publication, delivery of five objects on a published track and delivery of 15 objects across three groups.
 
-Then build the runtime image. `XRELAY_GIT_SHA` records the source revision;
-it does not prepare the dependencies.
+A nonzero exit, timeout, skipped case, missing TAP success line or missing `moqt-22` session fails the run. Reports go to `build_test_result/interop` by default. Set `RELAY_INTEROP_REPORT_DIR` to change the directory.
+
+## Native QUIC with Docker
+
+On Linux amd64 with Docker, run the three additional clients against the same local UDP port.
 
 ```bash
-source_sha="$(git rev-parse HEAD)"
-if ! git diff-index --quiet HEAD --; then
-  source_sha="${source_sha}-dirty"
-fi
-
-docker build \
-  --build-arg XRELAY_GIT_SHA="${source_sha}" \
-  --platform linux/amd64 \
-  --target runtime \
-  -t xrelay:local \
-  .
+./tests/interop/run-quic.sh 8800
 ```
 
-## Protocol control interoperability
+The script uses host networking and pulls the linux/amd64 images by digest. It runs [moq-go](https://github.com/floatdrop/moq-go) (8 cases), [moqx](https://github.com/openmoq/moqx) (7) and [moxygen](https://github.com/facebookexperimental/moxygen) (7). The pinned moq-go client offers only `moqt-22`. The other two clients use `--versions=22` and must report draft-22 for every case. Each client has a 180-second timeout, including the image pull. The runner checks the TAP plan and every expected case, and writes a separate `<client>-moqt.tap` in the same report directory.
 
-Start xRelay and run the three draft-14 clients sequentially:
-
-```bash
-./tests/interop/run-protocol-control-matrix.sh
-```
-
-The script starts a single xRelay runtime, then creates and removes each
-client container in turn. A test failure does not prevent the remaining clients
-from running. The script returns a nonzero exit status if any client fails.
-
-All three clients run the following six standard cases using the
-`moq-interop-runner` TAP interface:
-
-- `setup-only`
-- `announce-only`
-- `subscribe-error`
-- `announce-subscribe`
-- `subscribe-before-announce`
-- `publish-namespace-done`
-
-The `aiomoqt` client also implements `namespace-discovery`, `fetch`, and `join`.
-These are not part of the six standard cases in the default matrix; they can be
-integrated separately as additional tests.
-
-To run a single client, start the runtime first, then run the corresponding
-service:
-
-```bash
-docker compose -f tests/interop/docker-compose.yml up -d runtime
-
-docker compose -f tests/interop/docker-compose.yml \
-  run --rm --no-deps protocol-control-aiomoqt
-```
-
-The client service can be any of:
-
-- `protocol-control-cloudflare`
-- `protocol-control-aiomoqt`
-- `protocol-control-moxygen`
-
-Historical reports are saved to:
-
-```text
-build_test_result/interop/protocol_control_<client>_report_*.txt
-```
-
-The latest results are also copied to fixed paths in the repository:
-
-```text
-build_test_result/interop/protocol-control-cloudflare-report.txt
-build_test_result/interop/protocol-control-aiomoqt-report.txt
-build_test_result/interop/protocol-control-moxygen-report.txt
-```
-
-This suite checks interoperability between xRelay and three independent
-draft-14 clients. It does not certify full MOQT specification compliance or cover
-adversarial cases such as malformed messages.
-
-## Object forwarding
-
-Run xRelay and the OpenMOQ object forwarding tests:
-
-```bash
-docker compose -f tests/interop/docker-compose.yml \
-  --profile object-forwarding \
-  up --abort-on-container-exit --exit-code-from object-forwarding-test
-```
-
-Historical reports generated by OpenMOQ are saved to:
-
-```text
-build_test_result/interop/moqtest_conformance_report_*.txt
-```
-
-The latest result is also copied to:
-
-```text
-build_test_result/interop/object-forwarding-report.txt
-```
-
-## View logs and clean up
-
-View the xRelay logs:
-
-```bash
-docker compose -f tests/interop/docker-compose.yml logs runtime
-```
-
-Remove the containers and network after testing:
-
-```bash
-docker compose -f tests/interop/docker-compose.yml down
-```
-
-## Configuration
-
-| Environment variable | Default | Purpose |
-| --- | --- | --- |
-| `XRELAY_IMAGE` | `xrelay:local` | xRelay runtime image under test |
-| `MOQ_RUNNER_DRAFT14_CLIENT_IMAGE` | Cloudflare draft-14 client pinned by digest | Protocol control test client |
-| `AIOMOQT_INTEROP_IMAGE` | `aiomoqt` client pinned by digest | Protocol control test client |
-| `MOXYGEN_INTEROP_IMAGE` | `moxygen` client pinned by digest | Protocol control test client |
-| `OPENMOQ_INTEROP_IMAGE` | `ghcr.io/openmoq/moq-interop:v0.1.1` | Object forwarding test image |
-| `XRELAY_MOQT_DRAFT` | `14` | Draft used by the OpenMOQ object forwarding tests |
-
-This matrix uses xRelay's Raw QUIC endpoint at `moqt://runtime:8800`.
-The OpenMOQ `Q` argument also selects Raw QUIC. These tests do not cover
-WebTransport or WS/WSS.
-
-Reports are generated at runtime and stored in the Git-ignored
-`build_test_result` directory. They are not committed with the source code.
+The Docker workflow builds one runtime image. After the bundled client reports `SELF_CHECK: PASS`, both scripts test the same container (32 native QUIC cases and 10 WebTransport cases). The [WebSocket integration runner](../../docs/GettingStarted.md#verify-forwarding-between-quic-and-websocket) covers the xRelay WS/WSS adapter separately.

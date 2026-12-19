@@ -172,7 +172,7 @@ start_integration_relay() {
         -out "${integration_runtime_dir}/cert/certificate.pem" \
         > "${integration_report_dir}/certificate-generation.log" 2>&1
     config_file=${integration_runtime_dir}/etc/relay.cfg
-    sed -E 's/quicThreads = [0-9]+;/quicThreads = 2;/' "${root}/etc/relay_example.cfg" > "${config_file}"
+    sed -E '/^[[:space:]]*Quic = \{/,/^[[:space:]]*\};/s/threads = [0-9]+;/threads = 2;/' "${root}/etc/relay_example.cfg" > "${config_file}"
 
     integration_relay_log=${integration_report_dir}/relay.log
     launch_integration_relay

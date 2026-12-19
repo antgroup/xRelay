@@ -6,7 +6,7 @@ const hex = value => Buffer.from(value).toString("hex");
 const fromHex = value => new Uint8Array(Buffer.from(value.replaceAll(" ", ""), "hex"));
 const text = value => new TextEncoder().encode(value);
 
-test("MoQ varints retain 62 bits while envelopes restrict integers to 53 bits", () => {
+test("QUIC varints retain 62 bits while envelopes restrict integers to 53 bits", () => {
   for (const [value, encoded] of [[0n,"00"],[63n,"3f"],[64n,"4040"],[16383n,"7fff"],
       [16384n,"80004000"],[1n<<30n,"c000000040000000"],[m.MAX_VARINT,"c01fffffffffffff"]]) {
     assert.equal(hex(m.encodeVarint(value)), encoded);
@@ -142,21 +142,47 @@ test("byte queue limits and connection cleanup", async () => {
   await assert.rejects(t.sendStream(stream.id, text("late")));
 });
 
-test("CLIENT_SETUP matches Relay fixed-u16 control framing and actual draft-14 version", () => {
-  // WriteClientSetup: count=1, 0xff00000e, params=(auth-token='t', BIDI_CHANNEL=3).
-  assert.equal(hex(m.setup()), "20000d01c0000000ff00000e0140b003");
-  const encoded = m.control(m.MoqType.SERVER_SETUP, m.concat(m.encodeVarint(m.VERSION), m.params([[0xb0n, 3n]])));
+test("draft-22 vi64 retains all 64 bits independently of the envelope codec", () => {
+  for (const [number, encoded] of [[127n, "7f"], [128n, "8080"], [16384n, "c04000"],
+      [(1n << 64n) - 1n, "ffffffffffffffffff"]]) {
+    assert.equal(hex(m.vi64(number)), encoded);
+    const message = m.control(m.MoqType.SUBSCRIBE_OK, m.concat(m.vi64(number), Uint8Array.of(0)));
+    assert.equal(new m.MessageParser().push(message, true)[0].trackAlias, number);
+  }
+  assert.throws(() => m.vi64(1n << 64n));
+  assert.throws(() => new m.MessageParser().push(fromHex("04000180"), true));
+});
+
+test("concurrent subscriptions resolve by stream when replies are reversed", async () => {
+  const client = new m.Client();
+  client.state = "READY";
+  client.transport = transport();
+  client.transport.on(event => client.handleTransport(event));
+  const first = client.subscribe({namespace: ["live"], name: "audio"});
+  const second = client.subscribe({namespace: ["live"], name: "video"});
+  await new Promise(resolve => setImmediate(resolve));
+  for (const [streamId, alias] of [[4n, 12], [0n, 11]]) {
+    const payload = m.control(m.MoqType.SUBSCRIBE_OK, Uint8Array.of(alias, 0));
+    client.transport.receive(m.encodeEnvelope(m.Type.STREAM, {streamId, payload}));
+  }
+  assert.deepEqual((await Promise.all([first, second])).map(r => [r.requestId, r.trackAlias]), [[0n, 11n], [2n, 12n]]);
+  assert.equal(client.pending.size, 0);
+});
+
+test("draft-22 SETUP uses vi64 options and fixed-u16 control framing", () => {
+  assert.equal(hex(m.setup()), "af00000380b003");
+  const encoded = m.setup();
   const parser = new m.MessageParser(); const values = [];
   for (const byte of encoded) values.push(...parser.push(Uint8Array.of(byte)));
-  assert.equal(values.length, 1); assert.equal(values[0].version, m.VERSION); assert.equal(values[0].params.get(0xb0n), 3n);
+  assert.equal(values.length, 1); assert.equal(values[0].params.get(0xb0n), 3n);
   assert.equal(parser.buffer.length, 0);
 });
 
-test("control parser preserves request identity and parses concatenated responses", () => {
-  const payload = m.concat(m.encodeVarint(4n), m.encodeVarint(65n), m.encodeVarint(0n), Uint8Array.of(1, 0), m.params());
+test("control parser parses stream-scoped responses without request IDs", () => {
+  const payload = m.concat(m.vi64(65n), Uint8Array.of(0));
   const encoded = m.control(m.MoqType.SUBSCRIBE_OK, payload);
   const parser = new m.MessageParser(); const results = parser.push(m.concat(encoded, encoded));
-  assert.equal(results.length, 2); assert.equal(results[0].requestId, 4n); assert.equal(results[0].trackAlias, 65n);
+  assert.equal(results.length, 2); assert.equal(results[0].requestId, undefined); assert.equal(results[0].trackAlias, 65n);
   assert.throws(() => new m.MessageParser().push(encoded.subarray(0, encoded.length - 1), true));
 });
 
@@ -172,13 +198,13 @@ test("BIDI v3 uses QUIC-varint length instead of control u16", () => {
 
 test("Subgroup and Fetch object parsing survives arbitrary WebSocket boundaries", () => {
   const data = m.subgroup({trackAlias: 65n, group: 7n, subgroup: 2n, object: 3n, payload: text("abc")});
-  assert.equal(hex(data), "1440410702800303616263");
+  assert.equal(hex(data), "14410702800303616263");
   const parser = new m.ObjectParser(); const values = [];
   for (const byte of data) values.push(...parser.push(Uint8Array.of(byte)));
   parser.push(new Uint8Array(), true);
   assert.equal(values.length, 1); assert.equal(values[0].trackAlias, 65n); assert.equal(values[0].object, 3n);
   assert.equal(hex(values[0].payload), "616263");
-  const fetch = new m.ObjectParser().push(fromHex("0502070203800003616263"), true);
+  const fetch = new m.ObjectParser().push(fromHex("05021f0702038003616263"), true);
   assert.equal(fetch[0].requestId, 2n); assert.equal(fetch[0].object, 3n); assert.equal(hex(fetch[0].payload), "616263");
   assert.throws(() => new m.ObjectParser().push(data.subarray(0, data.length - 1), true));
 });
@@ -188,23 +214,24 @@ test("object delta increments and datagram ID-zero encoding match existing codec
   const objects = new m.ObjectParser().push(m.concat(first, fromHex("000162")), true);
   assert.deepEqual(objects.map(value => value.object), [4n, 5n]);
   const data = m.datagram({trackAlias: 65n, group: 7n, object: 0n, payload: text("abc")});
-  assert.equal(hex(data), "0440410780616263");
+  assert.equal(hex(data), "04410780616263");
   const decoded = m.parseDatagram(data);
   assert.equal(decoded.object, 0n); assert.equal(decoded.trackAlias, 65n); assert.equal(hex(decoded.payload), "616263");
 });
 
-test("MoQ adapter rejects business during SETUP and only SERVER_SETUP makes READY", () => {
-  const c = new m.Client(); c.state = "WAIT_SETUP"; c.controlStreamId = 0n;
-  assert.throws(() => c.handleTransport({kind: "stream", stream: {id: 2n, uni: true}}));
+test("MoQ adapter rejects business during SETUP and only SETUP makes READY", () => {
+  const c = new m.Client(); c.state = "WAIT_SETUP"; c.controlStreamId = 2n;
+  assert.throws(() => c.handleTransport({kind: "stream", stream: {id: 1n, uni: false}}));
   assert.throws(() => c.handleTransport({kind: "datagram", payload: Uint8Array.of(1)}));
   assert.throws(() => c.handleControl({type: m.MoqType.SUBSCRIBE_OK}));
-  assert.throws(() => c.handleControl({type: m.MoqType.SERVER_SETUP, version: 14n, params: new Map()}));
-  c.handleControl({type: m.MoqType.SERVER_SETUP, version: m.VERSION, params: new Map([[0xb0n, 3n]])});
+  const stream = {id: 3n, uni: true};
+  c.handleTransport({kind: "stream", stream});
+  c.handleControl({type: m.MoqType.SETUP, params: new Map([[0xb0n, 3n]])}, stream);
   assert.equal(c.state, "READY"); assert.equal(c.bidiVersion, 3n);
-  assert.throws(() => c.handleControl({type: m.MoqType.SERVER_SETUP}));
+  assert.throws(() => c.handleControl({type: m.MoqType.SETUP}));
 });
 
-test("Client connects through standard WebSocket events and accepts split SERVER_SETUP", async () => {
+test("Client connects through standard WebSocket events and accepts split SETUP", async () => {
   class Socket {
     constructor(url, protocol) {
       this.protocol = protocol; this.readyState = 0; this.bufferedAmount = 0;
@@ -213,10 +240,10 @@ test("Client connects through standard WebSocket events and accepts split SERVER
     send(data) {
       const envelope = m.decodeEnvelope(data);
       if (envelope.type === m.Type.STREAM) {
-        assert.equal(envelope.streamId, 0n);
+        assert.equal(envelope.streamId, 2n);
         assert.equal(hex(envelope.payload), hex(m.setup()));
-        const response = m.control(m.MoqType.SERVER_SETUP, m.concat(m.encodeVarint(m.VERSION), m.params([[0xb0n, 3n]])));
-        for (const byte of response) queueMicrotask(() => this.onmessage({data: m.encodeEnvelope(8, {streamId: 0n, payload: Uint8Array.of(byte)}).buffer}));
+        const response = m.setup();
+        for (const byte of response) queueMicrotask(() => this.onmessage({data: m.encodeEnvelope(8, {streamId: 3n, payload: Uint8Array.of(byte)}).buffer}));
       }
     }
     close(code) { this.readyState = 3; queueMicrotask(() => this.onclose({code})); }

@@ -6,7 +6,7 @@
 - Read [README.md](README.md) for xRelay's supported workflows and
   [CONTRIBUTING.md](CONTRIBUTING.md) for contribution expectations.
 - Follow the current code and tests. For protocol changes, read the relevant
-  [MoQT draft-14 section](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-14)
+  [MoQT draft-22 section](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22)
   and check the transport behavior documented in the
   [client access guide](docs/GettingStarted.md#client-access-and-protocol-versions).
 
@@ -18,6 +18,9 @@
   [dependency inventory](docs/Dependencies.md) together.
 - Follow the [source style guide](docs/SourceStyle.md) for MIT SPDX headers and
   clang-format 22.1.1 on new and modified C/C++ lines.
+- Follow the [code organization guidelines](docs/SourceStyle.md#code-organization)
+  when adding or moving methods and fields. Match the naming style of related
+  methods and fields in the same class or module whenever possible.
 - Update public documentation when user-visible behavior or configuration
   changes. Commit, push, or deploy only when requested.
 

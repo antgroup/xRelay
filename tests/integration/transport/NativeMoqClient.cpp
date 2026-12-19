@@ -3,10 +3,10 @@
 // WebSocketMoqClient.js; only opaque bytes cross this process over a framed pipe.
 // stdin:  u32be length + WebSocketCodec envelope; EOF requests connection close.
 // stdout: the same framing; one zero-length record means QUIC handshake complete.
-// These envelopes are local IPC only. Network traffic is native QUIC (moq-00).
-#include "QService.h"
-#include "reactor/Reactor.h"
-#include "websocket/WebSocketCodec.h"
+// These envelopes are local IPC only. Network traffic is native QUIC (moqt-22).
+#include "transport/Transport.h"
+#include "transport/reactor/Reactor.h"
+#include "transport/websocket/WebSocketCodec.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -68,14 +68,18 @@ bool readExact(uint8_t* data, size_t size, bool allowEmptyEof = false)
     return size == 0;
 }
 
-class NativeClient final : public QServiceObserver, public QConnectionObserver, public std::enable_shared_from_this<NativeClient> {
+class NativeClient final : public TransportObserver, public ConnectionObserver, public std::enable_shared_from_this<NativeClient> {
 public:
     explicit NativeClient(int output) : output_(output) {}
 
-    QService* service = nullptr;
+    Transport* service = nullptr;
 
-    std::weak_ptr<QConnectionObserver> onConnectionCreate(uint64_t connection, ConnectionType) override
+    std::weak_ptr<ConnectionObserver> onConnectionCreate(uint64_t connection, ConnectionType, moq::Version version) override
     {
+        if (version != moq::Version::Draft22) {
+            fail("expected MoQT draft-22");
+            return {};
+        }
         connection_ = connection;
         service->setSessionReady(connection_);
         writeRecord({});
@@ -172,7 +176,7 @@ public:
         if (envelope.type == Type::Pong)
             return;
         if (envelope.type == Type::Datagram) {
-            if (service->sendDataGram(connection_, envelope.payload, envelope.payloadSize) == static_cast<DatagramId>(-1))
+            if (service->sendDatagram(connection_, envelope.payload, envelope.payloadSize) == static_cast<DatagramId>(-1))
                 fail("native QUIC datagram send rejected");
             return;
         }
@@ -273,13 +277,13 @@ private:
     }
 
     const int output_;
-    uint64_t connection_ = 0;  // Read and changed only on the QService callback reactor.
+    uint64_t connection_ = 0;  // Read and changed only on the Transport callback reactor.
     uint64_t nextLocalId_[2] = {0, 2}, nextPeerId_[2] = {1, 3};
     std::unordered_map<uint64_t, Stream> streams_;
     std::unordered_map<uint64_t, uint64_t> nativeIds_;
 };
 
-bool invoke(QService& client, std::function<void()> operation)
+bool invoke(Transport& client, std::function<void()> operation)
 {
     auto done = std::make_shared<std::promise<void>>();
     auto result = done->get_future();
@@ -312,21 +316,21 @@ int main(int argc, char** argv)
     std::signal(SIGINT, stopSignal);
     std::signal(SIGTERM, stopSignal);
     auto observer = std::make_shared<NativeClient>(output);
-    QServiceConfig config;
+    TransportConfig config;
     config.obs = observer.get();
     config.logLevel = 2;
-    std::unique_ptr<QService> client(QService::create(config));
+    std::unique_ptr<Transport> client(Transport::create(config));
     observer->service = client.get();
     if (!client || !client->start()) {
-        fail("QService startup failed");
+        fail("Transport startup failed");
         return 1;
     }
-    QServiceConnConfig connection;
+    TransportConnConfig connection;
     connection.serverAddr = argv[1];
     connection.serverPort = static_cast<int>(port);
     if (argc == 4)
         connection.serverHost = argv[3];
-    connection.alpn = "moq-00";
+    connection.alpn = "moqt-22";
     if (!invoke(*client, [&] {
             if (!client->connect(connection))
                 fail("QUIC Connect rejected");

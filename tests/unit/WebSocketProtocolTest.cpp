@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-#include "quic_server/reactor/Reactor.h"
-#include "quic_server/websocket/WebSocketCodec.h"
-#include "quic_server/websocket/WebSocketConnection.h"
+#include "transport/reactor/Reactor.h"
+#include "transport/websocket/WebSocketCodec.h"
+#include "transport/websocket/WebSocketConnection.h"
 #include <cerrno>
 #include <chrono>
 #include <functional>
@@ -161,7 +161,7 @@ protected:
     void SetUp() override
     {
         reactor.reset(Reactor::create());
-        ASSERT_TRUE(reactor->enableQsynQueue(this, nullptr));
+        ASSERT_TRUE(reactor->enableQueue(this, nullptr));
         ASSERT_TRUE(reactor->start("ws-protocol"));
         resetConnection();
     }
@@ -197,7 +197,8 @@ protected:
             callbacks.datagram = [&](const uint8_t* data, size_t size) { datagrams.emplace_back(reinterpret_cast<const char*>(data), size); };
             callbacks.close = [&](uint16_t code, const char*) { closeCode = code; };
             callbacks.discardPending = [&](uint64_t id) { discarded.push_back(id); };
-            connection = std::make_shared<WebSocketConnection>(42, reactor.get(), std::move(callbacks), maxStreams, maxPending);
+            connection =
+                std::make_shared<WebSocketConnection>(42, moq::Version::Draft22, reactor.get(), std::move(callbacks), maxStreams, maxPending);
             created.clear();
             closed.clear();
             received.clear();
@@ -314,8 +315,6 @@ TEST_F(WebSocketProtocol, PendingCancellationDoesNotConsumeWireId)
     sync([&] { EXPECT_EQ(sent.size(), 1u); });
 }
 
-
-
 TEST_F(WebSocketProtocol, EmptyOpenIsCommittedAndUniRejectsPeerData)
 {
     StreamId id = 0;
@@ -397,7 +396,7 @@ TEST_F(WebSocketProtocol, MultipleBidiAndDatagramsAreTransportNeutral)
         EXPECT_NE(created[0], created[1]);
         EXPECT_TRUE(receive(Type::Datagram, 0, "whole"));
         EXPECT_EQ(datagrams.back(), "whole");
-        EXPECT_NE(connection->sendDataGram(reinterpret_cast<const uint8_t*>("reply"), 5), 0u);
+        EXPECT_NE(connection->sendDatagram(reinterpret_cast<const uint8_t*>("reply"), 5), 0u);
         EXPECT_EQ(sent.back(), encode(Type::Datagram, 0, "reply"));
     });
 }
@@ -480,10 +479,6 @@ TEST_F(WebSocketProtocol, RepeatedLocalEmptyFinPreservesQueuedBytes)
         EXPECT_EQ(discarded, (std::vector<uint64_t>{3}));
     });
 }
-
-
-
-
 
 TEST_F(WebSocketProtocol, LocalResetStaysAfterCommittedOpen)
 {

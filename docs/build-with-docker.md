@@ -67,8 +67,8 @@ access explicitly.
 ## Enable WSS for local testing
 
 Copy the [sample configuration](../etc/relay_example.cfg) to `etc/relay.cfg`.
-In that copy, set `WebSocket.listenAddress` to `0.0.0.0` for the container's
-network interface and set `WebSocket.listenPort` to `8801`. Keep `WebSocket.tls`
+In that copy, set `Transport.WebSocket.listenAddress` to `0.0.0.0` for the container's
+network interface and set `Transport.WebSocket.listenPort` to `8801`. Keep `Transport.WebSocket.tls`
 enabled. Run the command above with these additional Docker options before the
 image name:
 

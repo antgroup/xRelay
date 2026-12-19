@@ -21,7 +21,7 @@ async function main() {
   const options = {};
   if (quic) {
     if (url.protocol !== "quic:" || !url.port) throw new Error("The QUIC client needs a quic://host:port endpoint");
-    const binary = path.resolve(__dirname, "../build/src/quic_server/native_moq_client");
+    const binary = path.resolve(__dirname, "../build/src/transport/native_moq_client");
     options.WebSocketClass = nativeWebSocketClass([binary, url.hostname, url.port, url.hostname]);
   } else if (!["ws:", "wss:"].includes(url.protocol)) {
     throw new Error("The WS client needs a ws:// or wss:// endpoint");
@@ -59,7 +59,7 @@ async function main() {
   process.on("SIGTERM", stop);
   try {
     await client.connect(url.href, options);
-    await client.subscribeNamespace(peerNamespace);
+    await client.subscribeTracks(peerNamespace);
     await client.publish(track, alias);
     console.log(`Publishing demo/${role}/data and following ${peerNamespace.join("/")}/data`);
     for (let group = 1n; !stopping && client.state === "READY"; group++) {

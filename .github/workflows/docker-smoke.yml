@@ -35,15 +35,19 @@ jobs:
             --tag "$XRELAY_IMAGE" .
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$XRELAY_IMAGE")" = linux/amd64
 
-      - name: Run the container smoke test
-        id: smoke
+      - name: Install aiomoqt for draft-22 interoperability
+        run: |
+          python3 -m venv "$RUNNER_TEMP/interop"
+          "$RUNNER_TEMP/interop/bin/pip" install --only-binary=:all: aiomoqt==0.14.1 aiopquic==0.7.1
+
+      - name: Run smoke and draft-22 interoperability against the same relay
         run: |
           trap '
             docker logs xrelay-smoke || true
             docker rm -f xrelay-smoke-client xrelay-smoke >/dev/null 2>&1 || true
           ' EXIT
 
-          docker run --detach --name xrelay-smoke "$XRELAY_IMAGE"
+          docker run --detach --name xrelay-smoke --publish 127.0.0.1::8800/udp "$XRELAY_IMAGE" --ip 0.0.0.0
           port_hex=$(printf '%04X' 8800)
           for attempt in {1..30}; do
             if docker exec xrelay-smoke grep -Eq "^[[:space:]]*[0-9]+:[[:space:]]+[[:xdigit:]]+:${port_hex}[[:space:]]" /proc/net/udp; then
@@ -64,20 +68,9 @@ jobs:
             | tee "$RUNNER_TEMP/xrelay-smoke.log"
           grep -Fx 'SELF_CHECK: PASS' "$RUNNER_TEMP/xrelay-smoke.log"
 
-      - name: Run draft-14 protocol-control interoperability
-        run: |
-          # External test images use different user IDs for the shared report directory.
-          install -d -m 1777 build_test_result/interop
-          ./tests/interop/run-protocol-control-matrix.sh
-
-      - name: Run OpenMOQ object forwarding
-        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
-        run: |
-          docker compose -f tests/interop/docker-compose.yml \
-            --profile object-forwarding up \
-            --abort-on-container-exit --exit-code-from object-forwarding-test
-          test -s build_test_result/interop/object-forwarding-report.txt
-
-      - name: Clean up interoperability containers
-        if: ${{ always() && steps.smoke.outcome == 'success' }}
-        run: docker compose -f tests/interop/docker-compose.yml --profile object-forwarding down
+          endpoint=$(docker port xrelay-smoke 8800/udp)
+          port=${endpoint##*:}
+          failed=0
+          PATH="$RUNNER_TEMP/interop/bin:$PATH" ./tests/interop/run.sh "$port" || failed=1
+          ./tests/interop/run-quic.sh "$port" || failed=1
+          exit "$failed"
