@@ -9,36 +9,36 @@ xRelay 是一个 [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-i
 
 发布端和订阅端可以使用不同的传输协议收发同一条音频、视频或数据 Track。在[实时数据 Track 演示](docs/GettingStarted.zh-CN.md#实时数据-track-演示)中，原生 QUIC 客户端和 WebSocket 客户端互相订阅对方的 Track，每秒交换一次带时间戳的消息。
 
-**[在 Linux 上验证首次收发](docs/GettingStarted.zh-CN.md)** · [用 Docker 启动 Relay](docs/build-with-docker.md) · [查看客户端兼容性](docs/GettingStarted.zh-CN.md#客户端接入与协议版本)
+**[在 Linux 上完成首次发布与订阅](docs/GettingStarted.zh-CN.md)** · [用 Docker 启动 Relay](docs/build-with-docker.md) · [查看客户端兼容性](docs/GettingStarted.zh-CN.md#客户端接入与协议版本)
 
 ## 核心能力
 
-- **发布与订阅。** 将音频、视频或数据发布到具名 Track，xRelay 把对象转发给订阅该 Track 的客户端。
-- **Track 发现。** 客户端可以订阅 Namespace 前缀，发现已有和新发布的 Track。
+- **发布与订阅。** 发布端通过指定名称的 Track 发布音频、视频或数据。xRelay 将对象转发给订阅该 Track 的客户端。
+- **Track 发现。** 客户端可以订阅 Namespace 前缀，发现该前缀下已有及后续发布的 Track。
 - **对象获取。** 客户端可以通过 MoQ Fetch 从已连接的发布端获取指定范围的对象。
 - **双向消息。** 在同一房间内打开同名通道的客户端可以通过 xRelay 的 BIDI 扩展发送单播或广播消息。
 
-xRelay 支持 MoQ Transport draft-22 的部分语义。独立客户端 aiomoqt 验证原生 QUIC 和 WebTransport 的会话建立、命名空间发现、发布订阅和对象转发。WS/WSS 使用 xRelay 的 WebSocket 适配协议。
+xRelay 支持 MoQ Transport draft-22 的部分语义。[互通测试](tests/interop/README.zh-CN.md)使用 `aiomoqt` 验证原生 QUIC 和 WebTransport 下的会话建立、命名空间发现、发布订阅和对象转发。此外，xRelay 还通过原生 QUIC 与 `moq-go`、OpenMOQ 的 `moqx` 和 Meta 的 `moxygen` 进行互通测试。独立的集成测试负责验证 xRelay 的 WS/WSS 适配协议。
 
 ## 整体架构
 
-xRelay 将传输层 I/O 与 MoQ 路由逻辑分离。
+xRelay 将网络 I/O 与 MoQ 路由逻辑分离。传输线程负责收发数据、解析 MoQ 信令和媒体对象，并通过 Transport 将事件投递到应用 Reactor。MoQ 层在这里维护 Track 的发布订阅关系，并将媒体对象转发给相应的下游 Session。
 
-- **QuicServer 和 WebSocketServer。** QuicServer 管理原生 QUIC 和 WebTransport 连接，WebSocketServer 管理 WS/WSS 连接。每条连接的网络 I/O 由其所属的传输线程处理。
+- **QuicServer 和 WebSocketServer。** QuicServer 管理原生 QUIC 和 WebTransport 连接，WebSocketServer 管理 WS/WSS 连接。
 - **Transport。** Transport 在应用 Reactor 上将收到的事件分发给对应的 MoQ Session，并将待发送的数据投递到连接所属的传输线程。
-- **MoQ 层。** 该层管理 MoQ Session，根据 Namespace 和 Track 名称匹配发布与订阅关系，并将对象转发给下游 Session。
+- **MoQ 层。** 管理 MoQ Session，根据 Namespace 和 Track 名称将订阅请求与已发布的 Track 匹配。
 
 ![xRelay 整体架构，展示信令和媒体数据在传输线程与 MoQ 层之间的收发路径](docs/xrelay-architecture.drawio.png)
 
 ## 路线图
 
-- **发布容器运行镜像。** 将带版本标签的 xRelay 运行镜像发布到 GitHub Container Registry（GHCR），方便用户直接用 Docker 启动。
-- **公开性能基准。** 提供可复现的基准测试，记录不同订阅者数量下的对象转发吞吐和资源占用。
+- **发布容器镜像。** 将带版本标签的 xRelay 镜像发布到 GitHub Container Registry（GHCR），方便用户直接用 Docker 启动 xRelay。
+- **公开性能基准。** 提供可复现的基准测试，衡量不同订阅者规模下的对象转发吞吐量和资源占用。
 - **支持大规模组网。** 通过共享控制面发现发布源所在的 Relay，由多个 xRelay 节点协同转发 MoQ 对象。
 
 ## 文档
 
-- [配置与部署](docs/GettingStarted.zh-CN.md#配置与部署)：配置监听、TLS 和访问范围。xRelay 接受未经鉴权的客户端连接，部署时应限制在可信网络范围内。
+- [配置与部署](docs/GettingStarted.zh-CN.md#配置与部署)：配置监听地址、TLS 和访问范围。xRelay 接受未经鉴权的客户端连接，部署时应限制在可信网络范围内。
 - [互通测试](tests/interop/README.zh-CN.md)：查看与其他 MoQ 实现之间的信令互通和对象转发用例。
 - [传输线程](docs/TransportThreads.md)：了解连接归属、队列和事件分发。
 
