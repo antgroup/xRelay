@@ -182,8 +182,8 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                 }
                 else if (streamType_ == StreamType::SUBGROUP_HEADER_SG) {
                     currentObjectHeader_.properties.clear();
-                    ret = subgroupDecoder_.parseSubgroupObjectHeader(buffer_ + readPos_, available, currentObjectHeader_, subgroupOptions_,
-                                                                     connError_);
+                    ret =
+                        subgroupDecoder_.parseSubgroupObjectHeader(buffer_ + readPos_, available, currentObjectHeader_, subgroupOptions_, connError_);
                 }
                 if (!ret) {
                     break;
@@ -250,8 +250,8 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                         else {
                             MOQ_LOG_DEBUG("{}[process] onObjectPayload {} {} size:{}", logPrefix_, subgroupHeader_.logString(),
                                           currentObjectHeader_.logString(), payloadSize);
-                            mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + readPos_, payloadSize,
-                                                            endOfObject, streamEof);
+                            mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + readPos_, payloadSize, endOfObject,
+                                                            streamEof);
                         }
                     }
                     readPos_ += payloadSize;
