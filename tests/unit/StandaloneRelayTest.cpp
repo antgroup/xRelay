@@ -3869,6 +3869,72 @@ TEST_F(StandaloneRelayTest, NativeSubgroupUsesVi64AfterStreamClassification)
     EXPECT_EQ(receiver.objects, 1u);
 }
 
+TEST_F(StandaloneRelayTest, NativeReplaysEarlyRequestsOnlyAfterCompleteSetup)
+{
+    struct Receiver : StandaloneTestService::Ingress
+    {
+        std::vector<StreamId> messages;
+        void onMoqMessage(StreamId id, moq::Message&&, size_t) override
+        {
+            messages.push_back(id);
+        }
+    } receiver;
+    StandaloneTestConnection conn(100, QuicConnTypeQuicRaw);
+    conn.setIngressObserver(&receiver);
+    const uint8_t setup[] = {0xaf, 0, 0, 0};
+    const uint8_t request[] = {0x0d, 0, 4, 0, 0, 0, 0};
+    ASSERT_TRUE(conn.ingressStreamCreate(0, MCBidiStream, CreateDir::Passive, 4));
+    ASSERT_TRUE(conn.ingressData(0, request, sizeof(request), false, true));
+    ASSERT_TRUE(conn.ingressStreamCreate(2, MCUniStream, CreateDir::Passive, 4));
+    ASSERT_TRUE(conn.ingressData(2, setup, 3, false, true));
+    ASSERT_TRUE(conn.ingressStreamCreate(4, MCBidiStream, CreateDir::Passive, 4));
+    ASSERT_TRUE(conn.ingressData(4, request, 2, false, true));
+    ASSERT_TRUE(conn.ingressData(4, request + 2, sizeof(request) - 2, true, true));
+    EXPECT_TRUE(receiver.messages.empty());
+    ASSERT_TRUE(conn.ingressData(2, setup + 3, 1, false, true));
+    EXPECT_EQ(receiver.messages, (std::vector<StreamId>{2, 0, 4}));
+}
+
+TEST_F(StandaloneRelayTest, NativeDropsExpiredOrOversizedEarlyRequests)
+{
+    for (bool expire : {false, true}) {
+        StandaloneTestService::Ingress receiver;
+        StandaloneTestConnection conn(100, QuicConnTypeQuicRaw);
+        conn.setIngressObserver(&receiver);
+        ASSERT_TRUE(conn.ingressStreamCreate(5, MCBidiStream, CreateDir::Passive, 4));
+        const uint8_t first = 0x0d;
+        ASSERT_TRUE(conn.ingressData(5, &first, 1, false, true));
+        EXPECT_EQ(conn.closedResponseStreams, 0u);
+        if (expire) {
+            conn.scanIdleStreams(std::chrono::steady_clock::now() + std::chrono::minutes(1));
+        }
+        else {
+            std::vector<uint8_t> bytes(kCodec.maxMessageSize());
+            ASSERT_TRUE(conn.ingressData(5, bytes.data(), bytes.size(), false, true));
+        }
+        EXPECT_EQ(conn.closedResponseStreams, 1u);
+        EXPECT_FALSE(conn.isClosed());
+    }
+}
+
+TEST_F(StandaloneRelayTest, NativeEarlyRequestsShareOneBudgetAndReleaseItOnClose)
+{
+    StandaloneTestService::Ingress receiver;
+    StandaloneTestConnection conn(100, QuicConnTypeQuicRaw);
+    conn.setIngressObserver(&receiver);
+    for (StreamId id : {0, 4, 5})
+        ASSERT_TRUE(conn.ingressStreamCreate(id, MCBidiStream, CreateDir::Passive, 4));
+    const std::vector<uint8_t> bytes(kCodec.maxMessageSize());
+    ASSERT_TRUE(conn.ingressData(0, bytes.data(), bytes.size(), false, true));
+    ASSERT_TRUE(conn.ingressStreamClose(0));
+    ASSERT_TRUE(conn.ingressData(5, bytes.data(), 1, false, true));
+    ASSERT_TRUE(conn.ingressData(4, bytes.data(), bytes.size() - 1, false, true));
+    EXPECT_EQ(conn.closedResponseStreams, 0u);
+    ASSERT_TRUE(conn.ingressData(5, bytes.data(), 1, false, true));
+    EXPECT_EQ(conn.closedResponseStreams, 1u);
+    EXPECT_FALSE(conn.isClosed());
+}
+
 TEST_F(StandaloneRelayTest, NativeControlAndRequestStreamLifetimes)
 {
     struct Receiver : StandaloneTestService::Ingress
