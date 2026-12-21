@@ -20,6 +20,7 @@ ctest --test-dir build -L unit-lifecycle --output-on-failure --no-tests=error
 ./run_tests.sh unit
 
 if [ "${1:-}" = "--integration" ]; then
+    node --test tests/integration/transport/WebSocketMoqClientTest.js
     python3 tests/integration/transport/RunTransportIntegration.py
     ./run_tests.sh integration
 fi

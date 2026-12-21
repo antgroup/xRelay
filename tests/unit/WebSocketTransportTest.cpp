@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#include "quic_server/websocket/WebSocketTransport.h"
-#include "quic_server/reactor/Reactor.h"
+#include "transport/websocket/WebSocketTransport.h"
+#include "transport/reactor/Reactor.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -185,7 +185,7 @@ TEST(ReactorQueueTest, SustainedTasksYieldToTimer)
 {
     Observer observer;
     std::unique_ptr<Reactor> reactor(Reactor::create());
-    ASSERT_TRUE(reactor->enableQsynQueue(&observer, nullptr));
+    ASSERT_TRUE(reactor->enableQueue(&observer, nullptr));
     std::promise<void> complete;
     auto future = complete.get_future();
     std::atomic<bool> running{true};
@@ -277,8 +277,7 @@ TEST(WebSocketBudgetTest, ReceiveStreamReservationFollowsLastBusinessReceipt)
     auto receipt = budget->acquire({1, 2, 3, 4});
     ASSERT_TRUE(receipt);
     auto pending = std::make_shared<std::atomic<size_t>>(4);
-    receipt->streamReservation = std::shared_ptr<void>(pending.get(),
-        [pending](void*) { pending->fetch_sub(4); });
+    receipt->streamReservation = std::shared_ptr<void>(pending.get(), [pending](void*) { pending->fetch_sub(4); });
     auto streamCreateTask = receipt;
     auto streamDataTask = receipt;
     receipt.reset();

@@ -1,7 +1,7 @@
 # Relay end-to-end smoke tests
 
 `stress_pubsub_client` uses the pinned `alibaba/xquic` revision and xRelay's
-MoQ draft-14 codecs. See the [dependency versions and licenses](../../docs/Dependencies.md).
+MoQ draft-22 codecs. See the [dependency versions and licenses](../../docs/Dependencies.md).
 
 The two publish/subscribe smoke tests open separate publisher and subscriber connections for three tracks
 named `audio`, `video`, and `data`. Once all three subscriptions succeed, the
@@ -17,9 +17,11 @@ RELAY_TEST_JOBS=2 ./run_tests.sh integration
 
 CTest runs `integration.StressPubSubE2E` over native QUIC and
 `integration.WebTransportPubSubE2E` over WebTransport. The WebTransport test
-uses HTTP/3 extended CONNECT over `h3`, bidirectional control streams, and
-unidirectional media streams. It also checks the datagram's track and payload
-and waits for session-close callbacks on the publisher and subscriber.
+uses HTTP/3 extended CONNECT over `h3`. Each peer sends SETUP on its own
+unidirectional control stream. Each request uses a separate bidirectional
+stream. Media objects travel on unidirectional streams. The test also checks
+the datagram's track and payload and waits for session-close callbacks on
+the publisher and subscriber.
 Two additional QUIC cases check late subscribers and PUBLISH_DONE across
 overlapping subgroups, and FETCH cancellation followed by a new FETCH on the
 same connection. The default runner starts an isolated two-shard Relay with

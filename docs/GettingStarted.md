@@ -86,51 +86,67 @@ The `--port` and `--wsPort` overrides accept integers in `0..65535`; `0`
 disables the respective listener. Missing, malformed or out-of-range values
 are rejected with exit code `2`.
 
-Standalone, Relative Joining and Absolute Joining Fetch use a publisher connected to the same relay. xRelay does not cache objects.
+FETCH reads objects from a connected publisher in ascending or descending group order. xRelay does not cache objects.
 
 When responding to a relay-initiated Fetch, use the relay's original request
 ID. Only the endpoint that initiated a Fetch can cancel it.
 
-For a specific track, wait for publication to succeed before subscribing. A
-namespace subscription can be established first and receive later local
-publications. For a track with no known publisher, the relay tries publishers
+For a specific track, wait for publication to succeed before subscribing. Use
+`SUBSCRIBE_TRACKS` to follow a prefix before its tracks are published. For a track with no known publisher, the relay tries publishers
 that announced the exact namespace, or falls back to matching prefixes if
-there is no exact match. A subscription is rejected if all selected publishers
-fail. A Fetch requires a known track publisher.
+there is no exact match. By default the relay rejects the subscription when
+no publisher is available. Set `RENDEZVOUS_TIMEOUT` in milliseconds to wait
+for a publisher. The relay caps the wait at 10 seconds and returns `TIMEOUT`
+if no publisher accepts.
+
+## Draft-22 loopback test
+
+Build with `BUILD_TESTING=ON` and run the following commands from the repository root.
+
+```sh
+cmake --build build --target relay_lifecycle_tests
+ctest --test-dir build -R 'NativeQuicTest|NativeSetupAndIndependentRequestsOverQuic' --output-on-failure --no-tests=error
+```
+
+The tests start a local relay and two native QUIC clients using ALPN `moqt-22`. They cover PUBLISH and SUBSCRIBE, pause and resume, alias rewriting, object properties, datagrams and PUBLISH_DONE.
+
+- SUBSCRIBE_NAMESPACE reports namespace suffixes. SUBSCRIBE_TRACKS delivers matching tracks on separate PUBLISH streams. When there is no local publisher, the relay routes SUBSCRIBE to namespace owners, preferring exact matches.
+- TRACK_STATUS reports locally known tracks. FETCH forwards the requested group order to a connected publisher. The tests cover data arriving before FETCH_OK, cancellation and upstream errors.
 
 ## Client access and protocol versions
 
-The first release (`0.1.0`) negotiates [MOQT draft-14](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-14)
-on all three access paths. The client must offer `0xff00000e` in `CLIENT_SETUP`.
-The relay ignores unrecognized SETUP parameters.
+All three paths use [MOQT draft-22](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html). Each peer sends SETUP on its own unidirectional control stream. Each request uses a separate bidirectional stream. A session supports one direct subscription per track.
 
-xRelay implements a subset of draft-14.
-Known gaps include `TRACK_STATUS`, authorization tokens, request-credit
-enforcement, and per-subscriber object filtering by location.
+- `SUBSCRIBE` supports all six location filter types, including relative starts, inclusive ranges and Next Object. Each subscriber filters live objects independently. A lower start does not replay earlier objects.
+- A subscription `REQUEST_UPDATE` can change forwarding, subscriber priority and the location filter together. The relay records priority without guaranteeing a scheduling order. Changes apply at object boundaries.
+- A standalone `FETCH` goes to one publisher. The relay prefers the current track publisher, then a publisher that announced the exact namespace, then one that announced the longest matching prefix. It considers all prefixes announced by each active session. A `FETCH` does not start a live subscription. A `REQUEST_UPDATE` can change `SUBSCRIBER_PRIORITY` on the same FETCH stream.
+- Use `TRACK_NAMESPACE_PREFIX` in a `REQUEST_UPDATE` to move a `SUBSCRIBE_NAMESPACE` or `SUBSCRIBE_TRACKS` request. The relay reports existing matches under the new prefix and keeps established track subscriptions open. Overlap with another request of the same type in the session ends the updated request with `PREFIX_OVERLAP`.
+- If a publisher is replaced while a `SUBSCRIBE_TRACKS` client is still deciding whether to accept a `PUBLISH`, xRelay cancels the old request and sends a new `PUBLISH` for the matching track. A late response cannot trigger other `PUBLISH` messages.
+- The relay passes `NEW_GROUP_REQUEST` upstream when subscribing. On an established track, it forwards new requests only when the publisher advertises `DYNAMIC_GROUPS=1` and suppresses redundant requests.
+- xRelay advertises a limit of 64 filter ranges. Subscriptions and FETCH can filter by subgroup, object ID, publisher priority and numeric object properties. `SUBSCRIBE_TRACKS` can filter by numeric track properties.
+- Set `INCLUDE_PROPERTIES=0` on SUBSCRIBE, TRACK_STATUS, FETCH or SUBSCRIBE_TRACKS to omit track properties in the response or matching PUBLISH messages. Property filters still apply.
+- To request historical objects alongside live delivery, include `FILL_PARAMETERS` in a subscription or its update. Each fill uses the triggering request ID and ends at or before the largest known object. The publisher must be online. Fill waits up to 10 seconds by default. With `FILL_TIMEOUT=0`, the relay reports a timed-out gap for a known unavailable range without waiting upstream. A timeout resets only the fetch stream if an object is incomplete or the remaining gap cannot be encoded within the last group. Live delivery continues.
+- Object delivery deadlines apply when sending headers, payloads and datagrams. The subgroup timer starts at FIN. On expiry, xRelay asks xquic to reset any remaining stream. For native QUIC and WebTransport, xquic rejects the reset if all data is already acknowledged. The stream close callback can arrive later.
+- A control-stream GOAWAY drains the session. Clients reconnect and recreate requests. A request-stream GOAWAY affects just that request. A nonzero timeout lets the sender reset that stream with `GOING_AWAY` on expiry.
+- xRelay reissues its own SUBSCRIBE and PUBLISH on the same session after the old stream closes. It retries a FETCH before forwarding its first object. Once delivery starts, it passes the hint downstream for standalone FETCH and lets an in-progress Fill finish or time out.
+- Sessions still allow anonymous access. xRelay handles token framing and aliases with a 16 KiB cache per session. It does not verify identities or enforce access rules.
 
 The table uses the sample UDP port and WebSocket path, with TCP port `8801` as an opt-in example.
 
 | Access path | Endpoint and startup configuration | Recommended test client and verified scope |
 | --- | --- | --- |
-| Native QUIC | `moqt://<host>:8800` over UDP, ALPN `moq-00`. Set `QServer.listenAddress` and `QServer.listenPort`, or use `--ip` and `--port`. | Start with the bundled draft-14 `stress_pubsub_client`. The smoke test checks sequence numbers and exact payloads for audio, video and Data objects. The raw QUIC interoperability suite also covers control messages with pinned draft-14 builds of Cloudflare `moq-rs`, `aiomoqt` and Meta `moxygen`, plus object forwarding with the OpenMOQ test runner. |
-| WebTransport | `https://<host>:8800/moq` with HTTP/3 extended CONNECT over `h3`. Shares the UDP listener and TLS configuration with native QUIC. `/moq` is the path used by the smoke client. | The bundled draft-14 `stress_pubsub_client -w` checks streamed objects and a datagram. Chrome 157 was also verified for CONNECT, MoQ draft-14 SETUP, and session close. |
-| WS/WSS | Enable the listener with `--wsPort 8801` for `wss://127.0.0.1:8801/ws`. Set `WebSocket.tls = false` to use `ws://` in local tests. | Use the bundled draft-14 [JavaScript test client](../tests/integration/transport/WebSocketMoqClient.js) with Node.js 22 in the integration runner. Both directions between native QUIC and each of WS and WSS have been tested for media, datagrams, Namespace, Fetch and BIDI. |
+| Native QUIC | `moqt://<host>:8800` over UDP, ALPN `moqt-22`. Set `Transport.Quic.listenAddress` and `Transport.Quic.listenPort`, or use `--ip` and `--port`. | Use `stress_pubsub_client` to verify sequence numbers and payloads for audio, video and data objects. |
+| WebTransport | `https://<host>:8800/moq` with HTTP/3 extended CONNECT over `h3`. Shares the UDP listener and TLS configuration with native QUIC. `/moq` is the path used by the smoke client. | Offer `"moqt-22"` in `WT-Available-Protocols` during CONNECT. Run `stress_pubsub_client -w` to check streams and datagrams. |
+| WS/WSS | Enable the listener with `--wsPort 8801` for `wss://127.0.0.1:8801/ws`. Set `Transport.WebSocket.tls = false` to use `ws://` in local tests. | Use the bundled [JavaScript test client](../tests/integration/transport/WebSocketMoqClient.js) with Node.js 22 in the integration runner. Both directions between native QUIC and each of WS and WSS have been tested for media, datagrams, Namespace, Fetch and BIDI. |
 
-WS and WSS require the `xlink-moq14-wss-v1` WebSocket subprotocol. This
+WS and WSS require the `xlink-moq22-wss-v1` WebSocket subprotocol. This
 xRelay adapter carries one binary envelope per WebSocket message. It uses
 logical stream IDs for control and object data, with explicit FIN and reset
 messages. MoQ datagrams are carried as binary messages over the same reliable
 TCP connection. Complete MOQT SETUP before sending objects or datagrams. A
-client must implement this mapping to use WS/WSS. See the [wire codec](../src/quic_server/websocket/WebSocketCodec.cpp).
+client must implement this mapping to use WS/WSS. See the [wire codec](../src/transport/websocket/WebSocketCodec.cpp).
 
-Draft-14 preserves the existing relay's protocol baseline and has repeatable
-interop tests against independent implementations. The external targets for
-this release are the draft-14 client builds pinned in the
-[interop configuration](../tests/interop/docker-compose.yml). For later drafts,
-the plan is to select a version shared by the target clients, verify setup,
-publish/subscribe and object forwarding for each advertised transport, and
-list the supported drafts, client builds and transports in the release notes.
-Clients that offer only newer drafts cannot complete MOQT SETUP with `0.1.0`.
+Run the [aiomoqt interop tests](../tests/interop/README.md) over native QUIC and WebTransport.
 
 ## BIDI message routing
 
@@ -149,18 +165,33 @@ Example: [etc/relay_example.cfg](../etc/relay_example.cfg).
 
 | Section | Setting | Purpose |
 | --- | --- | --- |
-| QServer | listenAddress / listenPort | Shared UDP address and port for native QUIC and WebTransport |
-| QServer | certFile / certKey | TLS certificate and private key paths |
-| WebSocket | listenAddress / listenPort / path | TCP listen address, port and upgrade path. Port `0` disables WS/WSS. The sample binds to `127.0.0.1` and uses path `/ws`. |
-| WebSocket | tls | `true` (the sample default) selects WSS using `QServer.certFile` and `QServer.certKey`. `false` selects plain WS. |
-| WebSocket | allowedOrigins | Exact list of allowed HTTP Origins. An empty list allows any Origin. |
-| Relay | relayId | Local log identifier |
-| Relay | logDir / logKeepTime / logMaxCount | Local log directory and retention policy |
-| Relay | logRelayLevel / logXquicLevel | Log levels |
+| Relay | id | Local log identifier |
 | Relay | maxConnections / maxSessionResources | Connection limit / state-entry limit per Session; both default to 256 |
+| Transport | certFile / certKey | TLS certificate and private key paths |
+| Transport.Quic | listenAddress / listenPort | Shared UDP address and port for native QUIC and WebTransport |
+| Transport.Quic | threads | QUIC workers. Set 0 for automatic selection, up to 16. |
+| Transport.WebSocket | listenAddress / listenPort / path | TCP listen address, port and upgrade path. Port `0` disables WS/WSS. The default bind address is `127.0.0.1` and the default path is `/ws`. |
+| Transport.WebSocket | tls | `true` (the sample default) selects WSS using `Transport.certFile` and `Transport.certKey`. `false` selects plain WS. |
+| Transport.WebSocket | allowedOrigins | Exact list of allowed HTTP Origins. An empty list allows any Origin. |
+| Transport.WebSocket | threads | WS/WSS threads. Set 0 for automatic selection, up to 32. |
+| Transport.WebSocket | maxConnections | WS/WSS connection limit, default 1023. The global Relay limit also applies. |
+| Transport.WebSocket | maxMessageBytes | Maximum size of one complete WebSocket message, including the envelope. Default 1 MiB, minimum 10 bytes. |
+| Transport.WebSocket | maxPendingBytes | Pending bytes per connection, counted separately for send and receive. Default 2 MiB. Must be at least `maxMessageBytes`. |
+| Transport.WebSocket | maxPendingMessages | Pending messages per connection in each direction, including empty messages. Default 128, minimum 2. |
+| Transport.WebSocket | maxStreams | Maximum concurrent streams per connection, counting locally and remotely opened streams together. Default 256, minimum 1. |
+| Transport.WebSocket | maxStreamPendingBytes | Pending bytes per stream in each direction. Default 256 KiB, minimum 1 byte. |
+| Transport.WebSocket | timeoutSecs | Timeout for the handshake, an incomplete incoming message or a stalled write. Default 30 seconds, range 1–3600. |
+| Log | dir / keepDays / maxFiles | Log directory, retention in days (≥ 0) and file limit (≥ 1). Setting `keepDays = 0` disables age-based cleanup. The file limit still applies. |
+| Log | relayLevel / xquicLevel | Relay accepts levels 0–6 and xquic accepts 1–5. |
+
+Enter byte limits as integer byte counts. For example, 1 MiB is `1048576`.
+
+Unknown settings, incorrect types and out-of-range values stop startup. The error identifies the setting and line number. After startup, check the summary for the effective `Relay.id`, listener addresses and thread counts after command-line overrides.
+
+When upgrading, copy your settings into the new example. The relay requires `Relay`, `Transport` and `Transport.Quic`. Configurations using the old top-level `QServer` section will fail to start. `Transport.WebSocket` and `Log` are optional.
 
 Set listener addresses explicitly for deployment and restrict network access to
-trusted clients. Set `WebSocket.allowedOrigins` to the exact trusted origins when
+trusted clients. Set `Transport.WebSocket.allowedOrigins` to the exact trusted origins when
 enabling browser access. Configuration and TLS files are read at startup. Restart
 the relay after replacing the certificate and key.
 

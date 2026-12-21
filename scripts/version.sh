@@ -32,7 +32,7 @@ if [ "$(printf '%s\n' "$git_sha" | wc -l)" -ne 1 ] ||
 fi
 build_date="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-cat > src/Version.c <<EOF
+cat > "$1" <<EOF
 const char *relay_build_version = "${version}";
 const char *relay_build_git_sha = "${git_sha}";
 const char *relay_build_git_time = "${build_date}";

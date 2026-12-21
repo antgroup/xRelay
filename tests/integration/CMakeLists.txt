@@ -22,10 +22,10 @@ if(ENABLE_ASAN)
     add_link_options(-fsanitize=address)
 endif()
 add_executable(stress_pubsub_client StressPubSubClient.cpp
-    ${ROOT}/src/MoqMessage.cpp ${ROOT}/src/util/logger/MoqLogger.cpp)
+    ${ROOT}/src/protocol/MoqCodec.cpp ${ROOT}/src/util/Logger.cpp)
 target_include_directories(stress_pubsub_client PRIVATE
-    ${ROOT}/src ${ROOT}/src/common ${ROOT}/src/quic_server
-    ${ROOT}/src/util/moq ${ROOT}/src/util/json ${ROOT}/src/util/logger
+    ${ROOT}/src
+    ${ROOT}/third_party/json
     ${ROOT}/third_party/spdlog/include ${XQUIC_SOURCE_DIR}/include
     ${XQUIC_SOURCE_DIR}/include/xquic)
 target_link_libraries(stress_pubsub_client PRIVATE

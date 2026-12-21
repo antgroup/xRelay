@@ -19,7 +19,6 @@ fi
 
 is_own_source() {
     case $1 in
-        src/util/json/*) return 1 ;;
         src/*|tests/*)
             case $1 in
                 *.c|*.cpp|*.h|*.hpp) return 0 ;;

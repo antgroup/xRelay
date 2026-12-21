@@ -52,13 +52,7 @@ set(RELAY_TEST_INCLUDE_DIRS
     ${PROJECT_ROOT}/third_party
     ${PROJECT_ROOT}
     ${PROJECT_ROOT}/src
-    ${PROJECT_ROOT}/src/quic_server
-    ${PROJECT_ROOT}/src/quic_server/reactor
-    ${PROJECT_ROOT}/src/common
-    ${PROJECT_ROOT}/src/util/config
-    ${PROJECT_ROOT}/src/util/json
-    ${PROJECT_ROOT}/src/util/logger
-    ${PROJECT_ROOT}/src/util/moq
+    ${PROJECT_ROOT}/third_party/json
     ${PROJECT_ROOT}/third_party/spdlog/include
     ${PROJECT_ROOT}/third_party/boringssl/include
     ${PROJECT_ROOT}/build_deps/xquic-src
@@ -68,21 +62,22 @@ set(RELAY_TEST_INCLUDE_DIRS
 
 # Compile production sources shared by multiple test executables only once.
 add_library(relay_test_logger_objects OBJECT
-    ${PROJECT_ROOT}/src/util/logger/MoqLogger.cpp
+    ${PROJECT_ROOT}/src/util/Logger.cpp
 )
 target_include_directories(relay_test_logger_objects PRIVATE ${RELAY_TEST_INCLUDE_DIRS})
 
 add_executable(relay_protocol_tests
     FetchControlTest.cpp
+    RequestManagerTest.cpp
+    ${PROJECT_ROOT}/src/relay/RequestManager.cpp
     BizCodecTest.cpp
-    SubscribeUpdateCodecTest.cpp
-    NamespaceControlCodecTest.cpp
+    MoqCodecTest.cpp
     MediaObjectCodecTest.cpp
-    ${PROJECT_ROOT}/src/MoqMessage.cpp
-    ${PROJECT_ROOT}/src/biz/MoqBizParser.cpp
-    ${PROJECT_ROOT}/src/MoqStream.cpp
-    ${PROJECT_ROOT}/src/quic_server/util/Util.cpp
-    ${PROJECT_ROOT}/src/biz/MoqTrackNameUtil.cpp
+    ${PROJECT_ROOT}/src/protocol/MoqCodec.cpp
+    ${PROJECT_ROOT}/src/relay/biz/BizCodec.cpp
+    ${PROJECT_ROOT}/src/protocol/MoqStream.cpp
+    ${PROJECT_ROOT}/src/util/Util.cpp
+    ${PROJECT_ROOT}/src/relay/biz/BizTrackNameUtil.cpp
     $<TARGET_OBJECTS:relay_test_logger_objects>
 )
 

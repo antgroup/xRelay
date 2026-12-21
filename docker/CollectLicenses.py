@@ -16,7 +16,7 @@ licenses = {
     "build_deps/libwebsockets-src/LICENSE": "libwebsockets.LICENSE",
     "third_party/libconfig/COPYING.LIB": "libconfig.COPYING.LIB",
     "third_party/spdlog/LICENSE": "spdlog.LICENSE",
-    "src/util/json/LICENSE.CJsonObject": "CJsonObject.LICENSE",
+    "third_party/json/LICENSE.CJsonObject": "CJsonObject.LICENSE",
     "docs/Dependencies.md": "Dependencies.md",
 }
 for source, name in licenses.items():
@@ -26,7 +26,7 @@ headers = {
     "third_party/libconfig/lib/libconfigcpp.cc": "libconfig.COPYRIGHT",
     "build_deps/xquic-src/src/transport/xqc_conn.c": "xquic.COPYRIGHT",
     "third_party/spdlog/include/spdlog/fmt/bundled/format.h": "fmt.LICENSE",
-    "src/util/json/cJSON.c": "cJSON.LICENSE",
+    "third_party/json/cJSON.c": "cJSON.LICENSE",
     "build_deps/libwebsockets-src/lib/misc/sha-1.c": "libwebsockets-sha1.LICENSE",
     "build_deps/libwebsockets-src/lib/misc/ieeehalfprecision.c": "libwebsockets-ieeehalfprecision.LICENSE",
 }
