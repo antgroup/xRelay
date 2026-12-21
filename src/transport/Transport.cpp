@@ -538,10 +538,14 @@ public:
     {
         return writeSubgroup(id, [subgroup](Connection& conn) { return conn.relaySubgroupBegin(subgroup); });
     }
-    ssize_t relayObjectHeader(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
+    ssize_t
+    relayObjectBegin(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, const SharedPayload& payload, bool fin) override
     {
+        if (!payload || (payload->size() > static_cast<size_t>(config_.websocket.maxPendingBytes) && webSocket(id)))
+            return -1;
         return writeSubgroup(
-            id, [subgroup, object](Connection& conn) { return conn.relayObjectHeader(subgroup, object); }, propertyBytes(object.properties));
+            id, [subgroup, object, payload, fin](Connection& conn) { return conn.relayObjectBegin(subgroup, object, payload, fin); },
+            propertyBytes(object.properties) + payload->size());
     }
     ssize_t relayObjectStatus(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
@@ -913,10 +917,15 @@ public:
     {
         postIngress([=](ConnectionObserver& observer) { observer.onSubgroupBegin(stream, subgroup, options, publicationId); });
     }
-    void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
+    void onObjectBegin(MediaStreamContext stream,
+                       const SubgroupHeader& subgroup,
+                       const SubgroupObjectHeader& object,
+                       const SharedPayload& payload,
+                       bool complete,
+                       bool fin) override
     {
-        postFanout([=](ConnectionObserver& observer) { observer.onObjectHeader(stream, subgroup, object); },
-                   sizeof(object) + propertyBytes(object.properties));
+        postFanout([=](ConnectionObserver& observer) { observer.onObjectBegin(stream, subgroup, object, payload, complete, fin); },
+                   sizeof(object) + propertyBytes(object.properties) + payload->size());
     }
     void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {

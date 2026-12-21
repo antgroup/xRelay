@@ -67,12 +67,25 @@ public:
         subgroupBegins.push_back(header);
     }
 
-    void onObjectHeader(const SubgroupHeader& header, const SubgroupObjectHeader& object) override
+    void onObjectBegin(const SubgroupHeader& header, const SubgroupObjectHeader& object, const uint8_t* data, size_t size, bool complete, bool fin)
+        override
     {
         objectHeaders.push_back(header);
         objects.push_back(object);
+        fragments.emplace_back(data, data + size);
+        completed.push_back(complete);
+        fins.push_back(fin);
     }
 
+    void onObjectPayload(const SubgroupHeader&, const SubgroupObjectHeader&, const uint8_t* data, size_t size, bool complete, bool fin) override
+    {
+        fragments.emplace_back(data, data + size);
+        completed.push_back(complete);
+        fins.push_back(fin);
+    }
+
+    std::vector<std::vector<uint8_t>> fragments;
+    std::vector<bool> completed, fins;
     std::vector<SubgroupHeader> subgroupBegins;
     std::vector<SubgroupHeader> objectHeaders;
     std::vector<SubgroupObjectHeader> objects;
@@ -85,7 +98,38 @@ TEST(MediaObjectCodecTest, EmptyNormalObjectReachesFinAtTheObjectBoundary)
     MoqMediaStream stream(kCodec, 1, 0x10, &callback, "[test]");
     EXPECT_EQ(stream.process(bytes.data(), bytes.size(), true), ErrorCode::NO_ERROR);
     EXPECT_EQ(callback.objectHeaders.size(), 1u);
+    EXPECT_EQ(callback.fragments, (std::vector<std::vector<uint8_t>>{{}}));
+    EXPECT_EQ(callback.completed, std::vector<bool>{true});
+    EXPECT_EQ(callback.fins, std::vector<bool>{true});
     EXPECT_EQ(stream.parseState_, MoqMediaStream::ParseState::STREAM_FIN_DELIVERED);
+}
+
+TEST(MediaObjectCodecTest, ObjectBeginIncludesOnlyAvailableBytesOfThisObject)
+{
+    const uint8_t bytes[] = {1, 2, 128, 0, 3, 'a', 'b', 'c', 0, 1, 'd'};
+    for (size_t split = 5; split <= 8; ++split) {
+        SCOPED_TRACE(split);
+        CapturingMediaCallback callback;
+        MoqMediaStream stream(kCodec, 1, 0x10, &callback, "[test]");
+        ASSERT_EQ(stream.process(bytes, split, false), ErrorCode::NO_ERROR);
+        ASSERT_EQ(callback.objects.size(), 1u);
+        EXPECT_EQ(callback.objects.front().payloadLeft, 8 - split);
+        ASSERT_EQ(callback.fragments.size(), 1u);
+        EXPECT_EQ(callback.fragments.front(), std::vector<uint8_t>(bytes + 5, bytes + split));
+        EXPECT_EQ(callback.completed.front(), split == 8);
+        EXPECT_FALSE(callback.fins.front());
+        ASSERT_EQ(stream.process(bytes + split, sizeof(bytes) - split, true), ErrorCode::NO_ERROR);
+        EXPECT_EQ(callback.objects.size(), 2u);
+        ASSERT_EQ(callback.fragments.size(), split < 8 ? 3u : 2u);
+        if (split < 8) {
+            EXPECT_EQ(callback.fragments[1], std::vector<uint8_t>(bytes + split, bytes + 8));
+            EXPECT_TRUE(callback.completed[1]);
+            EXPECT_FALSE(callback.fins[1]);
+        }
+        EXPECT_EQ(callback.fragments.back(), std::vector<uint8_t>{'d'});
+        EXPECT_TRUE(callback.completed.back());
+        EXPECT_TRUE(callback.fins.back());
+    }
 }
 
 TEST(MediaObjectCodecTest, FragmentedSubgroupWithoutPriorityKeepsPropertiesLocalToEachObject)

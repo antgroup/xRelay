@@ -89,7 +89,12 @@ public:
         {
             subgroup = stream;
         }
-        void onObjectHeader(MediaStreamContext stream, const SubgroupHeader&, const SubgroupObjectHeader&) override
+        void onObjectBegin(MediaStreamContext stream,
+                           const SubgroupHeader& group,
+                           const SubgroupObjectHeader& object,
+                           const SharedPayload& payload,
+                           bool complete,
+                           bool fin) override
         {
             auto* gate = peer.mediaGate.load();
             if (gate->executed.fetch_add(1) == 0) {
@@ -101,6 +106,7 @@ public:
                 gate->entered.set_value();
                 gate->gate.wait_for(12s);
             }
+            onObjectPayload(stream, group, object, payload, complete, fin);
         }
         void onObjectPayload(MediaStreamContext stream, const SubgroupHeader&, const SubgroupObjectHeader&, const SharedPayload& payload, bool, bool)
             override

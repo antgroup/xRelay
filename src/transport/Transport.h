@@ -228,7 +228,8 @@ public:
     virtual std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) = 0;
     virtual void releaseSubgroups(uint64_t id, uint64_t alias) = 0;
     virtual ssize_t relaySubgroupBegin(uint64_t conn, const SubgroupHeader& subgroup) = 0;
-    virtual ssize_t relayObjectHeader(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) = 0;
+    virtual ssize_t
+    relayObjectBegin(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, const SharedPayload& payload, bool fin) = 0;
     virtual ssize_t relayObjectStatus(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) = 0;
     virtual ssize_t relayObjectPayload(uint64_t conn, const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin) = 0;
     virtual ssize_t relayEndOfStream(uint64_t conn, const SubgroupHeader& subgroup) = 0;

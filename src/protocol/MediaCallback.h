@@ -12,7 +12,10 @@ public:
         return true;
     }
     virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options) {}
-    virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header) {}
+    virtual void
+    onObjectBegin(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header, const uint8_t* data, size_t size, bool complete, bool fin)
+    {
+    }
     virtual void onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& header) {}
     virtual void onObjectPayload(const SubgroupHeader& subGroupHeader,
                                  const SubgroupObjectHeader& objectHeader,

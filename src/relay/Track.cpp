@@ -356,9 +356,13 @@ void Track::onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions&
     }
 }
 
-void Track::onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader)
+void Track::onObjectBegin(const SubgroupHeader& subGroupHeader,
+                          const SubgroupObjectHeader& objectHeader,
+                          const SharedPayload& payload,
+                          bool complete,
+                          bool fin)
 {
-    MOQ_LOG_DEBUG("[Track][onObjectHeader] ns:{} track:{} {} {} subs:{}", trackNamespace_.describe(), trackName_, subGroupHeader.logString(),
+    MOQ_LOG_DEBUG("[Track][onObjectBegin] ns:{} track:{} {} {} subs:{}", trackNamespace_.describe(), trackName_, subGroupHeader.logString(),
                   objectHeader.logString(), subscribers_.size());
 
     for (auto& subscriber : subscribers_) {
@@ -368,9 +372,12 @@ void Track::onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupO
         }
 
         // A change to Forward or Location applies only to subsequent object headers.
-        if (subscriber.session->relayObjectHeader(timedSubgroup(subGroupHeader, publisher_, subscriber, false), objectHeader) > 0)
+        const auto outgoing = timedSubgroup(subGroupHeader, publisher_, subscriber, false);
+        if (subscriber.session->relayObjectBegin(outgoing, objectHeader, payload, fin) > 0 && !complete)
             subscriber.activeSubgroups.emplace(subGroupHeader.groupId, subGroupHeader.subgroupId);
     }
+    if (complete)
+        publisher_.updateLargest(AbsoluteLocation{subGroupHeader.groupId, objectHeader.objectId});
 }
 
 void Track::onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader)

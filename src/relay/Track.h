@@ -228,7 +228,11 @@ public:
     void sendUpdateToPublisher();
 
     virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options);
-    virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader);
+    virtual void onObjectBegin(const SubgroupHeader& subGroupHeader,
+                               const SubgroupObjectHeader& objectHeader,
+                               const SharedPayload& payload,
+                               bool complete,
+                               bool fin);
     virtual void onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader);
     virtual void onObjectPayload(const SubgroupHeader& subGroupHeader,
                                  const SubgroupObjectHeader& header,

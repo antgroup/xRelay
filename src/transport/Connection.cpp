@@ -538,12 +538,17 @@ void Connection::onSubgroupBegin(const SubgroupHeader& subgroup, const SubgroupO
         ingressObserver_->onSubgroupBegin(activeMedia_, subgroup, options, publicationId);
 }
 
-void Connection::onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+void Connection::onObjectBegin(const SubgroupHeader& subgroup,
+                               const SubgroupObjectHeader& object,
+                               const uint8_t* data,
+                               size_t size,
+                               bool complete,
+                               bool fin)
 {
     if (!ownsInboundSubgroup(subgroup))
         return;
     if (ingressAccepted_)
-        ingressObserver_->onObjectHeader(activeMedia_, subgroup, object);
+        ingressObserver_->onObjectBegin(activeMedia_, subgroup, object, copyObjectPayload(data, size), complete, fin);
 }
 
 void Connection::onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
@@ -713,7 +718,7 @@ ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
     return sent;
 }
 
-ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin)
+ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin, const SharedPayload& initial)
 {
     const auto key = subgroupKey(subgroup);
     const auto it = subgroups_.find(key);
@@ -739,24 +744,34 @@ ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, Subgroup
         expanded.resize(MEDIA_BUFFER_NAX_LEN + 16);
         encoded = codec_.encodeObjectHeader(expanded.data(), expanded.size(), subgroup, object);
     }
-    const auto sent = encoded > 0 ? sendStreamOnReactor(stream, {expanded.empty() ? bytes : expanded.data(), static_cast<size_t>(encoded)}, fin) : -1;
+    // Keep the first fragment intact so a separate write can share it without an offset.
+    const bool hasPayload = initial && !initial->empty();
+    const bool combine = hasPayload && transType() == QuicConnTypeQuicRaw && expanded.empty() && encoded > 0 &&
+                         initial->size() <= sizeof(bytes) - static_cast<size_t>(encoded);
+    if (combine) {
+        std::copy_n(initial->data(), initial->size(), bytes + encoded);
+        encoded += initial->size();
+    }
+    const bool separate = hasPayload && !combine;
+    const auto sent =
+        encoded > 0 ? sendStreamOnReactor(stream, {expanded.empty() ? bytes : expanded.data(), static_cast<size_t>(encoded)}, fin && !separate) : -1;
     if (sent <= 0) {
         closeStreamOnReactor(id);
         return -1;
     }
-    if (fin)
+    if (fin && !separate)
         subgroups_.erase(key);
     else if (auto* live = findStream(id))
         live->lastObjectId_ = object.objectId;
-    return sent;
+    return separate ? relayObjectPayload(subgroup, initial, fin) : sent;
 }
 
-ssize_t Connection::relayObjectHeader(const SubgroupHeader& subgroup, SubgroupObjectHeader object)
+ssize_t Connection::relayObjectBegin(const SubgroupHeader& subgroup, SubgroupObjectHeader object, const SharedPayload& payload, bool fin)
 {
     const auto opened = relaySubgroupBegin(subgroup);
     if (opened <= 0)
         return opened;
-    return relaySubgroupObject(subgroup, object, false);
+    return relaySubgroupObject(subgroup, object, fin, payload);
 }
 
 ssize_t Connection::relayObjectStatus(const SubgroupHeader& subgroup, SubgroupObjectHeader object)

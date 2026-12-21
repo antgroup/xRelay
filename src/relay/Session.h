@@ -172,7 +172,12 @@ public:
     bool sendRequestUpdate(const SubscribeUpdate& subscribeUpdate);
 
     void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publicationId) override;
-    void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
+    void onObjectBegin(MediaStreamContext stream,
+                       const SubgroupHeader& subgroup,
+                       const SubgroupObjectHeader& object,
+                       const SharedPayload& payload,
+                       bool complete,
+                       bool fin) override;
     void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
     void onObjectPayload(MediaStreamContext stream,
                          const SubgroupHeader& subgroup,
@@ -188,7 +193,7 @@ public:
                           bool before) override;
     // from relay
     int relaySubgroupBegin(const SubgroupHeader& header);
-    int relayObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
+    int relayObjectBegin(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, const SharedPayload& payload, bool fin);
     int relayObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
     int relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin);
     int relayEndOfStream(const SubgroupHeader& subgroup);

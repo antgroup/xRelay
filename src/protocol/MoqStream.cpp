@@ -206,70 +206,39 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                         mediaObserver_->onFetchObjectHeader(fetchRequestId_, streamId_, currentFetchObjectHeader_);
                     if (currentFetchObjectHeader_.payloadLength)
                         parseState_ = ParseState::OBJECT_PAYLOAD;
+                    break;
                 }
-                else if (currentObjectHeader_.objectStatus == ObjectStatus::NORMAL) {
-                    currentObjectHeader_.payloadLeft = currentObjectHeader_.payloadLength;
-                    if (mediaObserver_) {
-                        MOQ_LOG_DEBUG("{}[process] onObjectHeader {} {}", logPrefix_, subgroupHeader_.logString(), currentObjectHeader_.logString());
-                        mediaObserver_->onObjectHeader(subgroupHeader_, currentObjectHeader_);
-                    }
-                    if (currentObjectHeader_.payloadLength == 0) {
-                        if (mediaObserver_)
-                            mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + readPos_, 0, true, false);
-                    }
-                    else {
-                        parseState_ = ParseState::OBJECT_PAYLOAD;
-                    }
-                }
-                else {
-                    if (mediaObserver_) {
-                        MOQ_LOG_DEBUG("{}[process] onObjectStatus {} {}", logPrefix_, subgroupHeader_.logString(), currentObjectHeader_.logString());
+                if (currentObjectHeader_.objectStatus != ObjectStatus::NORMAL) {
+                    if (mediaObserver_)
                         mediaObserver_->onObjectStatus(subgroupHeader_, currentObjectHeader_);
-                    }
+                    break;
                 }
-                break;
+                currentObjectHeader_.payloadLeft = currentObjectHeader_.payloadLength;
+                // Include only the bytes already available, even if the first fragment is empty.
+                [[fallthrough]];
             }
             case ParseState::OBJECT_PAYLOAD: {
+                const bool begin = parseState_ == ParseState::MULTI_OBJECT_HEADER;
+                const bool fetch = streamType_ == StreamType::FETCH_HEADER;
+                auto& remaining = fetch ? currentFetchObjectHeader_.payloadLeft : currentObjectHeader_.payloadLeft;
                 left = writePos_ - readPos_;
-                const uint64_t payloadLeft =
-                    streamType_ == StreamType::FETCH_HEADER ? currentFetchObjectHeader_.payloadLeft : currentObjectHeader_.payloadLeft;
-                int arrivedPaloadLength = static_cast<int>(std::min<uint64_t>(left, payloadLeft));
-                if (arrivedPaloadLength > 0) {
-                    if (streamType_ == StreamType::FETCH_HEADER) {
-                        currentFetchObjectHeader_.payloadLeft -= arrivedPaloadLength;
-                    }
-                    else {
-                        currentObjectHeader_.payloadLeft -= arrivedPaloadLength;
-                    }
-                    bool endOfObject =
-                        streamType_ == StreamType::FETCH_HEADER ? currentFetchObjectHeader_.payloadLeft == 0 : currentObjectHeader_.payloadLeft == 0;
-                    bool streamEof = static_cast<size_t>(arrivedPaloadLength) == left && endOfObject && endOfStream;
-                    if (mediaObserver_) {
-                        if (streamType_ == StreamType::FETCH_HEADER) {
-                            mediaObserver_->onFetchObjectPayload(fetchRequestId_, streamId_, currentFetchObjectHeader_, buffer_ + readPos_,
-                                                                 arrivedPaloadLength, endOfObject, streamEof);
-                        }
-                        else {
-                            MOQ_LOG_DEBUG("{}[process] onObjectPayload {} {} size:{}", logPrefix_, subgroupHeader_.logString(),
-                                          currentObjectHeader_.logString(), arrivedPaloadLength);
-                            mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, buffer_ + readPos_, arrivedPaloadLength,
-                                                            endOfObject, streamEof);
-                        }
-                    }
-                    readPos_ += arrivedPaloadLength;
-                    if (endOfStream && !endOfObject) {
-                        MOQ_LOG_ERROR("{}[process] End of stream before end of object", logPrefix_);
-                        connError_ = ErrorCode::PROTOCOL_VIOLATION;
-                        break;
-                    }
-                    if (endOfObject) {
-                        parseState_ = ParseState::MULTI_OBJECT_HEADER;
-                    }
+                const size_t size = std::min<uint64_t>(left, remaining);
+                remaining -= size;
+                const bool complete = remaining == 0;
+                const bool fin = endOfStream && complete && size == left;
+                if (mediaObserver_) {
+                    const auto* data = buffer_ + readPos_;
+                    if (fetch)
+                        mediaObserver_->onFetchObjectPayload(fetchRequestId_, streamId_, currentFetchObjectHeader_, data, size, complete, fin);
+                    else if (begin)
+                        mediaObserver_->onObjectBegin(subgroupHeader_, currentObjectHeader_, data, size, complete, fin);
+                    else
+                        mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, data, size, complete, fin);
                 }
-                else {
-                    MOQ_LOG_INFO("{}[process] wait arrivedPaloadLength", logPrefix_);
-                    connError_ = ErrorCode::PARSE_UNDERFLOW;
-                }
+                readPos_ += size;
+                parseState_ = complete ? ParseState::MULTI_OBJECT_HEADER : ParseState::OBJECT_PAYLOAD;
+                if (endOfStream && !complete)
+                    connError_ = ErrorCode::PROTOCOL_VIOLATION;
                 break;
             }
             case ParseState::STREAM_FIN_DELIVERED: {
