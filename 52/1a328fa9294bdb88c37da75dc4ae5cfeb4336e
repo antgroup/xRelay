@@ -1,0 +1,46 @@
+README.zh-CN.md
+  s_9b95cfde0bf305::t_e9b971a14838bb 27
+  s_9b95cfde0bf305::t_1788598d848007 29
+  s_9b95cfde0bf305::t_2136a5b3b156ee 28
+  s_9b95cfde0bf305::t_ee004d26b143c7 17-19
+  s_9b95cfde0bf305::t_fc50ceccd88ec3 21
+  s_9b95cfde0bf305::t_2964f3a4f1f944 8,10
+  s_9b95cfde0bf305::t_65adc088ad7b10 52
+  s_9b95cfde0bf305::t_2a9af74f0ccb01 25-26
+README.md
+  s_9b95cfde0bf305::t_2964f3a4f1f944 8,10
+  s_9b95cfde0bf305::t_fc50ceccd88ec3 21
+  s_9b95cfde0bf305::t_2a9af74f0ccb01 25-26
+  s_9b95cfde0bf305::t_65adc088ad7b10 52
+  s_9b95cfde0bf305::t_e9b971a14838bb 27
+  s_9b95cfde0bf305::t_ee004d26b143c7 17-19
+  s_9b95cfde0bf305::t_2136a5b3b156ee 28
+  s_9b95cfde0bf305::t_1788598d848007 29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "521a328fa9294bdb88c37da75dc4ae5cfeb4336e",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_1788598d848007": 26,
+    "t_2136a5b3b156ee": 26,
+    "t_2964f3a4f1f944": 8,
+    "t_2a9af74f0ccb01": 16,
+    "t_65adc088ad7b10": 31,
+    "t_e9b971a14838bb": 21,
+    "t_ee004d26b143c7": 13,
+    "t_fc50ceccd88ec3": 10,
+    "t_fd449775572278": 35
+  }
+}
