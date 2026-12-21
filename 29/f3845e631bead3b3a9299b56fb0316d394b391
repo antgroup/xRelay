@@ -1,0 +1,63 @@
+tests/interop/README.md
+  s_9b95cfde0bf305::t_57005d014beb03 32
+README.zh-CN.md
+  s_9b95cfde0bf305::t_f4fe4edc6a7efe 10,12,41
+examples/data-track.js
+  s_9b95cfde0bf305::t_f3c6a19f857e5f 12-17,20,22-23,70
+README.md
+  s_9b95cfde0bf305::t_57005d014beb03 10,12,41
+docs/TransportThreads.md
+  s_9b95cfde0bf305::t_57005d014beb03 94
+tests/interop/README.zh-CN.md
+  s_9b95cfde0bf305::t_f4fe4edc6a7efe 32
+tests/integration/README.md
+  s_9b95cfde0bf305::t_57005d014beb03 30,32-47
+AGENTS.md
+  s_9b95cfde0bf305::t_57005d014beb03 11
+docs/Clients.md
+  s_9b95cfde0bf305::t_57005d014beb03 1-18,20,22-67
+  s_9b95cfde0bf305::t_eab1c4cd3c5132 19,21
+docs/GettingStarted.zh-CN.md
+  s_9b95cfde0bf305::t_af75130fe374f7 10
+  s_9b95cfde0bf305::t_57005d014beb03 7,9,14,18-20,25,28-32,42,44,46,48,51,54,56,59,62,64,66,68-70,73,75-77,82,84,88,90-91,93,97,102
+  s_9b95cfde0bf305::t_cb4c289c3a12ed 40
+  s_9b95cfde0bf305::t_f4fe4edc6a7efe 11,15,99-101
+  s_9b95cfde0bf305::t_eab1c4cd3c5132 5,80,86,95
+docs/GettingStarted.md
+  s_9b95cfde0bf305::t_f4fe4edc6a7efe 11,15
+  s_9b95cfde0bf305::t_57005d014beb03 7,9,14,18-20,25,28-32,42,44,46,48,51,54,56,59,62,64,66,68-70,73,75-77,80,82,84,88,90-91,93,97,99-102
+  s_9b95cfde0bf305::t_dfcb100f0306ea 10
+  s_9b95cfde0bf305::t_cb4c289c3a12ed 40
+  s_9b95cfde0bf305::t_eab1c4cd3c5132 5,86,95
+docs/Build.md
+  s_9b95cfde0bf305::t_57005d014beb03 11,71-83
+  s_9b95cfde0bf305::t_1ea7dccb154388 84
+docs/Configuration.md
+  s_9b95cfde0bf305::t_eab1c4cd3c5132 12-13
+  s_9b95cfde0bf305::t_57005d014beb03 1-11,14-61
+docs/WebSocket.md
+  s_9b95cfde0bf305::t_57005d014beb03 1-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "29f3845e631bead3b3a9299b56fb0316d394b391",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_57005d014beb03": 51,
+    "t_cb4c289c3a12ed": 57,
+    "t_eab1c4cd3c5132": 51,
+    "t_f3c6a19f857e5f": 51,
+    "t_f4fe4edc6a7efe": 53
+  }
+}
