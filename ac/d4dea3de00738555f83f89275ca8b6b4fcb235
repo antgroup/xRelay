@@ -1,0 +1,36 @@
+docs/GettingStarted.md
+  s_9b95cfde0bf305::t_cb84326b14d779 96-103,105,107-108,124-125
+  s_9b95cfde0bf305::t_9bcc171417786c 104,106,109-110,112-114,116-117,119,121-123
+  s_9b95cfde0bf305::t_250d7256a306be 132-135
+  s_9b95cfde0bf305::t_7dc8cc0cd80b1d 95
+  s_9b95cfde0bf305::t_f6f18050d27363 111,115,118,120
+docs/GettingStarted.zh-CN.md
+  s_9b95cfde0bf305::t_f6f18050d27363 111,115,118,120
+  s_9b95cfde0bf305::t_cb84326b14d779 96-103,105,107-108,124-125
+  s_9b95cfde0bf305::t_250d7256a306be 132-135
+  s_9b95cfde0bf305::t_9bcc171417786c 104,106,109-110,112-114,116-117,119,121-123
+  s_9b95cfde0bf305::t_7dc8cc0cd80b1d 95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "acd4dea3de00738555f83f89275ca8b6b4fcb235",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Ronghua Wu <r.wu@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_250d7256a306be": 72,
+    "t_7dc8cc0cd80b1d": 77,
+    "t_9bcc171417786c": 77,
+    "t_cb84326b14d779": 73,
+    "t_f6f18050d27363": 81
+  }
+}
