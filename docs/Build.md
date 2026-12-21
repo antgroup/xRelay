@@ -8,6 +8,7 @@ require CMake/CTest 3.21 or newer, Python 3, OpenSSL CLI and `ss`.
 For Ubuntu/Debian:
 
 ```bash
+sudo apt-get update
 sudo apt-get install build-essential cmake git perl patch openssl python3 iproute2
 BUILD_MODE=release JOBS=4 RELAY_JOBS=4 ./build.sh
 ```
@@ -66,6 +67,20 @@ See [Transport threads](TransportThreads.md) for configuration and ownership.
 `./scripts/run_ci.sh --integration` requires Node.js 22 on your path. The WS/WSS runner prints its
 temporary report directory. Unit and QUIC/WebTransport reports go to `build_test_result`. No deployment or publication
 is performed by these scripts.
+
+### Draft-22 loopback test
+
+Build with `BUILD_TESTING=ON` and run the following commands from the repository root.
+
+```sh
+cmake --build build --target relay_lifecycle_tests
+ctest --test-dir build -R 'NativeQuicTest|NativeSetupAndIndependentRequestsOverQuic' --output-on-failure --no-tests=error
+```
+
+The tests start a local relay and two native QUIC clients using ALPN `moqt-22`. They cover PUBLISH and SUBSCRIBE, pause and resume, alias rewriting, object properties, datagrams and PUBLISH_DONE.
+
+- SUBSCRIBE_NAMESPACE reports namespace suffixes. SUBSCRIBE_TRACKS delivers matching tracks on separate PUBLISH streams. When there is no local publisher, the relay routes SUBSCRIBE to namespace owners, preferring exact matches.
+- TRACK_STATUS reports locally known tracks. FETCH forwards the requested group order to a connected publisher. The tests cover data arriving before FETCH_OK, cancellation and upstream errors.
 
 ## GitHub Actions
 

@@ -9,14 +9,18 @@ const {nativeWebSocketClass} = require("../tests/integration/transport/WebSocket
 const alias = 1n;
 
 async function main() {
-  const [role, endpoint] = process.argv.slice(2);
-  if (!["quic", "ws"].includes(role) || process.argv.length > 4) {
-    throw new Error("Usage: node examples/data-track.js quic [quic://host:port] | ws [ws(s)://host:port/path]");
+  const [transport, ...args] = process.argv.slice(2);
+  const quic = transport === "quic";
+  const role = quic && ["alice", "bob"].includes(args[0]) ? args.shift() : transport;
+  const [endpoint] = args;
+  if ((!quic && transport !== "ws") || args.length > 1 || (endpoint && !endpoint.includes("://"))) {
+    throw new Error("Usage: node examples/data-track.js quic [alice|bob] [quic://host:port] | ws [ws(s)://host:port/path]");
   }
 
-  const quic = role === "quic";
+  const peer = {alice: "bob", bob: "alice", quic: "ws", ws: "quic"}[role];
   const track = {namespace: ["demo", role], name: "data"};
-  const peerNamespace = ["demo", quic ? "ws" : "quic"];
+  const peerNamespace = ["demo", peer];
+  const message = role === transport ? `this is ${role} client` : `Hello from ${role}`;
   const url = new URL(endpoint || (quic ? "quic://127.0.0.1:8800" : "wss://127.0.0.1:8801/ws"));
   const options = {};
   if (quic) {
@@ -63,7 +67,7 @@ async function main() {
     await client.publish(track, alias);
     console.log(`Publishing demo/${role}/data and following ${peerNamespace.join("/")}/data`);
     for (let group = 1n; !stopping && client.state === "READY"; group++) {
-      const text = `${new Date().toISOString()} this is ${role} client`;
+      const text = `${new Date().toISOString()} ${message}`;
       await client.sendObject({trackAlias: alias, group, payload: Buffer.from(text)});
       console.log(`sent group=${group} object=0 ${JSON.stringify(text)}`);
       await delay(1000);

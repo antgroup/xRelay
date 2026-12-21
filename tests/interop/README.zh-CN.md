@@ -29,4 +29,4 @@ python -m pip install --only-binary=:all: aiomoqt==0.14.1 aiopquic==0.7.1
 
 脚本使用宿主机网络，按镜像摘要拉取固定的 linux/amd64 版本，依次运行 [moq-go](https://github.com/floatdrop/moq-go)（8 个用例）、[moqx](https://github.com/openmoq/moqx)（7 个）和 [moxygen](https://github.com/facebookexperimental/moxygen)（7 个）。固定版本的 moq-go 只提供 `moqt-22`。另外两个客户端使用 `--versions=22`，每个用例都必须报告协商版本为 draft-22。每个客户端限时 180 秒，包含拉取镜像的时间。脚本核对 TAP 计划和每个预期用例，并在同一报告目录下分别生成 `<客户端名>-moqt.tap`。
 
-Docker 工作流只构建一次运行镜像。内置客户端输出 `SELF_CHECK: PASS` 后，两个脚本连接同一个容器，共执行 32 个原生 QUIC 用例和 10 个 WebTransport 用例。xRelay 的 WS/WSS 适配协议由[跨传输集成测试](../../docs/GettingStarted.zh-CN.md#验证-quic-与-websocket-双向转发)单独验证。
+Docker 工作流只构建一次运行镜像。内置客户端输出 `SELF_CHECK: PASS` 后，两个脚本连接同一个容器，共执行 32 个原生 QUIC 用例和 10 个 WebTransport 用例。xRelay 的 WS/WSS 适配协议由[跨传输集成测试](../../docs/WebSocket.md#verify-forwarding-between-quic-and-websocket)单独验证。

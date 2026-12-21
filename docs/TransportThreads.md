@@ -91,7 +91,7 @@ xRelay does not authenticate clients.
 
 Each QUIC owner queue and the application queue charges payload bytes plus a
 task overhead against a 16 MiB budget. Connection teardown has separately
-reserved capacity. WS/WSS also applies [per-connection and per-stream limits](GettingStarted.md#configuration-and-deployment).
+reserved capacity. WS/WSS also applies [per-connection and per-stream limits](Configuration.md#websocket-settings).
 A full queue can reject a write or close the connection. Exceeding the
 per-stream receive budget resets the affected stream.
 

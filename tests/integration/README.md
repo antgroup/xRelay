@@ -27,11 +27,24 @@ overlapping subgroups, and FETCH cancellation followed by a new FETCH on the
 same connection. The default runner starts an isolated two-shard Relay with
 a temporary certificate. It also checks QUIC and WebTransport source-port
 changes, cross-shard 0-RTT acceptance, and a full handshake with an old
-ticket after restarting that Relay. Set
-`RELAY_INTEGRATION_SERVER_PORT` to use an existing instance. Reports and full
-logs are saved in `build_test_result/integration`.
+ticket after restarting that Relay.
 
-To build and run the client separately:
+## Test a running relay
+
+To use the [sample relay](../../docs/GettingStarted.md#start-the-relay) on
+`127.0.0.1:8800`, keep it running and run this command from the repository
+root in another terminal. This runs the four forwarding and lifecycle tests
+and skips checks that require the runner to manage the relay.
+
+```bash
+RELAY_INTEGRATION_SERVER_PORT=8800 ./run_tests.sh integration
+```
+
+Look for `100% tests passed` in the CTest summary. The JUnit report is
+`build_test_result/integration/TEST-relay-integration.xml`. CTest writes
+the detailed output to `build/tests/integration/Testing/Temporary/LastTest.log`.
+
+## Run the client separately
 
 ```bash
 cmake -S tests/integration -B build/tests/integration
