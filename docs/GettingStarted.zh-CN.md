@@ -92,11 +92,44 @@ sent group=2 object=0 "2026-12-21T04:50:05.888Z Hello from bob"
 
 Alice 先用 `SUBSCRIBE_TRACKS` 订阅命名空间前缀 `["demo", "bob"]`，再用 `PUBLISH` 发布自己的 Track。Bob 也按同样的步骤订阅 Alice 的 Track 并发布自己的 Track。Relay 会在匹配的 Track 可用时通知订阅端，因此任意一方都可以先启动。
 
+下图以 Alice 先启动为例，展示 [MoQ Transport draft-22 的前缀订阅流程](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.6)。xRelay 确认 Bob 的 `SUBSCRIBE_TRACKS` 请求后，Bob 就可以发布自己的 Track，无需先接受 Alice 的 Track。图中 `par` 框内的两个分支可以并行执行。
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant R as xRelay
+    participant B as Bob
+
+    A->>R: SUBSCRIBE_TRACKS demo/bob
+    R-->>A: REQUEST_OK
+    A->>R: PUBLISH demo/alice/data
+    R-->>A: REQUEST_OK
+
+    B->>R: SUBSCRIBE_TRACKS demo/alice
+    R-->>B: REQUEST_OK
+
+    par Bob 向 Alice 发送数据
+        B->>R: PUBLISH demo/bob/data
+        R->>A: PUBLISH demo/bob/data
+        R-->>B: REQUEST_OK
+        A-->>R: REQUEST_OK<br/>（Alice 接受 Bob 的 Track）
+        B->>R: Hello from bob (组号 2)
+        R->>A: Hello from bob (组号 2)
+    and Alice 向 Bob 发送数据
+        R->>B: PUBLISH demo/alice/data
+        B-->>R: REQUEST_OK<br/>（Bob 接受 Alice 的 Track）
+        A->>R: Hello from alice (组号 3)
+        R->>B: Hello from alice (组号 3)
+    end
+```
+
 每条问候消息都是一个 MoQ 对象，单独占用一个组。Bob 接受 Alice 的 Track 后，xRelay 就会把 Alice 发来的问候消息转发给 Bob。Alice 也以同样的方式收到 Bob 的消息。
 
 ## 下一步
 
 - [接入自己的客户端](Clients.md)，了解原生 QUIC、WebTransport、Track 发现、Fetch 和 BIDI。
 - [试用 WebSocket 备用接入](WebSocket.md)，让原生 QUIC 客户端与 WSS 客户端互发消息。
-- [配置与部署 xRelay](Configuration.md)，或[使用 Docker 运行](build-with-docker.md)。
-- [验证音频、视频和数据对象转发](../tests/integration/README.md)，或[测试与其他 MoQ 实现的互通性](../tests/interop/README.zh-CN.md)。
+- [配置并部署 xRelay](Configuration.md)。
+- [使用 Docker 构建并运行 xRelay](build-with-docker.md)。
+- [验证音频、视频和数据对象转发](../tests/integration/README.md)。
+- [测试与其他 MoQ 实现的互通性](../tests/interop/README.zh-CN.md)。

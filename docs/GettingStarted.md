@@ -92,11 +92,44 @@ A namespace and a track name together identify a track. In `demo/alice/data`, th
 
 Alice uses `SUBSCRIBE_TRACKS` to follow the namespace prefix `["demo", "bob"]` and `PUBLISH` to offer her own track. Bob does the same with the roles reversed. The relay offers matching tracks as they become available, so either client can start first.
 
+The diagram shows how [prefix subscriptions work in MoQ Transport draft-22](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.6) when Alice starts first. Once xRelay acknowledges Bob’s `SUBSCRIBE_TRACKS` request, Bob can publish his own track without first accepting Alice’s. The two branches in the `par` block can run concurrently.
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant R as xRelay
+    participant B as Bob
+
+    A->>R: SUBSCRIBE_TRACKS demo/bob
+    R-->>A: REQUEST_OK
+    A->>R: PUBLISH demo/alice/data
+    R-->>A: REQUEST_OK
+
+    B->>R: SUBSCRIBE_TRACKS demo/alice
+    R-->>B: REQUEST_OK
+
+    par Bob sends data to Alice
+        B->>R: PUBLISH demo/bob/data
+        R->>A: PUBLISH demo/bob/data
+        R-->>B: REQUEST_OK
+        A-->>R: REQUEST_OK<br/>(Alice accepts Bob’s track)
+        B->>R: Hello from bob (group 2)
+        R->>A: Hello from bob (group 2)
+    and Alice sends data to Bob
+        R->>B: PUBLISH demo/alice/data
+        B-->>R: REQUEST_OK<br/>(Bob accepts Alice’s track)
+        A->>R: Hello from alice (group 3)
+        R->>B: Hello from alice (group 3)
+    end
+```
+
 Each greeting is a single MoQ object in a new group. Once Bob accepts Alice’s track, xRelay forwards her greetings to Bob. Alice receives Bob’s greetings in the same way.
 
 ## Next steps
 
 - [Connect your own client](Clients.md) over native QUIC or WebTransport and explore track discovery, Fetch and BIDI.
 - [Try the WebSocket fallback](WebSocket.md) with a QUIC client and a WSS client.
-- [Configure and deploy xRelay](Configuration.md) or [run it in Docker](build-with-docker.md).
-- [Test audio, video and data forwarding](../tests/integration/README.md) or [check interoperability with other MoQ implementations](../tests/interop/README.md).
+- [Configure and deploy xRelay](Configuration.md).
+- [Build and run xRelay with Docker](build-with-docker.md).
+- [Test audio, video and data forwarding](../tests/integration/README.md).
+- [Check interoperability with other MoQ implementations](../tests/interop/README.md).
