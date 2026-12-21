@@ -2,6 +2,20 @@
 
 The Dockerfile builds and packages xRelay for Linux on AMD64.
 
+## Publish a draft-22 image
+
+In the `antgroup/xRelay` repository, open **Actions → Docker smoke and
+interoperability → Run workflow**. Select the draft-22 revision to publish
+and enable **Publish the tested draft-22 image to GHCR**. Pushes and manual
+runs with the option unchecked only run the tests.
+
+After the smoke and interoperability checks pass, the workflow pushes the
+same image to `ghcr.io/antgroup/xrelay` as `sha-<full-commit-sha>` and then
+updates `moq22`. Use the digest printed by Docker to pin an interop run.
+The workflow uses the repository's `GITHUB_TOKEN` with `packages: write`.
+For public interop runs, check the package visibility after the first
+publication and verify that an anonymous pull succeeds.
+
 ## Prepare dependencies
 
 From the repository root, initialize the submodules and export the pinned xquic
