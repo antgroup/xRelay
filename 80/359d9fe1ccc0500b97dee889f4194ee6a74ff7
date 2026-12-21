@@ -1,0 +1,37 @@
+README.md
+  s_9b95cfde0bf305::t_4eb40853524641 41,43-59
+  s_9b95cfde0bf305::t_79dbff61c020f9 10
+  s_9b95cfde0bf305::t_3824f1ed99e5d0 42
+  s_9b95cfde0bf305::t_078464d1210ad9 12
+README.zh-CN.md
+  s_9b95cfde0bf305::t_3824f1ed99e5d0 42
+  s_9b95cfde0bf305::t_4eb40853524641 41,43-59
+  s_9b95cfde0bf305::t_79dbff61c020f9 10
+  s_9b95cfde0bf305::t_078464d1210ad9 12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "80359d9fe1ccc0500b97dee889f4194ee6a74ff7",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Ronghua Wu <r.wu@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_078464d1210ad9": 61,
+    "t_17838853be4edf": 59,
+    "t_3824f1ed99e5d0": 64,
+    "t_4c97f7c0bf3376": 60,
+    "t_4eb40853524641": 66,
+    "t_68a79d2447c2e5": 68,
+    "t_79dbff61c020f9": 59,
+    "t_ce73a5652e7381": 60
+  }
+}
