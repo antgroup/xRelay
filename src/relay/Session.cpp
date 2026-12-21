@@ -1279,7 +1279,7 @@ void Session::sendPublishDone(const FullTrackName& fullTrackName, PublishDone pu
     publishDone.streamCount = 0;
     auto sub = subTracks_.find(publishDone.requestId);
     if (sub != subTracks_.end() && sub->second.downstreamAlias) {
-        auto count = transport_->subgroupCount(connId_, sub->second.downstreamAlias->value);
+        auto count = transport_->subscriptionStreamCount(connId_, sub->second.downstreamAlias->value);
         if (!count) {
             closeConnection("subgroup_count_unavailable");
             return;
@@ -1954,9 +1954,18 @@ void Session::onFetchSendResult(uint64_t requestId, bool success)
         track->onFetchSendResult(this, requestId, success);
 }
 
-bool Session::relayFetchStreamBegin(uint64_t requestId, GroupOrder order)
+bool Session::relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillSubscription)
 {
-    return hasConnection() && findFetchContext(requestId, FetchDirection::Send) && transport_->relayFetchStreamBegin(connId_, requestId, order) > 0;
+    if (!hasConnection() || !findFetchContext(requestId, FetchDirection::Send))
+        return false;
+    std::optional<uint64_t> fillAlias;
+    if (fillSubscription) {
+        const auto sub = subTracks_.find(*fillSubscription);
+        if (sub == subTracks_.end() || !sub->second.downstreamAlias)
+            return false;
+        fillAlias = sub->second.downstreamAlias->value;
+    }
+    return transport_->relayFetchStreamBegin(connId_, requestId, order, fillAlias) > 0;
 }
 
 int Session::relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& objectHeader)

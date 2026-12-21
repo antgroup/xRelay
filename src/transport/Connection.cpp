@@ -722,10 +722,10 @@ void Connection::expireSubgroup(const SubgroupHeader& subgroup)
         closeStreamOnReactor(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
 }
 
-uint64_t Connection::subgroupCount(uint64_t alias) const
+uint64_t Connection::subscriptionStreamCount(uint64_t alias) const
 {
-    auto it = subgroupCounts_.find(alias);
-    return it == subgroupCounts_.end() ? 0 : it->second;
+    auto it = subscriptionStreamCounts_.find(alias);
+    return it == subscriptionStreamCounts_.end() ? 0 : it->second;
 }
 
 void Connection::releaseSubgroups(uint64_t alias)
@@ -737,7 +737,7 @@ void Connection::releaseSubgroups(uint64_t alias)
         if (id)
             closeStreamOnReactor(id);
     }
-    subgroupCounts_.erase(alias);
+    subscriptionStreamCounts_.erase(alias);
 }
 
 ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
@@ -767,7 +767,7 @@ ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
         closeStreamOnReactor(id);
         return -1;
     }
-    ++subgroupCounts_[header.trackAlias.value];
+    ++subscriptionStreamCounts_[header.trackAlias.value];
     return sent;
 }
 
@@ -862,7 +862,7 @@ ssize_t Connection::relayEndOfStream(const SubgroupHeader& subgroup)
     return relayObjectPayload(subgroup, nullptr, 0, true);
 }
 
-ssize_t Connection::relayFetchStreamBegin(uint64_t requestId, GroupOrder order)
+ssize_t Connection::relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillAlias)
 {
     if (fetchSendStreams_.count(requestId))
         return 1;
@@ -876,7 +876,10 @@ ssize_t Connection::relayFetchStreamBegin(uint64_t requestId, GroupOrder order)
         return -1;
     stream->fetchSendRequestId_ = requestId;
     fetchSendStreams_.emplace(requestId, FetchSendStream{id, order, {}});
-    return relayFetchObjectPayload(requestId, bytes, encoded, false);
+    const auto sent = relayFetchObjectPayload(requestId, bytes, encoded, false);
+    if (sent > 0 && fillAlias)
+        ++subscriptionStreamCounts_[*fillAlias];
+    return sent;
 }
 
 ssize_t Connection::relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object)

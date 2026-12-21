@@ -209,7 +209,7 @@ public:
     void onFetchStreamEnd(MediaStreamContext stream, uint64_t request) override;
     void onFetchStreamInterrupted(StreamId stream, uint64_t request) override;
     void onFetchSendResult(uint64_t requestId, bool success) override;
-    bool relayFetchStreamBegin(uint64_t requestId, GroupOrder order);
+    bool relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillSubscription);
     int relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& objectHeader);
     int relayFetchObjectPayload(uint64_t requestId,
                                 const FetchObjectHeader& objectHeader,

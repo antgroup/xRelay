@@ -676,7 +676,7 @@ bool Track::beginFetcherStream(TrackFetcher& fetcher)
         return false;
     }
 
-    if (!fetcher.fetcherSession->relayFetchStreamBegin(fetcher.fetch.requestId, fetcher.fetch.groupOrder)) {
+    if (!fetcher.fetcherSession->relayFetchStreamBegin(fetcher.fetch.requestId, fetcher.fetch.groupOrder, fetcher.fillSubscription)) {
         return false;
     }
     fetcher.fetcherStreamStarted = true;

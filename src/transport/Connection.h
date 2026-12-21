@@ -236,7 +236,7 @@ public:
     ssize_t sendStream(StreamId streamId, const uint8_t* data, size_t len, bool end);
 
     void expireSubgroup(const SubgroupHeader& subgroup);
-    uint64_t subgroupCount(uint64_t alias) const;
+    uint64_t subscriptionStreamCount(uint64_t alias) const;
     void releaseSubgroups(uint64_t alias);
     ssize_t relaySubgroupBegin(SubgroupHeader header);
     ssize_t relayObjectHeader(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
@@ -244,7 +244,7 @@ public:
     ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin);
     ssize_t relayEndOfStream(const SubgroupHeader& subgroup);
 
-    ssize_t relayFetchStreamBegin(uint64_t requestId, GroupOrder order);
+    ssize_t relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillAlias = std::nullopt);
     ssize_t relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object);
     ssize_t relayFetchObjectPayload(uint64_t requestId, const uint8_t* data, size_t size, bool fin);
     ssize_t relayFetchStreamEnd(uint64_t requestId);
@@ -393,7 +393,7 @@ private:
     };
     std::map<uint64_t, FetchSendStream> fetchSendStreams_;
     std::map<SubgroupKey, StreamId> subgroups_;
-    std::map<uint64_t, uint64_t> subgroupCounts_;
+    std::map<uint64_t, uint64_t> subscriptionStreamCounts_;
 
     // Shared with queued tasks so releasing a discarded task never touches a
     // destroyed connection. Charge metadata as well as payload (including FIN).

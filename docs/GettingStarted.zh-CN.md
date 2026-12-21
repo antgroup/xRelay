@@ -109,7 +109,7 @@ ctest --test-dir build -R 'NativeQuicTest|NativeSetupAndIndependentRequestsOverQ
 - Relay 发起上游订阅时会携带 `NEW_GROUP_REQUEST`。订阅建立后，仅当发布者声明 `DYNAMIC_GROUPS=1` 时才向上游发送新组请求，并合并重复请求。
 - xRelay 在 SETUP 中声明最多支持 64 个过滤区间。订阅和 FETCH 可以按子组、对象 ID、发布优先级和数值型对象属性过滤。`SUBSCRIBE_TRACKS` 可以按数值型 Track 属性过滤。
 - 在 SUBSCRIBE、TRACK_STATUS、FETCH 或 SUBSCRIBE_TRACKS 中设置 `INCLUDE_PROPERTIES=0`，可省略响应或匹配的 PUBLISH 中的 Track 属性。属性过滤仍然生效。
-- 在订阅或更新请求中携带 `FILL_PARAMETERS`，可在实时订阅的同时补发历史对象。每次补发使用发起请求的 ID，范围最远到当时已知的最大对象。发布者需要在线。Fill 默认最多等待 10 秒。`FILL_TIMEOUT=0` 时，Relay 直接为已知范围内无法立即提供的对象报告超时缺口。若超时时对象只发送了一部分，或剩余缺口无法在最后一组内编码，Relay 只重置补发流，实时订阅继续。
+- 在订阅或更新请求中携带 `FILL_PARAMETERS`，可在实时订阅的同时补发历史对象。每次补发使用发起请求的 ID，范围最远到当时已知的最大对象。`PUBLISH_DONE` 的流数量包括该订阅下已开启的实时子组流和补发流。发布者需要在线。Fill 默认最多等待 10 秒。`FILL_TIMEOUT=0` 时，Relay 直接为已知范围内无法立即提供的对象报告超时缺口。若超时时对象只发送了一部分，或剩余缺口无法在最后一组内编码，Relay 只重置补发流，实时订阅继续。
 - Relay 在发送对象头、载荷和数据报时检查投递期限。子组计时从收到 FIN 开始。到期后，Relay 对仍存在的流请求重置。在原生 QUIC 和 WebTransport 上，若数据已全部收到 ACK，xquic 会拒绝重置。流关闭回调可能更晚到达。
 - 控制流上的 GOAWAY 通知客户端迁移整个会话，客户端需要自行重连并重新发起请求。请求流上的 GOAWAY 只影响当前请求。发送端指定非零超时时间后，到期仍未结束的请求流会以 `GOING_AWAY` 重置。
 - 对于 xRelay 主动发起的 SUBSCRIBE 和 PUBLISH，旧请求流关闭后，Relay 在同一会话重新发起请求。FETCH 在首个对象转发前可重新发起。开始转发后，独立 FETCH 会把迁移通知传给下游，进行中的 Fill 则继续到完成或超时。

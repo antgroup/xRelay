@@ -480,9 +480,9 @@ public:
     {
         updateInboundState(id, [subgroup](Connection& conn) { conn.expireSubgroup(subgroup); });
     }
-    std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) override
+    std::optional<uint64_t> subscriptionStreamCount(uint64_t id, uint64_t alias) override
     {
-        auto count = [alias](Connection& conn) { return conn.subgroupCount(alias); };
+        auto count = [alias](Connection& conn) { return conn.subscriptionStreamCount(alias); };
         if (auto ws = webSocket(id))
             return ws->query<std::optional<uint64_t>>(id, count, {});
         return query<std::optional<uint64_t>>(id, count, {});
@@ -532,10 +532,11 @@ public:
     {
         updateInboundState(id, [request, enabled](Connection& conn) { conn.setFetchDescending(request, enabled); });
     }
-    ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId, GroupOrder order) override
+    ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillAlias) override
     {
-        return writeFetch(id, requestId, nullptr, 0,
-                          [requestId, order](Connection& conn, const auto&) { return conn.relayFetchStreamBegin(requestId, order); });
+        return writeFetch(id, requestId, nullptr, 0, [requestId, order, fillAlias](Connection& conn, const auto&) {
+            return conn.relayFetchStreamBegin(requestId, order, fillAlias);
+        });
     }
     ssize_t relayFetchObjectHeader(uint64_t id, uint64_t requestId, const FetchObjectHeader& object) override
     {

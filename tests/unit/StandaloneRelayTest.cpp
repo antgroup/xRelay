@@ -293,9 +293,9 @@ public:
     {
         return connections.at(id)->relayDatagram(header, data, size);
     }
-    ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId, GroupOrder order) override
+    ssize_t relayFetchStreamBegin(uint64_t id, uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillAlias) override
     {
-        return connections.at(id)->relayFetchStreamBegin(requestId, order);
+        return connections.at(id)->relayFetchStreamBegin(requestId, order, fillAlias);
     }
     ssize_t relayFetchObjectHeader(uint64_t id, uint64_t requestId, const FetchObjectHeader& object) override
     {
@@ -314,9 +314,9 @@ public:
         if (connections.count(id))
             connections.at(id)->relayFetchAbort(requestId, reason);
     }
-    std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) override
+    std::optional<uint64_t> subscriptionStreamCount(uint64_t id, uint64_t alias) override
     {
-        return connections.at(id)->subgroupCount(alias);
+        return connections.at(id)->subscriptionStreamCount(alias);
     }
     void releaseSubgroups(uint64_t id, uint64_t alias) override
     {
@@ -3150,6 +3150,44 @@ TEST_F(StandaloneRelayTest, FillUsesSubscriptionIdAndDoesNotCloseTheLiveRequest)
     EXPECT_FALSE(track->subscribers_.front().forward);
 }
 
+TEST_F(StandaloneRelayTest, PublishDoneCountsCompletedFillsOnTheOriginalSubscription)
+{
+    auto publisher = connect();
+    publish(publisher);
+    auto track = relay_->namespaceTree_.findTrack(name_);
+    ASSERT_TRUE(track);
+    track->publisher_.updateLargest({7, 4});
+    for (bool update : {false, true}) {
+        auto subscriber = connect();
+        moq::Subscribe request{0, name_};
+        if (!update)
+            request.fillParameters = std::string{0};
+        nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, request});
+        if (update)
+            subscriber->onMoqMessage(8, {moq::Type::REQUEST_UPDATE, moq::Update{2, {{moq::ParameterType::FILL_PARAMETERS, std::string{0}}}}});
+        ASSERT_EQ(1u, track->fetchers_.size());
+        const auto& fill = track->fetchers_.front();
+        ASSERT_TRUE(fill.publisherRequestId);
+        const auto upstream = *fill.publisherRequestId;
+        const auto downstream = fill.fetch.requestId;
+        ASSERT_EQ(update ? 2u : 0u, downstream);
+        const auto stream = publisher->requests_.streamId(upstream).value();
+        publisher->onMoqMessage(stream, {moq::Type::FETCH_OK, moq::FetchOk{0, {7, 4}, {}}});
+        const MediaStreamContext dataStream{update ? 14u : 10u, false};
+        publisher->onFetchStreamBegin(dataStream, upstream);
+        publisher->onFetchStreamEnd(dataStream, upstream);
+        subscriber->onFetchSendResult(downstream, true);
+        ASSERT_TRUE(track->fetchers_.empty());
+
+        service_.writes.clear();
+        subscriber->sendPublishDone(name_, {0, PublishDoneStatusCode::TRACK_ENDED});
+        const auto replies = outgoingSignals(subscriber);
+        ASSERT_EQ(1u, replies.size());
+        ASSERT_EQ(moq::Type::PUBLISH_DONE, replies.front().type);
+        EXPECT_EQ(1u, std::get<moq::PublishDone>(replies.front().content).streamCount);
+    }
+}
+
 TEST_F(StandaloneRelayTest, PausedFillIsNotStickyAndCancellationStopsAllUpdateFills)
 {
     using P = moq::ParameterType;
@@ -4323,6 +4361,22 @@ TEST_F(StandaloneRelayTest, DirectFetchRangeSendFailureClearsBothContexts)
     EXPECT_TRUE(track->fetchers_.empty());
     EXPECT_TRUE(subscriber->fetchContexts().empty());
     EXPECT_TRUE(publisher->fetchContexts().empty());
+}
+
+TEST_F(StandaloneRelayTest, OnlyOpenedFillStreamsCountTowardTheSubscription)
+{
+    StandaloneTestConnection conn(100);
+    ASSERT_GT(conn.relayFetchStreamBegin(6, GroupOrder::Default, 0), 0);
+    ASSERT_GT(conn.relayFetchStreamBegin(6, GroupOrder::Default, 0), 0);
+    // The test connection only allows one outgoing unidirectional stream.
+    EXPECT_LT(conn.relayFetchStreamBegin(8, GroupOrder::Default, 0), 0);
+    EXPECT_EQ(1u, conn.subscriptionStreamCount(0));
+    conn.releaseSubgroups(0);
+    EXPECT_EQ(0u, conn.subscriptionStreamCount(0));
+
+    StandaloneTestConnection standalone(101);
+    ASSERT_GT(standalone.relayFetchStreamBegin(0, GroupOrder::Default), 0);
+    EXPECT_EQ(0u, standalone.subscriptionStreamCount(0));
 }
 
 TEST_F(StandaloneRelayTest, FetchLargePropertiesAndIndependentSendHistory)
