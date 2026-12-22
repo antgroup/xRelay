@@ -10,19 +10,9 @@ reliable unidirectional streams. The subscriber checks each object's sequence
 number, length, and bytes. The sent and received counts must match exactly.
 The synthetic audio and video payloads exercise forwarding.
 
-By default, the test runner starts an isolated local relay with two shards
-and a temporary certificate.
-
 ```bash
 ./build.sh
 RELAY_TEST_JOBS=2 ./run_tests.sh integration
-```
-
-To test a relay already running on `127.0.0.1:8800`, set
-`RELAY_INTEGRATION_SERVER_PORT` when running the tests.
-
-```bash
-RELAY_INTEGRATION_SERVER_PORT=8800 ./run_tests.sh integration
 ```
 
 CTest runs `integration.StressPubSubE2E` over native QUIC and
@@ -34,18 +24,14 @@ the datagram's track and payload and waits for session-close callbacks on
 the publisher and subscriber.
 Two additional QUIC cases check late subscribers and PUBLISH_DONE across
 overlapping subgroups, and FETCH cancellation followed by a new FETCH on the
-same connection.
+same connection. The default runner starts an isolated two-shard Relay with
+a temporary certificate. It also checks QUIC and WebTransport source-port
+changes, cross-shard 0-RTT acceptance, and a full handshake with an old
+ticket after restarting that Relay. Set
+`RELAY_INTEGRATION_SERVER_PORT` to use an existing instance. Reports and full
+logs are saved in `build_test_result/integration`.
 
-When the runner starts its own relay, it also checks QUIC and WebTransport
-source-port changes, cross-shard 0-RTT acceptance, and a full handshake
-with an old ticket after restarting the relay. It skips these checks when
-you use an existing relay.
-
-In both modes, CTest writes the JUnit report to
-`build_test_result/integration/TEST-relay-integration.xml` and the detailed
-test output to `build/tests/integration/Testing/Temporary/LastTest.log`.
-
-You can also build and run the client separately against an existing relay.
+To build and run the client separately:
 
 ```bash
 cmake -S tests/integration -B build/tests/integration
