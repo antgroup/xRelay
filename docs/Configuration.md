@@ -1,61 +1,126 @@
 # Configuration and deployment
 
-Clients connect directly and complete MoQ SETUP without a ticket. xRelay provides no client authentication or relay cascading. Namespaces, track names and BIDI member names are routing labels. Restrict network access to trusted clients.
+## Start with the sample configuration
 
-## Command-line options
+After [building xRelay on Linux](Build.md), run these commands from the repository root to create or
+reuse a local test certificate and start the relay with the [sample configuration](../etc/relay_example.cfg).
 
-Start `./relay` from `build/`. Command-line settings override the configuration file.
+```bash
+./scripts/make_cert.sh
+cd build
+./relay --config ../etc/relay_example.cfg
+```
 
-`relay` accepts `--config <file>`, `--ip <udp-listen-address>`, `--port <udp-port>`,
-`--wsPort <tcp-port>` and `--relayId <local-log-identifier>`. Relative certificate
-and log paths are resolved against the process working directory.
-The `--port` and `--wsPort` overrides accept integers in `0..65535`. Set a port
-to `0` to disable its listener. Missing, malformed or out-of-range values
-are rejected with exit code `2`.
+Check the startup summary. The `[QUIC]` line should show `listen=127.0.0.1:8800` for both native QUIC
+and WebTransport. The `[WebSocket] disabled` line confirms that the WS/WSS listener is off.
+
+When you run `./relay` from `build/` without `--config`, it looks for `../etc/relay.cfg`.
+To use your own settings, copy `../etc/relay_example.cfg` to `../etc/relay.cfg` and edit the copy.
 
 ## Configuration file
 
-Start with the [sample configuration](../etc/relay_example.cfg).
+The file uses libconfig syntax. The `Relay`, `Transport` and `Transport.Quic` groups are required,
+even if the QUIC listener is disabled. `Transport.WebSocket` and `Log` are optional. xRelay rejects
+unknown settings, incorrect types and out-of-range values at startup and reports the setting and line number.
 
-| Section | Setting | Purpose |
+xRelay resolves relative paths in `--config`, `Transport.certFile`, `Transport.certKey` and `Log.dir`
+from the directory where you start the relay.
+
+The tables show the defaults xRelay uses when you omit a setting. Both listener ports default to
+`0`, so the relay can start without accepting connections. The sample explicitly sets the UDP port to `8800`.
+
+### Relay
+
+| Setting | Default | Description |
 | --- | --- | --- |
-| Relay | id | Local log identifier |
-| Relay | maxConnections / maxSessionResources | Connection limit / state-entry limit per Session. Both default to 256 |
-| Transport | certFile / certKey | TLS certificate and private key paths |
-| Transport.Quic | listenAddress / listenPort | Shared UDP address and port for native QUIC and WebTransport |
-| Transport.Quic | threads | QUIC workers. Set 0 for automatic selection, up to 16. |
-| Log | dir / keepDays / maxFiles | Log directory, retention in days (≥ 0) and file limit (≥ 1). Setting `keepDays = 0` disables age-based cleanup. The file limit still applies. |
-| Log | relayLevel / xquicLevel | Relay accepts levels 0–6 and xquic accepts 1–5. |
+| `id` | `"standalone"` | Relay identifier shown in the startup summary. |
+| `maxConnections` | `256` | Maximum concurrent connections across all transports. Minimum `1`. |
+| `maxSessionResources` | `256` | Per-session resource limit covering publications, subscriptions, namespace requests, Fetch operations and pending requests. Minimum `1`. |
 
-Unknown settings, incorrect types and out-of-range values stop startup. The error identifies the setting and line number. After startup, check the summary for the effective `Relay.id`, listener addresses and thread counts after command-line overrides.
+### Transport
 
-## WebSocket settings
+Native QUIC, WebTransport and WSS share the TLS certificate and private key in `Transport`.
+Set both paths when enabling any of these transports.
 
-The [WebSocket fallback guide](WebSocket.md) shows how to enable the listener and test it with a native QUIC client.
-
-| Section | Setting | Purpose |
+| Setting | Default | Description |
 | --- | --- | --- |
-| Transport.WebSocket | listenAddress / listenPort / path | TCP listen address, port and upgrade path. Port `0` disables WS/WSS. The default bind address is `127.0.0.1` and the default path is `/ws`. |
-| Transport.WebSocket | tls | `true` (the sample default) selects WSS using `Transport.certFile` and `Transport.certKey`. `false` selects plain WS. |
-| Transport.WebSocket | allowedOrigins | Exact list of allowed HTTP Origins. An empty list allows any Origin. |
-| Transport.WebSocket | threads | WS/WSS threads. Set 0 for automatic selection, up to 32. |
-| Transport.WebSocket | maxConnections | WS/WSS connection limit, default 1023. The global Relay limit also applies. |
-| Transport.WebSocket | maxMessageBytes | Maximum size of one complete WebSocket message, including the envelope. Default 1 MiB, minimum 10 bytes. |
-| Transport.WebSocket | maxPendingBytes | Pending bytes per connection, counted separately for send and receive. Default 2 MiB. Must be at least `maxMessageBytes`. |
-| Transport.WebSocket | maxPendingMessages | Pending messages per connection in each direction, including empty messages. Default 128, minimum 2. |
-| Transport.WebSocket | maxStreams | Maximum concurrent streams per connection, counting locally and remotely opened streams together. Default 256, minimum 1. |
-| Transport.WebSocket | maxStreamPendingBytes | Pending bytes per stream in each direction. Default 256 KiB, minimum 1 byte. |
-| Transport.WebSocket | timeoutSecs | Timeout for the handshake, an incomplete incoming message or a stalled write. Default 30 seconds, range 1–3600. |
+| `certFile` | `""` | TLS certificate file. The sample uses `../cert/certificate.pem`. |
+| `certKey` | `""` | Matching private key file. The sample uses `../cert/certificate.key`. |
 
-Enter byte limits as integer byte counts. For example, 1 MiB is `1048576`.
+### QUIC and WebTransport
 
-## Deployment and upgrades
+`Transport.Quic` controls the shared UDP listener for native QUIC and WebTransport.
 
-When upgrading, copy your settings into the new example. The relay requires `Relay`, `Transport` and `Transport.Quic`. Configurations using the old top-level `QServer` section will fail to start. `Transport.WebSocket` and `Log` are optional.
+| Setting | Default | Description |
+| --- | --- | --- |
+| `listenAddress` | `"127.0.0.1"` | Local IPv4 address to bind. |
+| `listenPort` | `0` | UDP port from `1` to `65535`. Set `0` to disable both transports. |
+| `threads` | `0` | Number of QUIC workers (`1`–`16`). With `0`, xRelay uses one worker per available CPU, up to 16. |
 
-Set listener addresses explicitly for deployment and restrict network access to
-trusted clients. Set `Transport.WebSocket.allowedOrigins` to the exact trusted origins when
-enabling browser access. Configuration and TLS files are read at startup. Restart
-the relay after replacing the certificate and key.
+### WebSocket settings
 
-For containers, see the [Docker guide](build-with-docker.md). For unit tests and ASan commands, see [Linux build and tests](Build.md#tests).
+`Transport.WebSocket` controls a separate TCP listener. See the [WebSocket fallback guide](WebSocket.md)
+to enable WSS and exchange messages with a native QUIC client.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `listenAddress` | `"127.0.0.1"` | Local address to bind. |
+| `listenPort` | `0` | TCP port from `1` to `65535`. Set `0` to disable WS/WSS. |
+| `path` | `"/ws"` | WebSocket upgrade path. Must start with `/`. |
+| `tls` | `true` | Use WSS with the certificate and key from `Transport`. Set `false` for plain WS. |
+| `allowedOrigins` | `()` | An empty list allows any origin. With a nonempty list, the client must send an `Origin` header that exactly matches an entry. |
+| `threads` | `0` | Number of WS/WSS workers (`1`–`32`). With `0`, xRelay uses one worker per available CPU, up to 32. |
+| `maxConnections` | `1023` | Maximum concurrent WS/WSS connections, from `1` to `1023`. The global `Relay.maxConnections` limit also applies. |
+| `maxMessageBytes` | `1048576` | Maximum bytes per complete message, including the envelope. Minimum `10`. |
+| `maxPendingBytes` | `2097152` | Pending bytes per connection in each direction. Must be at least `maxMessageBytes`. |
+| `maxPendingMessages` | `128` | Pending messages per connection in each direction, including empty messages. Minimum `2`. |
+| `maxStreams` | `256` | Concurrent streams per connection, counting both locally and remotely opened streams. Minimum `1`. |
+| `maxStreamPendingBytes` | `262144` | Pending bytes per stream in each direction. Minimum `1`. |
+| `timeoutSecs` | `30` | Timeout in seconds for a handshake, incomplete incoming message or stalled write. Range `1`–`3600`. |
+
+Enter byte limits as integers. For example, `1048576` is 1 MiB.
+
+### Logging
+
+The `Log` group controls log output and retention.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `dir` | `"../log"` | Directory for relay and QUIC logs. |
+| `keepDays` | `15` | Retention in days (minimum `0`). Setting `0` disables age-based cleanup. The file count limit still applies. |
+| `maxFiles` | `35` | Maximum number of relay and QUIC log files to retain in total. Minimum `1`. |
+| `relayLevel` | `2` | Relay log level. `0` trace, `1` debug, `2` info, `3` warn, `4` error, `5` critical, `6` off. |
+| `xquicLevel` | `5` | xquic engine log level. `1` debug, `2` info, `3` stats, `4` warn, `5` error. The QUIC log file excludes debug messages. |
+
+## Command-line overrides
+
+xRelay validates the configuration file before applying command-line overrides. To try a different
+UDP port without editing the file, stop the relay with Ctrl+C and restart it from `build/`.
+
+```bash
+./relay --config ../etc/relay_example.cfg --port 9000
+```
+
+| Option | Effect |
+| --- | --- |
+| `--config <file>` | Select the configuration file. The default is `../etc/relay.cfg`. |
+| `--ip <address>` | Override `Transport.Quic.listenAddress` for UDP only. |
+| `--port <port>` | Override `Transport.Quic.listenPort` for native QUIC and WebTransport. |
+| `--wsPort <port>` | Override `Transport.WebSocket.listenPort` for WS/WSS. |
+| `--relayId <id>` | Override `Relay.id`. |
+
+Both port options accept integers from `0` to `65535`. A value of `0` disables the corresponding listener.
+A missing, malformed or out-of-range port value causes xRelay to exit with code `2`.
+Check the startup summary for the effective relay ID, listener addresses and worker counts.
+
+## Deployment considerations
+
+- **Network access.** xRelay does not authenticate clients. Bind each listener to the intended interface
+  and restrict network access to trusted clients. For browser access, set `Transport.WebSocket.allowedOrigins`
+  to the exact origins you trust, for example `("https://app.example.com")`.
+- **TLS certificates.** Set `Transport.certFile` and `Transport.certKey` to the paths of your deployment’s
+  TLS certificate and matching private key.
+- **Applying changes.** xRelay reads the configuration and TLS files at startup. Restart the relay
+  after editing the configuration or replacing the certificate or private key.
+
+For container deployments, see the [Docker guide](build-with-docker.md).

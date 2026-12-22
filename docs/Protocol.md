@@ -37,7 +37,7 @@ opens a separate bidirectional stream for each new request. Responses and `REQUE
 that same stream.
 
 xRelay processes authorization tokens and their aliases with a 16 KiB cache per session. It does not
-authenticate clients or enforce access rules. See [configuration and deployment](Configuration.md#deployment-and-upgrades)
+authenticate clients or enforce access rules. See [Deployment considerations](Configuration.md#deployment-considerations)
 for network access restrictions.
 
 ## Publishing and subscribing
