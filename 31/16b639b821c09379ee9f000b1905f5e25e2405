@@ -1,0 +1,26 @@
+docs/WebSocket.md
+  s_9b95cfde0bf305::t_ea41f415a7d91e 3-5,9-10,12,14-15,18-26,34-38,44-48,54-66,68-76,78,80-81,83-89,91-92,94-110,114-119,125-127
+  s_9b95cfde0bf305::t_b412b38483baac 16-17
+examples/data-track.js
+  s_9b95cfde0bf305::t_b412b38483baac 32-40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "3116b639b821c09379ee9f000b1905f5e25e2405",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Ronghua Wu <r.wu@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_b412b38483baac": 134,
+    "t_ea41f415a7d91e": 130
+  }
+}
