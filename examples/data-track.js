@@ -29,6 +29,15 @@ async function main() {
     options.WebSocketClass = nativeWebSocketClass([binary, url.hostname, url.port, url.hostname]);
   } else if (!["ws:", "wss:"].includes(url.protocol)) {
     throw new Error("The WS client needs a ws:// or wss:// endpoint");
+  } else if (typeof globalThis.WebSocket !== "function") {
+    try {
+      options.WebSocketClass = require("undici").WebSocket;
+    } catch (error) {
+      if (error.code !== "MODULE_NOT_FOUND") throw error;
+    }
+    if (typeof options.WebSocketClass !== "function") {
+      throw new Error("The demo needs built-in WebSocket support or undici.WebSocket. On Ubuntu 24.04, install node-undici.");
+    }
   }
 
   const client = new Client();
