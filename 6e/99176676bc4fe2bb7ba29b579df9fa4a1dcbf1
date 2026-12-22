@@ -1,0 +1,22 @@
+tests/integration/README.md
+  s_9b95cfde0bf305::t_d8a6582a97c5cd 27-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "6e99176676bc4fe2bb7ba29b579df9fa4a1dcbf1",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Ronghua Wu <r.wu@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_d8a6582a97c5cd": 111
+  }
+}
