@@ -1,0 +1,36 @@
+docs/GettingStarted.zh-CN.md
+  s_9b95cfde0bf305::t_82b5072ac0cdff 133
+docs/WebSocket.md
+  s_9b95cfde0bf305::t_82b5072ac0cdff 41
+docs/Protocol.md
+  s_9b95cfde0bf305::t_f8d30ec83ebf11 20-21,30-31,52,54-57,105-107,126
+  s_9b95cfde0bf305::t_82b5072ac0cdff 1-19,22-29,32-51,53,58-104,108-125,127-149
+README.md
+  s_9b95cfde0bf305::t_82b5072ac0cdff 41,43
+README.zh-CN.md
+  s_9b95cfde0bf305::t_82b5072ac0cdff 41,43
+AGENTS.md
+  s_9b95cfde0bf305::t_82b5072ac0cdff 11
+docs/GettingStarted.md
+  s_9b95cfde0bf305::t_82b5072ac0cdff 133
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "5b94c52fc1a94904edcef8fadf5c3d267da6d77d",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Ronghua Wu <r.wu@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_82b5072ac0cdff": 119,
+    "t_f8d30ec83ebf11": 119
+  }
+}
