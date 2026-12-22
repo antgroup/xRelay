@@ -1,0 +1,30 @@
+docs/Configuration.md
+  s_9b95cfde0bf305::t_cb3c7be20ea7fc 3,5-6,8-12,14-15,22-24,29-43,45,47-50,52,54-60,62-63,65-87,89-114,118-120,125-126
+  s_9b95cfde0bf305::t_985756173c731c 17-18,25-27
+  s_9b95cfde0bf305::t_4059200dbb2598 116,121-124
+  s_9b95cfde0bf305::t_41d9cc3c3b22a9 16,28,115,117
+docs/Protocol.md
+  s_9b95cfde0bf305::t_4059200dbb2598 40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "05b125bf7bf57019b55b1ed14a8631879104b4cf",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Ronghua Wu <r.wu@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_4059200dbb2598": 127,
+    "t_985756173c731c": 123,
+    "t_b21e2eb81f6833": 125,
+    "t_cb3c7be20ea7fc": 122
+  }
+}
