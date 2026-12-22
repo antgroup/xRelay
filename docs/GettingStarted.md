@@ -130,7 +130,7 @@ sequenceDiagram
 
 ## Next steps
 
-- [Connect your own client](Clients.md) over native QUIC or WebTransport and explore track discovery, Fetch and BIDI.
+- [Explore xRelay’s protocol support](Protocol.md), including direct subscriptions, track discovery, Fetch and the BIDI extension.
 - [Try the WebSocket fallback](WebSocket.md) with a QUIC client and a WSS client.
 - [Configure and deploy xRelay](Configuration.md).
 - [Build and run xRelay with Docker](build-with-docker.md).

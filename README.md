@@ -38,9 +38,9 @@ xRelay separates network I/O from MoQ routing. Transport workers send and receiv
 
 ## Documentation
 
-**Client connections**
+**Protocol and transports**
 
-- [Publish and subscribe over native QUIC or WebTransport](docs/Clients.md)
+- [Review supported MoQ features and limitations](docs/Protocol.md)
 - [Use WebSocket when native QUIC and WebTransport are unavailable](docs/WebSocket.md)
 
 **Deployment**

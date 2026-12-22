@@ -8,7 +8,7 @@
 - Follow the current code and tests. For protocol changes, read the relevant
   [MoQT draft-22 section](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22)
   and check the transport behavior documented in the
-  [client access guide](docs/Clients.md).
+  [MoQ protocol reference](docs/Protocol.md#transport-bindings).
 
 ## Change rules
 

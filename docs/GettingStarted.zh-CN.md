@@ -130,7 +130,7 @@ sequenceDiagram
 
 ## 下一步
 
-- [接入自己的客户端](Clients.md)，了解原生 QUIC、WebTransport、Track 发现、Fetch 和 BIDI。
+- [了解 xRelay 的协议支持情况](Protocol.md)，包括直接订阅、Track 发现、Fetch 和 BIDI 扩展。
 - [试用 WebSocket 备用接入](WebSocket.md)，让原生 QUIC 客户端与 WSS 客户端互发消息。
 - [配置并部署 xRelay](Configuration.md)。
 - [使用 Docker 构建并运行 xRelay](build-with-docker.md)。

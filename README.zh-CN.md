@@ -38,9 +38,9 @@ xRelay 将网络 I/O 与 MoQ 路由逻辑分离。传输线程负责收发数据
 
 ## 文档
 
-**客户端接入**
+**协议与传输**
 
-- [通过原生 QUIC 或 WebTransport 发布与订阅](docs/Clients.md)
+- [查看 xRelay 支持的 MoQ 功能及限制](docs/Protocol.md)
 - [在原生 QUIC 和 WebTransport 都不可用时使用 WebSocket](docs/WebSocket.md)
 
 **部署**

@@ -38,7 +38,7 @@ xRelay does not authenticate clients. Restrict network access to trusted clients
 
 ## Client requirements
 
-Use the `xlink-moq22-wss-v1` subprotocol and complete [MoQ SETUP](Clients.md#transports-and-protocol-version) before sending objects or datagrams. Clients must implement xRelay’s mapping of MoQ streams and datagrams to WebSocket messages.
+Use the `xlink-moq22-wss-v1` subprotocol and complete [MoQ session setup](Protocol.md#session-setup) before sending objects or datagrams. Clients must implement xRelay’s mapping of MoQ streams and datagrams to WebSocket messages.
 
 Each binary message carries one envelope. Logical stream IDs identify control and object streams, with separate messages for FIN and reset. MoQ datagrams travel as binary messages over the same reliable TCP connection. See the [wire codec](../src/transport/websocket/WebSocketCodec.cpp) and [JavaScript test client](../tests/integration/transport/WebSocketMoqClient.js).
 
