@@ -20,6 +20,10 @@ xRelay 是一个 [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-i
 
 xRelay 支持 MoQ Transport draft-22 的部分语义。[互通测试](tests/interop/README.zh-CN.md)使用 `aiomoqt` 验证原生 QUIC 和 WebTransport 下的会话建立、命名空间发现、发布订阅和对象转发。此外，xRelay 还通过原生 QUIC 与 `moq-go`、OpenMOQ 的 `moqx` 和 Meta 的 `moxygen` 进行互通测试。独立的集成测试负责验证 xRelay 的 WS/WSS 适配协议。
 
+## 互通情况
+
+[Draft-22 互通矩阵](docs/Interoperability.zh-CN.md)按客户端和传输协议列出测试结果、已知限制和本地复现步骤。
+
 ## 整体架构
 
 xRelay 将网络 I/O 与 MoQ 路由逻辑分离。传输线程负责收发数据、解析 MoQ 信令和媒体对象，并通过 Transport 将事件投递到应用 Reactor。MoQ 层在这里维护 Track 的发布订阅关系，并将媒体对象转发给相应的下游 Session。

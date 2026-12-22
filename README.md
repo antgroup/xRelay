@@ -20,6 +20,10 @@ Publishers and subscribers can use different transports for the same audio, vide
 
 xRelay implements a subset of MoQ Transport draft-22. [Interoperability tests](tests/interop/README.md) use `aiomoqt` to verify session setup, namespace discovery, publish/subscribe and object delivery over native QUIC and WebTransport. Over native QUIC, xRelay also tests interoperability with `moq-go`, OpenMOQ’s `moqx` and Meta’s `moxygen`. Separate integration tests cover the xRelay WebSocket adapter for WS/WSS.
 
+## Interoperability
+
+See the [draft-22 matrix](docs/Interoperability.md) for results by client and transport, known limitations and instructions for running the matrix locally.
+
 ## Architecture
 
 xRelay separates network I/O from MoQ routing. Transport workers send and receive data, decode MoQ control messages and media objects, and pass the resulting events to the application reactor via Transport. There, the MoQ layer maintains the list of subscribers for each track and forwards media objects to the corresponding downstream sessions.
