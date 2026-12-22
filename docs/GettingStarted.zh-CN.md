@@ -103,6 +103,7 @@ ctest --test-dir build -R 'NativeQuicTest|NativeSetupAndIndependentRequestsOverQ
 
 - `SUBSCRIBE` 支持全部六种位置过滤类型，包括相对起点、包含首尾的范围和 Next Object。每个订阅者独立过滤实时对象。调低起点不会回放历史对象。
 - 订阅的 `REQUEST_UPDATE` 可以同时修改转发开关、订阅优先级和位置过滤条件。Relay 记录优先级，暂不保证调度顺序。变更从下一个对象开始生效。
+- 没有已建立的订阅需要实时对象时，Relay 通过 `REQUEST_UPDATE` 发送 `FORWARD=0`，保留发布关系。再次有订阅需要实时对象时，Relay 发送 `FORWARD=1`。
 - 独立 `FETCH` 优先发给当前 Track 的发布者。若尚未绑定，Relay 先从宣告了完整命名空间的在线发布者中选择一个。没有精确匹配时，Relay 选择宣告了最长匹配前缀的在线发布者。同一会话宣告的多个前缀都参与匹配。`FETCH` 不会建立实时订阅。可在同一条 FETCH 请求流上通过 `REQUEST_UPDATE` 修改 `SUBSCRIBER_PRIORITY`。
 - `SUBSCRIBE_NAMESPACE` 和 `SUBSCRIBE_TRACKS` 可通过 `REQUEST_UPDATE` 中的 `TRACK_NAMESPACE_PREFIX` 更换前缀。Relay 会通知新前缀下已有的匹配项，保留已建立的 Track 订阅。若新前缀与同一会话中的其他同类请求重叠，Relay 会返回 `PREFIX_OVERLAP` 并关闭本次更新的请求。
 - 通过 `SUBSCRIBE_TRACKS` 订阅时，如果发布者在下游确认 `PUBLISH` 前被替换，xRelay 会取消旧请求，并为仍符合订阅条件的 Track 发送新的 `PUBLISH`。旧请求的迟到应答不会触发其他 `PUBLISH`。

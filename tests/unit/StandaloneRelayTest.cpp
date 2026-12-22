@@ -1306,6 +1306,7 @@ TEST_F(StandaloneRelayTest, PublisherNotificationAdvancesOnlyTheCurrentWatermark
     auto publisher = connect();
     moq::Publish pub;
     pub.fullTrackName = name_;
+    pub.forward = false;
     nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
     for (uint64_t group : {7, 3}) {
         publisher->onMoqMessage(8,
@@ -1511,6 +1512,7 @@ TEST_F(StandaloneRelayTest, PublisherUpdatesSkipLocalSettingsAndKeepExplicitZero
     pub.requestId = 2;
     pub.fullTrackName = name_;
     pub.properties = {{moq::kDynamicGroups, uint64_t{1}}};
+    pub.forward = false;
     nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
     service_.writes.clear();
 
@@ -1564,12 +1566,21 @@ TEST_F(StandaloneRelayTest, NewGroupRequiresDynamicGroupsAndCoalescesUntilGroupA
         if (dynamic)
             pub.properties = {{moq::kDynamicGroups, uint64_t{1}}};
         nativeRequest(publisher, 8, {moq::Type::PUBLISH, pub});
+        publisher->onMoqMessage(8, {moq::Type::REQUEST_OK, moq::RequestOk{}});
         service_.writes.clear();
         moq::Subscribe initial{0, name_};
         initial.newGroup = 4;
         nativeRequest(subscriber, 8, {moq::Type::SUBSCRIBE, initial});
-        if (!dynamic) {
-            EXPECT_TRUE(outgoingSignals(publisher).empty());
+        const auto initialUpdates = outgoingSignals(publisher);
+        ASSERT_EQ(1u, initialUpdates.size());
+        const auto& params = std::get<moq::Update>(initialUpdates.front().content).parameters;
+        ASSERT_EQ(dynamic ? 2u : 1u, params.size());
+        EXPECT_EQ(P::FORWARD, params.front().type);
+        if (dynamic) {
+            EXPECT_EQ(P::NEW_GROUP_REQUEST, params.back().type);
+            EXPECT_EQ(4u, std::get<uint64_t>(params.back().value));
+        }
+        else {
             relay_->onConnectionDestroy(subscriber->connId());
             relay_->onConnectionDestroy(publisher->connId());
             continue;
@@ -1644,6 +1655,51 @@ TEST_F(StandaloneRelayTest, NextObjectFreezesLargestWhenAcceptingSubscription)
     group.subgroupId = 0;
     send(9);
     EXPECT_GT(writes.size(), count);
+}
+
+TEST_F(StandaloneRelayTest, UpstreamForwardFollowsActiveSubscribers)
+{
+    using T = moq::Type;
+    using P = moq::ParameterType;
+    auto publisher = connect();
+    auto first = connect();
+    auto second = connect();
+    moq::Publish pub;
+    pub.fullTrackName = name_;
+    nativeRequest(publisher, 8, {T::PUBLISH, pub});
+    auto expectForward = [&](uint64_t value) {
+        const auto signals = outgoingSignals(publisher);
+        ASSERT_FALSE(signals.empty());
+        ASSERT_EQ(T::REQUEST_UPDATE, signals.back().type);
+        EXPECT_EQ(8u, signals.back().stream);
+        const auto& params = std::get<moq::Update>(signals.back().content).parameters;
+        ASSERT_EQ(1u, params.size());
+        EXPECT_EQ(P::FORWARD, params.front().type);
+        EXPECT_EQ(value, std::get<uint64_t>(params.front().value));
+        service_.writes.clear();
+        publisher->onMoqMessage(8, {T::REQUEST_OK, moq::RequestOk{}});
+    };
+
+    ASSERT_EQ(2u, outgoingSignals(publisher).size());
+    EXPECT_EQ(T::REQUEST_OK, outgoingSignals(publisher).front().type);
+    expectForward(0);
+    subscribeTrack(first, subscription());
+    expectForward(1);
+    subscribeTrack(second, subscription());
+    first->onUnsubscribe({4});
+    EXPECT_TRUE(outgoingSignals(publisher).empty());
+    updateRequest(second, 104, 6, {{P::FORWARD, uint64_t{0}}});
+    expectForward(0);
+    updateRequest(second, 104, 8, {{P::FORWARD, uint64_t{1}}});
+    expectForward(1);
+    relay_->onConnectionDestroy(second->connId());
+    ASSERT_EQ(1u, outgoingSignals(publisher).size());
+    expectForward(0);
+    subscribeTrack(first, {6, name_});
+    expectForward(1);
+    first->onUnsubscribe({6});
+    ASSERT_EQ(1u, outgoingSignals(publisher).size());
+    expectForward(0);
 }
 
 TEST_F(StandaloneRelayTest, InitialForwardOffResumesAtTheNextObject)
@@ -3489,7 +3545,8 @@ TEST_F(StandaloneRelayTest, IncludePropertiesOnlyAffectsTheRequestedResponse)
     moq::Fetch fetch{4, name_};
     fetch.includeProperties = false;
     nativeRequest(subscriber, 16, {moq::Type::FETCH, fetch});
-    publisher->onMoqMessage(publisher->requests_.streamId(1).value(), {moq::Type::FETCH_OK, moq::FetchOk{0, {7, 4}, pub.properties}});
+    const auto fetchStream = outgoingSignals(publisher).back().stream;
+    publisher->onMoqMessage(fetchStream, {moq::Type::FETCH_OK, moq::FetchOk{0, {7, 4}, pub.properties}});
     nativeRequest(subscriber, 20, {moq::Type::TRACK_STATUS, moq::TrackRequest{6, name_, {}}});
     const auto replies = outgoingSignals(subscriber);
     ASSERT_EQ(4u, replies.size());
