@@ -1,0 +1,42 @@
+docs/GettingStarted.md
+  s_9b95cfde0bf305::t_f81598bbfee9ff 93,95
+  s_9b95cfde0bf305::t_c4b92a872cba6b 99
+  s_9b95cfde0bf305::t_b96d717553d14e 100
+  s_9b95cfde0bf305::t_7890935843d093 80
+  s_9b95cfde0bf305::t_a291ccaef067c7 86,88-91,96
+  s_9b95cfde0bf305::t_4ad0819b030834 97-98
+docs/GettingStarted.zh-CN.md
+  s_9b95cfde0bf305::t_c4b92a872cba6b 99
+  s_9b95cfde0bf305::t_4ad0819b030834 95,97-98
+  s_9b95cfde0bf305::t_f81598bbfee9ff 93
+  s_9b95cfde0bf305::t_7890935843d093 80
+  s_9b95cfde0bf305::t_b96d717553d14e 100
+  s_9b95cfde0bf305::t_a291ccaef067c7 86,88-91,96
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "15195658e6b11898e75b834ee44c2d1cc19de302",
+  "prompts": {},
+  "sessions": {
+    "s_9b95cfde0bf305": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e703-5227-7212-8082-31d0d79497be",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Ronghua Wu <r.wu@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_4ad0819b030834": 96,
+    "t_5544cc89b80072": 93,
+    "t_7890935843d093": 91,
+    "t_a291ccaef067c7": 93,
+    "t_b96d717553d14e": 99,
+    "t_c4b92a872cba6b": 86,
+    "t_e93a020f8df4a9": 88,
+    "t_f3fe98c3898f95": 86,
+    "t_f81598bbfee9ff": 96
+  }
+}
