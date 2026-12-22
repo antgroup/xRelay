@@ -77,22 +77,27 @@ received group=3 object=0 "2026-12-21T04:50:04.919Z Hello from alice"
 sent group=2 object=0 "2026-12-21T04:50:05.888Z Hello from bob"
 ```
 
-两端的组号各自从 1 开始。后加入的客户端只会收到订阅生效后的新消息，因此第一条 `received` 的组号可能大于 1。
+在这个示例中，每条问候消息都是一个 MoQ 对象，单独占用一个组。两个客户端各自从 1 开始为组编号，对象 ID 始终为 0。后加入的客户端只会收到订阅生效后的新消息，因此第一条 `received` 的组号可能大于 1。
 
 演示结束后，在两个客户端终端分别按 Ctrl+C 退出，再到终端 1 按 Ctrl+C 停止 Relay。
 
 ## 工作原理
 
-命名空间和 Track 名称共同标识一条 Track。以 `demo/alice/data` 为例，命名空间是 `["demo", "alice"]`，Track 名称是 `data`。Bob 在另一个命名空间下使用相同的 Track 名称。
+命名空间和 Track 名称共同标识一条 Track。本示例用 `demo/alice/data` 表示命名空间 `["demo", "alice"]` 下名为 `data` 的 Track。
 
-| 客户端 | 发布的 Track | 订阅的 Track |
-| --- | --- | --- |
-| Alice | `demo/alice/data` | `demo/bob/data` |
-| Bob | `demo/bob/data` | `demo/alice/data` |
+| 客户端 | 发布的 Track | 订阅前缀 | 接受的 Track |
+| --- | --- | --- | --- |
+| Alice | `demo/alice/data` | `demo/bob` | `demo/bob/data` |
+| Bob | `demo/bob/data` | `demo/alice` | `demo/alice/data` |
 
-Alice 先用 `SUBSCRIBE_TRACKS` 订阅命名空间前缀 `["demo", "bob"]`，再用 `PUBLISH` 发布自己的 Track。Bob 也按同样的步骤订阅 Alice 的 Track 并发布自己的 Track。Relay 会在匹配的 Track 可用时通知订阅端，因此任意一方都可以先启动。
+Alice 先连接到 xRelay。她用 [`SUBSCRIBE_TRACKS`](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.6) 订阅 `demo/bob` 下的 Track，随后发布 `demo/alice/data` 并开始发送问候消息。
 
-下图以 Alice 先启动为例，展示 [MoQ Transport draft-22 的前缀订阅流程](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.6)。xRelay 确认 Bob 的 `SUBSCRIBE_TRACKS` 请求后，Bob 就可以发布自己的 Track，无需先接受 Alice 的 Track。图中 `par` 框内的两个分支可以并行执行。
+Bob 连接到 xRelay 后，订阅 `demo/alice` 下的 Track。xRelay 回复 `REQUEST_OK` 确认请求后，图中 `par` 框内的两个流程可以并行执行。
+
+- **Bob 向 Alice 发送数据。** Bob 发布自己的 Track 时，xRelay 向 Alice 发送 `PUBLISH demo/bob/data`。
+- **Alice 向 Bob 发送数据。** Alice 的 Track 已经存在，因此 xRelay 向 Bob 发送 `PUBLISH demo/alice/data`。
+
+示例客户端收到 `PUBLISH` 后，回复 `REQUEST_OK` 接受对方的 `data` Track，无需另发 `SUBSCRIBE`。随后，xRelay 开始转发这条 Track 上的新消息。
 
 ```mermaid
 sequenceDiagram
@@ -122,8 +127,6 @@ sequenceDiagram
         R->>B: Hello from alice (组号 3)
     end
 ```
-
-每条问候消息都是一个 MoQ 对象，单独占用一个组。Bob 接受 Alice 的 Track 后，xRelay 就会把 Alice 发来的问候消息转发给 Bob。Alice 也以同样的方式收到 Bob 的消息。
 
 ## 下一步
 

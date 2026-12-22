@@ -77,22 +77,27 @@ received group=3 object=0 "2026-12-21T04:50:04.919Z Hello from alice"
 sent group=2 object=0 "2026-12-21T04:50:05.888Z Hello from bob"
 ```
 
-Each client numbers its own groups starting at 1. A client that joins late receives new messages only, so its first `received` line may start after group 1.
+In this demo, each greeting is a single MoQ object in a new group. Each client numbers its groups starting at 1, while the object ID is always 0. A client that joins late receives new messages only, so its first `received` line may start after group 1.
 
 Press Ctrl+C in each client terminal, then in terminal 1 to stop the relay.
 
 ## How it works
 
-A namespace and a track name together identify a track. In `demo/alice/data`, the namespace is `["demo", "alice"]` and the track name is `data`. Bob uses the same track name in a different namespace.
+A namespace and a track name together identify a track. In this demo, `demo/alice/data` is shorthand for the track named `data` in the namespace `["demo", "alice"]`.
 
-| Client | Publishes | Subscribes to |
-| --- | --- | --- |
-| Alice | `demo/alice/data` | `demo/bob/data` |
-| Bob | `demo/bob/data` | `demo/alice/data` |
+| Client | Published track | Subscription prefix | Accepted track |
+| --- | --- | --- | --- |
+| Alice | `demo/alice/data` | `demo/bob` | `demo/bob/data` |
+| Bob | `demo/bob/data` | `demo/alice` | `demo/alice/data` |
 
-Alice uses `SUBSCRIBE_TRACKS` to follow the namespace prefix `["demo", "bob"]` and `PUBLISH` to offer her own track. Bob does the same with the roles reversed. The relay offers matching tracks as they become available, so either client can start first.
+Alice connects first. She uses [`SUBSCRIBE_TRACKS`](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.6) to subscribe to tracks under `demo/bob`, then publishes `demo/alice/data` and starts sending greetings.
 
-The diagram shows how [prefix subscriptions work in MoQ Transport draft-22](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.6) when Alice starts first. Once xRelay acknowledges Bob’s `SUBSCRIBE_TRACKS` request, Bob can publish his own track without first accepting Alice’s. The two branches in the `par` block can run concurrently.
+When Bob connects, he subscribes to tracks under `demo/alice`. Once xRelay confirms his request with `REQUEST_OK`, the two exchanges in the `par` block can proceed independently.
+
+- **Bob to Alice.** When Bob publishes his track, xRelay sends `PUBLISH demo/bob/data` to Alice.
+- **Alice to Bob.** Alice’s track is already available, so xRelay sends `PUBLISH demo/alice/data` to Bob.
+
+In this demo, each client accepts the other client’s `data` track by replying to `PUBLISH` with `REQUEST_OK`. No separate `SUBSCRIBE` is needed. xRelay then forwards new greetings on that track.
 
 ```mermaid
 sequenceDiagram
@@ -122,8 +127,6 @@ sequenceDiagram
         R->>B: Hello from alice (group 3)
     end
 ```
-
-Each greeting is a single MoQ object in a new group. Once Bob accepts Alice’s track, xRelay forwards her greetings to Bob. Alice receives Bob’s greetings in the same way.
 
 ## Next steps
 
