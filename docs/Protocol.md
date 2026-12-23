@@ -62,6 +62,9 @@ By default, xRelay returns `DOES_NOT_EXIST` when no publisher is available. To w
 A `REQUEST_UPDATE` can change forwarding, subscriber priority and the location filter together. Changes
 take effect at object boundaries. xRelay records priority without guaranteeing a scheduling order.
 
+When no established subscriber needs live objects, xRelay sends the publisher a `REQUEST_UPDATE`
+with `FORWARD=0`. It keeps the publication open and sends `FORWARD=1` when demand resumes.
+
 xRelay passes `NEW_GROUP_REQUEST` upstream when subscribing. On an established track, it suppresses
 redundant requests and forwards new ones only if the publisher advertises `DYNAMIC_GROUPS=1`.
 
@@ -100,6 +103,8 @@ requester can cancel the Fetch.
 **Fill.** Include `FILL_PARAMETERS` in a subscription or its update to retrieve earlier objects alongside
 live delivery. Fill requires forwarding to be enabled and the publisher’s largest object location to be
 known. Each Fill uses the triggering request ID and covers a fixed range ending at or before that location.
+The stream count in `PUBLISH_DONE` includes both live subgroup streams and Fill streams opened for
+that subscription.
 
 The Fill timeout defaults to 10 seconds, the maximum xRelay allows. With `FILL_TIMEOUT=0`, xRelay
 reports a gap for the known missing range without sending an upstream `FETCH`. If a timeout interrupts

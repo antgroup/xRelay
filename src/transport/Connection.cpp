@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <utility>
 
 struct Connection::NativeIngress
 {
@@ -31,6 +32,45 @@ struct Connection::NativeIngress
             return type.has_value();
         }
     };
+    // Draft-22 section 6.3: request streams can arrive ahead of the control stream.
+    // Keep first-arrival order and share one message's byte budget across the connection.
+    struct EarlyRequest
+    {
+        StreamId id;
+        std::vector<uint8_t> bytes;
+        bool fin = false;
+    };
+    std::vector<EarlyRequest> earlyRequests;
+    size_t earlyBytes = 0;
+    std::chrono::steady_clock::time_point earlyDeadline{};
+
+    void discardEarlyRequest(StreamId id)
+    {
+        auto it = std::find_if(earlyRequests.begin(), earlyRequests.end(), [id](const auto& request) { return request.id == id; });
+        if (it != earlyRequests.end()) {
+            earlyBytes -= it->bytes.size();
+            earlyRequests.erase(it);
+        }
+    }
+
+    bool bufferRequest(StreamId id, const uint8_t* data, size_t size, bool fin, size_t limit)
+    {
+        if (size > limit - earlyBytes) {
+            discardEarlyRequest(id);
+            return false;
+        }
+        if (earlyRequests.empty())
+            earlyDeadline = std::chrono::steady_clock::now() + kRecvStreamIdleTimeout;
+        auto it = std::find_if(earlyRequests.begin(), earlyRequests.end(), [id](const auto& request) { return request.id == id; });
+        if (it == earlyRequests.end())
+            it = earlyRequests.insert(it, EarlyRequest{id, {}});
+        if (size)
+            it->bytes.insert(it->bytes.end(), data, data + size);
+        it->fin = fin;
+        earlyBytes += size;
+        return true;
+    }
+
     std::unordered_map<StreamId, Prefix> unidirectional;
     std::unordered_map<StreamId, MoqRequestStream> requests;
     std::optional<StreamId> controlId;
@@ -234,6 +274,8 @@ bool Connection::ingressStreamClose(StreamId id, std::function<bool()> notifyClo
     if (ingress_) {
         ingress_->unidirectional.erase(id);
         ingress_->requests.erase(id);
+        if (!ingress_->earlyRequests.empty())
+            ingress_->discardEarlyRequest(id);
         if (ingress_->controlId == id && !ingressDead_ && !isClosed())
             ingressViolation(id, !ingress_->control.setupReceived, "control_stream_closed", 1000);
     }
@@ -264,6 +306,11 @@ void Connection::scanIdleStreams(std::chrono::steady_clock::time_point now)
 {
     if (ingressDead_ || isClosed())
         return;
+    if (ingress_ && !ingress_->earlyRequests.empty() && now >= ingress_->earlyDeadline) {
+        ingress_->earlyBytes = 0;
+        for (const auto& request : std::exchange(ingress_->earlyRequests, {}))
+            closeStream(request.id);
+    }
     expireWaitingSubgroups(now);
     if (!ingressAccepted_) {
         close();
@@ -347,9 +394,9 @@ bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size,
         return ingressAccepted_ && !ingressDead_;
     };
     if (auto it = state.requests.find(id); it != state.requests.end()) {
-        // QUIC can deliver a request ahead of SETUP. Reset only that stream.
         if (!control.setupReceived) {
-            closeStream(id);
+            if (transType() != QuicConnTypeQuicRaw || !state.bufferRequest(id, bytes, size, fin, codec_.maxMessageSize()))
+                closeStream(id);
             return ingressAccepted_;
         }
         auto& request = it->second;
@@ -433,7 +480,19 @@ bool Connection::routeStreamData(StreamId id, const uint8_t* bytes, size_t size,
         return ingressViolation(id, true, "websocket_before_setup", 4001);
     if (result == Result::InvalidMessage)
         return ingressViolation(id, before, "invalid_control_message", 1000);
-    return result == Result::InvalidFrame ? ingressViolation(id, before, "invalid_control_frame", 1000) : ingressAccepted_;
+    if (result == Result::InvalidFrame)
+        return ingressViolation(id, before, "invalid_control_frame", 1000);
+    if (control.setupReceived && !state.earlyRequests.empty() && ingressAccepted_ && !ingressDead_) {
+        // SETUP has already been queued to the same observer. Replay through the normal request decoder.
+        state.earlyBytes = 0;
+        for (const auto& request : std::exchange(state.earlyRequests, {})) {
+            if (ingressDead_ || !ingressAccepted_ || isClosed())
+                break;
+            if (state.requests.count(request.id))
+                routeStreamData(request.id, request.bytes.data(), request.bytes.size(), request.fin, before);
+        }
+    }
+    return ingressAccepted_;
 }
 
 bool Connection::ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bool fin, bool before)
@@ -663,10 +722,10 @@ void Connection::expireSubgroup(const SubgroupHeader& subgroup)
         closeStreamOnReactor(id, static_cast<uint64_t>(ResetStreamErrorCode::DELIVERY_TIMEOUT));
 }
 
-uint64_t Connection::subgroupCount(uint64_t alias) const
+uint64_t Connection::subscriptionStreamCount(uint64_t alias) const
 {
-    auto it = subgroupCounts_.find(alias);
-    return it == subgroupCounts_.end() ? 0 : it->second;
+    auto it = subscriptionStreamCounts_.find(alias);
+    return it == subscriptionStreamCounts_.end() ? 0 : it->second;
 }
 
 void Connection::releaseSubgroups(uint64_t alias)
@@ -678,7 +737,7 @@ void Connection::releaseSubgroups(uint64_t alias)
         if (id)
             closeStreamOnReactor(id);
     }
-    subgroupCounts_.erase(alias);
+    subscriptionStreamCounts_.erase(alias);
 }
 
 ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
@@ -708,7 +767,7 @@ ssize_t Connection::relaySubgroupBegin(SubgroupHeader header)
         closeStreamOnReactor(id);
         return -1;
     }
-    ++subgroupCounts_[header.trackAlias.value];
+    ++subscriptionStreamCounts_[header.trackAlias.value];
     return sent;
 }
 
@@ -803,7 +862,7 @@ ssize_t Connection::relayEndOfStream(const SubgroupHeader& subgroup)
     return relayObjectPayload(subgroup, nullptr, 0, true);
 }
 
-ssize_t Connection::relayFetchStreamBegin(uint64_t requestId, GroupOrder order)
+ssize_t Connection::relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillAlias)
 {
     if (fetchSendStreams_.count(requestId))
         return 1;
@@ -817,7 +876,10 @@ ssize_t Connection::relayFetchStreamBegin(uint64_t requestId, GroupOrder order)
         return -1;
     stream->fetchSendRequestId_ = requestId;
     fetchSendStreams_.emplace(requestId, FetchSendStream{id, order, {}});
-    return relayFetchObjectPayload(requestId, bytes, encoded, false);
+    const auto sent = relayFetchObjectPayload(requestId, bytes, encoded, false);
+    if (sent > 0 && fillAlias)
+        ++subscriptionStreamCounts_[*fillAlias];
+    return sent;
 }
 
 ssize_t Connection::relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& object)

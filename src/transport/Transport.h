@@ -225,7 +225,7 @@ public:
     virtual ssize_t sendStream(uint64_t connId, StreamId streamId, const uint8_t* data, size_t size, bool end) = 0;
 
     virtual void expireSubgroup(uint64_t connId, const SubgroupHeader& subgroup) = 0;
-    virtual std::optional<uint64_t> subgroupCount(uint64_t id, uint64_t alias) = 0;
+    virtual std::optional<uint64_t> subscriptionStreamCount(uint64_t id, uint64_t alias) = 0;
     virtual void releaseSubgroups(uint64_t id, uint64_t alias) = 0;
     virtual ssize_t relaySubgroupBegin(uint64_t conn, const SubgroupHeader& subgroup) = 0;
     virtual ssize_t relayObjectHeader(uint64_t conn, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) = 0;
@@ -234,7 +234,7 @@ public:
     virtual ssize_t relayEndOfStream(uint64_t conn, const SubgroupHeader& subgroup) = 0;
 
     virtual void setFetchDescending(uint64_t connId, uint64_t request, bool enabled) = 0;
-    virtual ssize_t relayFetchStreamBegin(uint64_t conn, uint64_t requestId, GroupOrder order) = 0;
+    virtual ssize_t relayFetchStreamBegin(uint64_t conn, uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillAlias) = 0;
     virtual ssize_t relayFetchObjectHeader(uint64_t conn, uint64_t requestId, const FetchObjectHeader& object) = 0;
     virtual ssize_t relayFetchObjectPayload(uint64_t conn, uint64_t requestId, const uint8_t* data, size_t size, bool fin) = 0;
     virtual ssize_t relayFetchStreamEnd(uint64_t conn, uint64_t requestId) = 0;

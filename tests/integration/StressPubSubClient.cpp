@@ -84,6 +84,7 @@ struct Client
     std::map<uint64_t, std::vector<uint64_t>> objects;
     bool datagramReceived = false;
     std::array<bool, 3> ready{};
+    std::array<bool, 3> forwarding{};
     std::array<uint64_t, 3> aliases{}, received{};
     explicit Client(bool pub, bool wt) : publisher(pub), webTransport(wt) {}
     ~Client()
@@ -196,6 +197,16 @@ struct Client
             }
             else if (!stream->requestId) {
                 fail("missing request stream");
+            }
+            else if (publisher && frame.type == Type::REQUEST_UPDATE) {
+                const auto& params = std::get<moq::Update>(frame.body).parameters;
+                const auto track = *stream->requestId / 2;
+                if (track >= ready.size() || !ready[track] || params.size() != 1 || params.front().type != moq::ParameterType::FORWARD) {
+                    fail("unexpected publisher update");
+                    return;
+                }
+                forwarding[track] = std::get<uint64_t>(params.front().value) != 0;
+                sendFrame(stream, {Type::REQUEST_OK, moq::RequestOk{}});
             }
             else if (fetching && !publisher && frame.type == Type::FETCH_OK) {
                 fetchOks.push_back(*stream->requestId);
@@ -740,7 +751,7 @@ bool checkLifecycle(const char* address, int port, const std::string& ns)
     if (!wait("publisher ready", [&] { return publisher.ready[0]; }))
         return false;
     early.request(ns, "lifecycle", 0, 1);
-    if (!wait("early subscriber ready", [&] { return early.ready[0]; }))
+    if (!wait("early subscriber ready", [&] { return early.ready[0] && publisher.forwarding[0]; }))
         return false;
 
     SubgroupHeader header{static_cast<uint64_t>(moq::getSubgroupStreamType(SubgroupIDFormat::FirstObject, false, false)), TrackAlias(1), 0, 0, 128};
@@ -948,7 +959,8 @@ int main(int argc, char** argv)
             subscriber.request(nameSpace, base);
             subscribed = true;
         }
-        if (!sendStart && std::all_of(subscriber.ready.begin(), subscriber.ready.end(), [](bool value) { return value; })) {
+        if (!sendStart && std::all_of(publisher.forwarding.begin(), publisher.forwarding.end(), [](bool value) { return value; }) &&
+            std::all_of(subscriber.ready.begin(), subscriber.ready.end(), [](bool value) { return value; })) {
             sendStart = nextSend = nowUs();
             for (size_t track = 0; track < 3; ++track) {
                 media[track] = publisher.openStream(false);
