@@ -7,9 +7,9 @@ English | [简体中文](README.zh-CN.md)
 
 xRelay is a [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22) relay. Built with C++17 and [xquic](https://github.com/alibaba/xquic), it supports native QUIC, WebTransport and WebSocket (WS/WSS) connections.
 
-Publishers and subscribers can use different transports for the same audio, video or data track. In the [live data track demo](docs/GettingStarted.md#live-data-track-demo), a native QUIC client and a WebSocket client subscribe to each other’s tracks and exchange timestamped messages every second.
+## Quick start
 
-**[Complete your first publish/subscribe exchange on Linux](docs/GettingStarted.md)** · [Start a relay with Docker](docs/build-with-docker.md) · [Check client compatibility](docs/GettingStarted.md#client-access-and-protocol-versions)
+Follow the [Getting Started guide](docs/GettingStarted.md) to install dependencies, build and run xRelay on Linux, and complete your first publish/subscribe exchange with two native QUIC clients.
 
 ## Features
 
@@ -38,9 +38,25 @@ xRelay separates network I/O from MoQ routing. Transport workers send and receiv
 
 ## Documentation
 
-- [Configuration and deployment](docs/GettingStarted.md#configuration-and-deployment) — listening addresses, TLS and access restrictions. Deploy behind a trusted network boundary because xRelay accepts clients without authentication.
-- [Interoperability tests](tests/interop/README.md) — control messages and object forwarding with independent MoQ implementations.
-- [Transport threads](docs/TransportThreads.md) — connection ownership, queues and dispatch.
+**Protocol and transports**
+
+- [Review supported MoQ features and limitations](docs/Protocol.md)
+- [Use WebSocket when native QUIC and WebTransport are unavailable](docs/WebSocket.md)
+
+**Deployment**
+
+- [Configure listening addresses and TLS](docs/Configuration.md)
+- [Build and run xRelay with Docker](docs/build-with-docker.md)
+
+**Testing**
+
+- [Verify object forwarding with the bundled test client](tests/integration/README.md)
+- [Test interoperability with other MoQ implementations](tests/interop/README.md)
+
+**Development**
+
+- [Build xRelay and run tests on Linux](docs/Build.md)
+- [Learn how transport threads dispatch events to the application reactor](docs/TransportThreads.md)
 
 ## Contributing
 

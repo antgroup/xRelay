@@ -7,9 +7,9 @@
 
 xRelay 是一个 [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22) 转发服务，基于 C++17 和 [xquic](https://github.com/alibaba/xquic) 构建，支持原生 QUIC、WebTransport 和 WebSocket（WS/WSS）接入。
 
-发布端和订阅端可以使用不同的传输协议收发同一条音频、视频或数据 Track。在[实时数据 Track 演示](docs/GettingStarted.zh-CN.md#实时数据-track-演示)中，原生 QUIC 客户端和 WebSocket 客户端互相订阅对方的 Track，每秒交换一次带时间戳的消息。
+## 快速入门
 
-**[在 Linux 上完成首次发布与订阅](docs/GettingStarted.zh-CN.md)** · [用 Docker 启动 Relay](docs/build-with-docker.md) · [查看客户端兼容性](docs/GettingStarted.zh-CN.md#客户端接入与协议版本)
+按照[入门指南](docs/GettingStarted.zh-CN.md)在 Linux 上安装依赖、构建并启动 xRelay，再用两个原生 QUIC 客户端完成首次发布与订阅。
 
 ## 核心能力
 
@@ -38,9 +38,25 @@ xRelay 将网络 I/O 与 MoQ 路由逻辑分离。传输线程负责收发数据
 
 ## 文档
 
-- [配置与部署](docs/GettingStarted.zh-CN.md#配置与部署)：配置监听地址、TLS 和访问范围。xRelay 接受未经鉴权的客户端连接，部署时应限制在可信网络范围内。
-- [互通测试](tests/interop/README.zh-CN.md)：查看与其他 MoQ 实现之间的信令互通和对象转发用例。
-- [传输线程](docs/TransportThreads.md)：了解连接归属、队列和事件分发。
+**协议与传输**
+
+- [查看 xRelay 支持的 MoQ 功能及限制](docs/Protocol.md)
+- [在原生 QUIC 和 WebTransport 都不可用时使用 WebSocket](docs/WebSocket.md)
+
+**部署**
+
+- [配置监听地址和 TLS](docs/Configuration.md)
+- [使用 Docker 构建并运行 xRelay](docs/build-with-docker.md)
+
+**测试**
+
+- [使用自带客户端验证对象转发](tests/integration/README.md)
+- [与其他 MoQ 实现进行互通测试](tests/interop/README.zh-CN.md)
+
+**开发**
+
+- [在 Linux 上构建 xRelay 并运行测试](docs/Build.md)
+- [了解传输线程如何将事件分发给应用 Reactor](docs/TransportThreads.md)
 
 ## 参与贡献
 
