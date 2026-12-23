@@ -76,4 +76,4 @@ jq -r '.implementations[] | select(.draft_versions | index("draft-22")) |
 
 ## 相关文档
 
-[moq-interop-runner](https://github.com/englishm/moq-interop-runner) 分别测试原生 QUIC 和 WebTransport。xRelay 支持的功能和连接参数见[客户端接入与协议版本](GettingStarted.zh-CN.md#客户端接入与协议版本)。[仓库内的互通测试](../tests/interop/README.zh-CN.md)使用独立的测试用例。
+[moq-interop-runner](https://github.com/englishm/moq-interop-runner) 分别测试原生 QUIC 和 WebTransport。xRelay 支持的功能和连接参数见[MoQ 协议支持](Protocol.md#transport-bindings)。[仓库内的互通测试](../tests/interop/README.zh-CN.md)使用独立的测试用例。

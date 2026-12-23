@@ -76,4 +76,4 @@ Add `--client aiomoqt` to the last command to test one client on both endpoints.
 
 ## Related documentation
 
-The [moq-interop-runner](https://github.com/englishm/moq-interop-runner) matrix tests native QUIC and WebTransport. For xRelay's supported features and connection settings, see [Client access](GettingStarted.md#client-access-and-protocol-versions). The [repository tests](../tests/interop/README.md) cover a separate set of scenarios.
+The [moq-interop-runner](https://github.com/englishm/moq-interop-runner) matrix tests native QUIC and WebTransport. For xRelay's supported features and connection settings, see [MoQ protocol support](Protocol.md#transport-bindings). The [repository tests](../tests/interop/README.md) cover a separate set of scenarios.
