@@ -92,6 +92,68 @@ public:
     std::vector<SubgroupObjectHeader> objects;
 };
 
+TEST(MediaObjectCodecTest, RejectsInvalidInputWithoutConsumingPartialHeader)
+{
+    CapturingMediaCallback callback;
+    MoqMediaStream stream(kCodec, 1, 0x10, &callback, "[test]");
+    const uint8_t bytes[] = {1, 2, 128, 3};
+    ASSERT_EQ(stream.process(bytes, sizeof(bytes), false), ErrorCode::NO_ERROR);
+    EXPECT_EQ(stream.process(nullptr, 1, true), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(stream.process(bytes, SIZE_MAX, true), ErrorCode::INTERNAL_ERROR);
+    EXPECT_FALSE(stream.finReceived_);
+    EXPECT_TRUE(callback.objects.empty());
+    const uint8_t tail[] = {1, 'a'};
+    ASSERT_EQ(stream.process(tail, sizeof(tail), true), ErrorCode::NO_ERROR);
+    ASSERT_EQ(callback.objects.size(), 1u);
+    EXPECT_EQ(callback.objects.front().objectId, 3u);
+    EXPECT_EQ(callback.fragments, (std::vector<std::vector<uint8_t>>{{'a'}}));
+}
+
+TEST(MediaObjectCodecTest, WaitingForAliasRejectsOverflowWithoutLosingBufferedData)
+{
+    struct Receiver : CapturingMediaCallback
+    {
+        bool canStartSubgroup(const SubgroupHeader&) const override
+        {
+            return ready;
+        }
+        bool ready = false;
+    } receiver;
+    MoqMediaStream stream(kCodec, 1, 0x10, &receiver, "[test]");
+    const uint8_t bytes[] = {1, 2, 128, 3};
+    ASSERT_EQ(stream.process(bytes, sizeof(bytes), false), ErrorCode::NO_ERROR);
+    std::vector<uint8_t> tail(MoqMediaStream::kMaxWaitingBytes, 'a');
+    const auto payloadSize = tail.size() - 4;
+    ASSERT_EQ(moq::writeVi64(tail.data(), tail.size(), payloadSize), 3u);
+    EXPECT_EQ(stream.process(tail.data(), tail.size(), false), ErrorCode::INTERNAL_ERROR);
+    ASSERT_EQ(stream.process(tail.data(), tail.size() - 1, true), ErrorCode::NO_ERROR);
+    EXPECT_TRUE(receiver.objects.empty());
+    receiver.ready = true;
+    ASSERT_EQ(stream.process(nullptr, 0, false), ErrorCode::NO_ERROR);
+    ASSERT_EQ(receiver.objects.size(), 1u);
+    EXPECT_EQ(receiver.objects.front().objectId, 3u);
+    EXPECT_EQ(receiver.fragments, (std::vector<std::vector<uint8_t>>{std::vector<uint8_t>(payloadSize, 'a')}));
+    EXPECT_EQ(receiver.fins, std::vector<bool>{true});
+}
+
+TEST(MediaObjectCodecTest, PartialHeaderAllowsFullSizePayloadWithoutCompaction)
+{
+    CapturingMediaCallback callback;
+    MoqMediaStream stream(kCodec, 1, 0x10, &callback, "[test]");
+    const uint8_t bytes[] = {1, 2, 128, 3};
+    ASSERT_EQ(stream.process(bytes, sizeof(bytes), false), ErrorCode::NO_ERROR);
+    constexpr size_t payloadSize = MoqMediaStream::kMaxHeaderBytes;
+    std::vector<uint8_t> tail(payloadSize + 3);
+    ASSERT_EQ(moq::writeVi64(tail.data(), tail.size(), payloadSize), 3u);
+    ASSERT_EQ(stream.process(tail.data(), tail.size(), true), ErrorCode::NO_ERROR);
+    ASSERT_EQ(callback.objects.size(), 1u);
+    EXPECT_EQ(callback.objects.front().objectId, 3u);
+    EXPECT_EQ(callback.objects.front().payloadLength, payloadSize);
+    ASSERT_EQ(callback.fragments.size(), 1u);
+    EXPECT_EQ(callback.fragments.front().size(), payloadSize);
+    EXPECT_EQ(callback.fins, std::vector<bool>{true});
+}
+
 TEST(MediaObjectCodecTest, EmptyNormalObjectReachesFinAtTheObjectBoundary)
 {
     const std::array<uint8_t, 6> bytes{1, 2, 128, 3, 0, 0};

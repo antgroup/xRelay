@@ -3,6 +3,7 @@
 #include "protocol/MoqCodec.h"
 #include "util/Logger.h"
 #include <algorithm>
+#include <cstdint>
 
 MoqControlStream::Result MoqControlStream::process(const uint8_t* data, size_t size, bool fin, bool setupOnly, const MoqMessageCallback& deliver)
 {
@@ -128,7 +129,7 @@ MoqMediaStream::~MoqMediaStream()
 
 ErrorCode MoqMediaStream::process(const uint8_t* data, size_t left, uint8_t fin)
 {
-    if (!data && left)
+    if ((!data && left) || left > PTRDIFF_MAX)
         return ErrorCode::INTERNAL_ERROR;
 
     finReceived_ |= fin == 1;
@@ -273,7 +274,12 @@ ErrorCode MoqMediaStream::process(const uint8_t* data, size_t left, uint8_t fin)
 bool MoqMediaStream::readHeader(const uint8_t*& data, size_t& size)
 {
     if (partialHeader_.empty()) {
-        const auto n = decodeHeader(data, std::min(size, kMaxHeaderBytes));
+        const auto available = std::min(size, kMaxHeaderBytes);
+        const auto n = decodeHeader(data, available);
+        if (n > available) {
+            connError_ = ErrorCode::INTERNAL_ERROR;
+            return false;
+        }
         if (n) {
             data += n;
             size -= n;
@@ -308,7 +314,12 @@ bool MoqMediaStream::readHeader(const uint8_t*& data, size_t& size)
             connError_ = ErrorCode::PARSE_UNDERFLOW;
             return false;
         }
-        if (decodeHeader(partialHeader_.data(), partialHeader_.size())) {
+        const auto n = decodeHeader(partialHeader_.data(), partialHeader_.size());
+        if (n) {
+            if (n != partialHeader_.size()) {
+                connError_ = ErrorCode::INTERNAL_ERROR;
+                return false;
+            }
             std::vector<uint8_t>().swap(partialHeader_);
             return true;
         }

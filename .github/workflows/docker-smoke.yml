@@ -4,12 +4,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-
-permissions:
-  contents: read
+    inputs:
+      publish:
+        description: Publish the tested draft-22 image to GHCR
+        type: boolean
+        default: false
 
 jobs:
   docker-smoke:
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -31,6 +36,8 @@ jobs:
       - name: Build the linux/amd64 runtime image
         run: |
           docker build --platform linux/amd64 --target runtime \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --build-arg "XRELAY_GIT_SHA=$GITHUB_SHA" \
             --tag "$XRELAY_IMAGE" .
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$XRELAY_IMAGE")" = linux/amd64
@@ -74,3 +81,18 @@ jobs:
           PATH="$RUNNER_TEMP/interop/bin:$PATH" ./tests/interop/run.sh "$port" || failed=1
           ./tests/interop/run-quic.sh "$port" || failed=1
           exit "$failed"
+
+      - name: Publish the tested runtime image to GHCR
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.repository == 'antgroup/xRelay'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/antgroup/xrelay
+          export DOCKER_CONFIG="$RUNNER_TEMP/ghcr"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for tag in "sha-$GITHUB_SHA" moq22; do
+            docker tag "$XRELAY_IMAGE" "$image:$tag"
+            docker push "$image:$tag"
+          done

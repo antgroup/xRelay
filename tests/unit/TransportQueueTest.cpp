@@ -610,7 +610,8 @@ TEST_F(NativeQuicTest, NativePublishSubscribeAndForwardOverQuic)
     // Independent wire vectors. Publish a/v with alias 128 and a track property.
     const auto p = pub->endpoint->openStream(pub->conn, MCBidiStream);
     pub->send(p, {0x1d, 0, 11, 0, 1, 1, 'a', 1, 'v', 0x80, 0x80, 0, 0x0e, 1});
-    ASSERT_TRUE(pub->expect(p, {7, 0, 1, 0}));
+    ASSERT_TRUE(pub->expect(p, {7, 0, 1, 0, 2, 0, 4, 1, 1, 0x10, 0}));
+    pub->send(p, {7, 0, 1, 0});
     const auto s = sub->endpoint->openStream(sub->conn, MCBidiStream);
     sub->send(s, {3, 0, 9, 0, 1, 1, 'a', 1, 'v', 1, 0x10, 0});
     ASSERT_TRUE(sub->expect(s, {4, 0, 4, 0, 0, 0x0e, 1}));
@@ -633,6 +634,9 @@ TEST_F(NativeQuicTest, NativePublishSubscribeAndForwardOverQuic)
     }
     sub->send(s, {2, 0, 4, 2, 1, 0x10, 1}, true);
     ASSERT_TRUE(sub->expect(s, {4, 0, 4, 0, 0, 0x0e, 1, 7, 0, 1, 0}));
+
+    ASSERT_TRUE(pub->expect(p, {7, 0, 1, 0, 2, 0, 4, 1, 1, 0x10, 0, 2, 0, 4, 3, 1, 0x10, 1}));
+    pub->send(p, {7, 0, 1, 0});
 
     // Both delivery modes must use the subscriber's alias.
     const auto media = pub->endpoint->openStream(pub->conn, MCUniStream);
@@ -698,9 +702,10 @@ TEST_F(NativeQuicTest, NativeNamespaceRoutingAndFetchOverQuic)
 TEST_F(NativeQuicTest, NativeFetchCancelAndErrorOverQuic)
 {
     const auto p = pub->request({0x1d, 0, 8, 0, 1, 1, 'a', 1, 'v', 12, 0});
-    ASSERT_TRUE(pub->expect(p, {7, 0, 1, 0}));
+    ASSERT_TRUE(pub->expect(p, {7, 0, 1, 0, 2, 0, 4, 1, 1, 0x10, 0}));
+    pub->send(p, {7, 0, 1, 0});
     const auto fetch = sub->request({0x16, 0, 7, 0, 1, 1, 'a', 1, 'v', 0});
-    const auto source = pub->receiveRequest({0x16, 0, 7, 1, 1, 1, 'a', 1, 'v', 0});
+    const auto source = pub->receiveRequest({0x16, 0, 7, 3, 1, 1, 'a', 1, 'v', 0});
     ASSERT_NE(source, 0u);
     pub->send(source, {0x18, 0, 4, 0, 7, 1, 0}, true);
     ASSERT_TRUE(sub->expect(fetch, {0x18, 0, 4, 0, 7, 1, 0}));
@@ -708,7 +713,7 @@ TEST_F(NativeQuicTest, NativeFetchCancelAndErrorOverQuic)
     ASSERT_TRUE(pub->wait([&] { return pub->closed.count(source); }));
 
     const auto retry = sub->request({0x16, 0, 7, 2, 1, 1, 'a', 1, 'v', 0});
-    const auto next = pub->receiveRequest({0x16, 0, 7, 3, 1, 1, 'a', 1, 'v', 0});
+    const auto next = pub->receiveRequest({0x16, 0, 7, 5, 1, 1, 'a', 1, 'v', 0});
     ASSERT_NE(next, 0u);
     pub->send(next, {5, 0, 3, 0x11, 0, 0}, true);
     ASSERT_TRUE(sub->expect(retry, {5, 0, 3, 0x11, 0, 0}));

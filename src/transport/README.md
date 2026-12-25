@@ -44,6 +44,15 @@ messages and sets the maximum send buffer size. For a local MoQ request,
 `Session::openRequest` supplies the request type when opening the stream.
 The owner checks the initial response against that type before delivering it.
 A GOAWAY hint leaves the response pending.
+
+On native QUIC, request bytes can arrive before the peer's SETUP, even in
+the same packet. The owner queues SETUP first, then decodes buffered requests
+in stream arrival order, preserving fragments and FIN. All early requests on
+one connection share a byte budget of `Codec::maxMessageSize()`. A stream that
+exceeds the remaining budget is reset. Closing a stream releases its bytes.
+The first buffered request starts a 30-second deadline for the batch. The
+idle scan resets any requests still waiting when it observes expiry.
+
 Media streams use `SubgroupDecoder` or `FetchDecoder`. `Connection` decodes object
 datagrams directly. `Connection` copies each accepted subgroup object fragment
 into a read-only `SharedPayload`. `TransportImpl` queues a reference with the

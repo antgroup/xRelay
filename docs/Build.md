@@ -8,6 +8,7 @@ require CMake/CTest 3.21 or newer, Python 3, OpenSSL CLI and `ss`.
 For Ubuntu/Debian:
 
 ```bash
+sudo apt-get update
 sudo apt-get install build-essential cmake git perl patch openssl python3 iproute2
 BUILD_MODE=release JOBS=4 RELAY_JOBS=4 ./build.sh
 ```

@@ -5,37 +5,62 @@ English | [简体中文](README.zh-CN.md)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-blue)](docs/Build.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-xRelay is a [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22) relay. A publisher can send a video track over native QUIC and a subscriber can receive that same track through xRelay’s WebSocket adapter. [Try the live QUIC ↔ WebSocket data track demo](docs/GettingStarted.md#live-data-track-demo)
+xRelay is a [Media over QUIC](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22) relay. Built with C++17 and [xquic](https://github.com/alibaba/xquic), it supports native QUIC, WebTransport and WebSocket (WS/WSS) connections.
 
-Built with C++17 and [xquic](https://github.com/alibaba/xquic), xRelay accepts native QUIC, WebTransport and WS/WSS connections.
+## Quick start
 
-**[Verify your first publish/subscribe exchange on Linux](docs/GettingStarted.md)** · [Start a relay with Docker](docs/build-with-docker.md) · [Check client compatibility](docs/GettingStarted.md#client-access-and-protocol-versions)
+Follow the [Getting Started guide](docs/GettingStarted.md) to install dependencies, build and run xRelay on Linux, and complete your first publish/subscribe exchange with two native QUIC clients.
 
 ## Features
 
-- **Publish and subscribe.** Publish audio, video or data on a named track. xRelay forwards objects to clients subscribed to that track.
-- **Discover and fetch.** Follow a namespace prefix to discover existing and newly published tracks. Use Fetch to request a range of objects from a connected publisher.
-- **Exchange application messages.** Alongside media, the xRelay BIDI extension supports unicast and broadcast between clients that have opened the same named channel in a room.
+- **Publish and subscribe.** Publishers send audio, video or data on a named track. xRelay forwards objects to clients subscribed to that track.
+- **Track discovery.** Clients can subscribe to a namespace prefix to discover both existing tracks and those published later.
+- **Object fetching.** Clients can request a range of objects from a connected publisher using MoQ Fetch.
+- **Bidirectional messaging.** The xRelay BIDI extension supports unicast and broadcast between clients that have opened the same named channel in a room.
 
-xRelay implements a subset of MoQ Transport draft-22. The independent aiomoqt client tests setup, namespace discovery, publish/subscribe and object delivery over native QUIC and WebTransport. WS/WSS uses the xRelay WebSocket adapter.
+xRelay implements a subset of MoQ Transport draft-22. [Interoperability tests](tests/interop/README.md) use `aiomoqt` to verify session setup, namespace discovery, publish/subscribe and object delivery over native QUIC and WebTransport. Over native QUIC, xRelay also tests interoperability with `moq-go`, OpenMOQ’s `moqx` and Meta’s `moxygen`. Separate integration tests cover the xRelay WebSocket adapter for WS/WSS.
+
+## Interoperability
+
+See the [draft-22 matrix](docs/Interoperability.md) for results by client and transport, known limitations and instructions for running the matrix locally.
 
 ## Architecture
 
-Transport workers decode MoQ control messages and media objects. Transport delivers these events to the application Reactor, where xRelay matches publications with subscribers and forwards objects to downstream sessions.
+xRelay separates network I/O from MoQ routing. Transport workers send and receive data, decode MoQ control messages and media objects, and pass the resulting events to the application reactor via Transport. There, the MoQ layer maintains the list of subscribers for each track and forwards media objects to the corresponding downstream sessions.
+
+- **QuicServer and WebSocketServer.** QuicServer manages native QUIC and WebTransport connections, while WebSocketServer manages WS/WSS connections.
+- **Transport.** Transport dispatches incoming events to MoQ sessions on the application reactor and queues outgoing data on the corresponding transport workers.
+- **MoQ layer.** This layer manages MoQ sessions and matches subscriptions to published tracks by namespace and track name.
 
 ![xRelay architecture showing how signaling and media move between transport workers and the MoQ relay](docs/xrelay-architecture.drawio.png)
 
 ## Roadmap
 
-- **Ready-to-run container images.** Publish versioned xRelay runtime images to GitHub Container Registry (GHCR) so users can start xRelay directly with Docker.
-- **Performance benchmarks.** Publish reproducible benchmarks for object forwarding throughput and resource usage as the number of subscribers grows.
+- **Container images.** Publish versioned xRelay images to GitHub Container Registry (GHCR) so users can start xRelay directly with Docker.
+- **Performance benchmarks.** Publish reproducible benchmarks that measure object forwarding throughput and resource usage at different subscriber counts.
 - **Large-scale relay networking.** Discover source relays through a shared control plane and forward MoQ objects between xRelay nodes.
 
 ## Documentation
 
-- [Configuration and deployment](docs/GettingStarted.md#configuration-and-deployment) — listeners, TLS and access controls. Deploy behind a trusted network boundary because xRelay accepts clients without authentication.
-- [Interoperability tests](tests/interop/README.md) — control messages and object forwarding with independent MoQ implementations.
-- [Transport threads](docs/TransportThreads.md) — connection ownership, queues and dispatch.
+**Protocol and transports**
+
+- [Review supported MoQ features and limitations](docs/Protocol.md)
+- [Use WebSocket when native QUIC and WebTransport are unavailable](docs/WebSocket.md)
+
+**Deployment**
+
+- [Configure listening addresses and TLS](docs/Configuration.md)
+- [Build and run xRelay with Docker](docs/build-with-docker.md)
+
+**Testing**
+
+- [Verify object forwarding with the bundled test client](tests/integration/README.md)
+- [Test interoperability with other MoQ implementations](tests/interop/README.md)
+
+**Development**
+
+- [Build xRelay and run tests on Linux](docs/Build.md)
+- [Learn how transport threads dispatch events to the application reactor](docs/TransportThreads.md)
 
 ## Contributing
 
@@ -43,4 +68,4 @@ See the [contribution guide](CONTRIBUTING.md) for development and testing, and t
 
 ## License
 
-xRelay is released under the [MIT License](LICENSE). See the [dependency inventory](docs/Dependencies.md) for third-party licenses.
+xRelay is released under the [MIT License](LICENSE). Third-party components listed in the [dependency inventory](docs/Dependencies.md) retain their own licenses.

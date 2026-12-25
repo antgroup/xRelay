@@ -296,6 +296,7 @@ bool Track::removeSubscriber(Session* session, uint64_t requestId)
     if (it != subscribers_.end() - 1)
         *it = std::move(subscribers_.back());
     subscribers_.pop_back();
+    sendUpdateToPublisher();
     MOQ_LOG_INFO("[Track][remove_subscriber] ns:{} track:{} requestId:{} subscribers:{}", trackNamespace_.describe(), trackName_, requestId,
                  subscribers_.size());
     return true;
@@ -320,11 +321,11 @@ void Track::sendUpdateToPublisher()
         return;
     SubscribeUpdate outgoing;
     outgoing.subscriptionRequestId = publisher_.requestId;
+    bool shouldForward = false;
     for (auto& sub : subscribers_) {
         if (!sub.downstreamAlias)
             continue;
-        if (!publisher_.forward && sub.forward)
-            outgoing.forward = true;
+        shouldForward |= sub.forward;
         if (sub.newGroup) {
             if ((*sub.newGroup == 0 || !publisher_.largest || *sub.newGroup > publisher_.largest->group) &&
                 sub.newGroup > publisher_.outstandingGroup && sub.newGroup > outgoing.newGroup)
@@ -332,12 +333,14 @@ void Track::sendUpdateToPublisher()
             sub.newGroup.reset();
         }
     }
+    if (publisher_.forward != shouldForward)
+        outgoing.forward = shouldForward;
     if (outgoing.newGroup && std::none_of(publisher_.properties.begin(), publisher_.properties.end(),
                                           [](const auto& p) { return p.type == moq::kDynamicGroups && std::get<uint64_t>(p.value) == 1; }))
         outgoing.newGroup.reset();
     if (publisher_.session->sendRequestUpdate(outgoing)) {
         if (outgoing.forward)
-            publisher_.forward = true;
+            publisher_.forward = *outgoing.forward;
         if (outgoing.newGroup)
             publisher_.outstandingGroup = outgoing.newGroup;
     }
@@ -683,7 +686,7 @@ bool Track::beginFetcherStream(TrackFetcher& fetcher)
         return false;
     }
 
-    if (!fetcher.fetcherSession->relayFetchStreamBegin(fetcher.fetch.requestId, fetcher.fetch.groupOrder)) {
+    if (!fetcher.fetcherSession->relayFetchStreamBegin(fetcher.fetch.requestId, fetcher.fetch.groupOrder, fetcher.fillSubscription)) {
         return false;
     }
     fetcher.fetcherStreamStarted = true;
