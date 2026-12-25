@@ -92,6 +92,7 @@ public:
         if (xqc_engine_get_default_config(&quicConfig, XQC_ENGINE_SERVER) < 0) {
             return false;
         }
+        quicConfig.conns_hash_bucket_size = 16384;
         quicConfig.cid_len = ShardCid::kCidLen;
         quicConfig.cid_negotiate = 1;
         quicConfig.sendmmsg_on = 1;
