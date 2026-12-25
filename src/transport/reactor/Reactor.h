@@ -87,6 +87,9 @@ public:
      */
     virtual bool onQueueData(void* data, void* arg) = 0;
 
+    // Called after a nonempty queue turn, including a yield with more work pending.
+    virtual void onQueueBatchEnd() {}
+
     /**
      * @brief One-shot timer callback for timers created by SetTimerOnce.
      *

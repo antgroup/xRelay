@@ -144,6 +144,11 @@ TEST(ReactorQueueTest, RetriesInterruptedNotificationsAndRearmsWithoutAnotherPro
     struct Observer : TimerObserver
     {
         std::vector<void*> received;
+        std::vector<size_t> batchEnds;
+        void onQueueBatchEnd() override
+        {
+            batchEnds.push_back(received.size());
+        }
         bool onQueueData(void* data, void*) override
         {
             received.push_back(data);
@@ -173,10 +178,13 @@ TEST(ReactorQueueTest, RetriesInterruptedNotificationsAndRearmsWithoutAnotherPro
     reactor.handleQueue();
     EXPECT_EQ(interruptEventfd, -1);
     ASSERT_EQ(observer.received.size(), 256u);
+    EXPECT_EQ(observer.batchEnds, (std::vector<size_t>{256}));
     ASSERT_EQ(eventfd_read(fd, &count), 0);
     EXPECT_EQ(count, 1u);
     reactor.handleQueue();
     EXPECT_EQ(observer.received, expected);
+    reactor.handleQueue();  // An empty turn must not issue another flush.
+    EXPECT_EQ(observer.batchEnds, (std::vector<size_t>{256, 257}));
     EXPECT_TRUE(reactor.takePendingQueueItems().empty());
 }
 }  // namespace

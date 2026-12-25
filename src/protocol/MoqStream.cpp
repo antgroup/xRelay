@@ -3,7 +3,6 @@
 #include "protocol/MoqCodec.h"
 #include "util/Logger.h"
 #include <algorithm>
-#include <cstring>
 
 MoqControlStream::Result MoqControlStream::process(const uint8_t* data, size_t size, bool fin, bool setupOnly, const MoqMessageCallback& deliver)
 {
@@ -127,42 +126,36 @@ MoqMediaStream::~MoqMediaStream()
     MOQ_LOG_DEBUG("{}[~MoqMediaStream] destroy", logPrefix_);
 }
 
-ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin)
+ErrorCode MoqMediaStream::process(const uint8_t* data, size_t left, uint8_t fin)
 {
-    if (!buf && bufLen > 0) {
+    if (!data && left)
         return ErrorCode::INTERNAL_ERROR;
-    }
-    if (writePos_ + bufLen > MEDIA_BUFFER_NAX_LEN) {
-        memmove(buffer_, buffer_ + readPos_, writePos_ - readPos_);
-        writePos_ = writePos_ - readPos_;
-        readPos_ = 0;
-    }
-    if (writePos_ + bufLen > MEDIA_BUFFER_NAX_LEN) {
-        MOQ_LOG_ERROR("{}[process] exceed MEDIA_BUFFER_NAX_LEN", logPrefix_);
-        return ErrorCode::INTERNAL_ERROR;
-    }
-    if (bufLen > 0) {
-        memcpy(buffer_ + writePos_, buf, bufLen);
-    }
-    writePos_ += bufLen;
-    size_t left = writePos_ - readPos_;
-    int ret = 0;
+
     finReceived_ |= fin == 1;
     const bool endOfStream = finReceived_;
-    while (connError_ == ErrorCode::NO_ERROR && (readPos_ < writePos_ || parseState_ == ParseState::WAIT_ALIAS)) {
+    std::vector<uint8_t> replay;
+    while (connError_ == ErrorCode::NO_ERROR && (left || parseState_ == ParseState::WAIT_ALIAS)) {
         switch (parseState_) {
             case ParseState::OBJECT_STREAM: {
-                ret = subgroupDecoder_.parseSubgroupHeader(buffer_ + readPos_, writePos_ - readPos_, subgroupHeader_, subgroupOptions_, connError_);
-                if (ret <= 0) {
+                if (!readHeader(data, left))
                     break;
-                }
-                readPos_ += ret;
                 parseState_ = ParseState::WAIT_ALIAS;
                 break;
             }
             case ParseState::WAIT_ALIAS: {
-                if (mediaObserver_ && !mediaObserver_->canStartSubgroup(subgroupHeader_))
-                    return ErrorCode::NO_ERROR;
+                // An alias may arrive after FIN. Own the unread bytes until the binding is installed.
+                const bool ready = !mediaObserver_ || mediaObserver_->canStartSubgroup(subgroupHeader_);
+                if (!ready || !waitingData_.empty()) {
+                    if (left > kMaxWaitingBytes - waitingData_.size())
+                        return ErrorCode::INTERNAL_ERROR;
+                    if (left)
+                        waitingData_.insert(waitingData_.end(), data, data + left);
+                    if (!ready)
+                        return ErrorCode::NO_ERROR;
+                    replay.swap(waitingData_);
+                    data = replay.data();
+                    left = replay.size();
+                }
                 parseState_ = ParseState::MULTI_OBJECT_HEADER;
                 if (subgroupOptions_.subgroupIdFormat != SubgroupIDFormat::FirstObject) {
                     if (mediaObserver_) {
@@ -174,18 +167,8 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                 break;
             }
             case ParseState::MULTI_OBJECT_HEADER: {
-                if (streamType_ == StreamType::FETCH_HEADER) {
-                    ret = fetchDecoder_.decode(buffer_ + readPos_, writePos_ - readPos_, currentFetchObjectHeader_, connError_);
-                }
-                else if (streamType_ == StreamType::SUBGROUP_HEADER_SG) {
-                    currentObjectHeader_.properties.clear();
-                    ret = subgroupDecoder_.parseSubgroupObjectHeader(buffer_ + readPos_, writePos_ - readPos_, currentObjectHeader_, subgroupOptions_,
-                                                                     connError_);
-                }
-                if (ret <= 0) {
+                if (!readHeader(data, left))
                     break;
-                }
-                readPos_ += ret;
                 if (streamType_ != StreamType::FETCH_HEADER) {
                     if (subgroupHeader_.receivedAt == moq::Clock::time_point{})
                         subgroupHeader_.firstObject.read(currentObjectHeader_.properties);
@@ -221,13 +204,11 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                 const bool begin = parseState_ == ParseState::MULTI_OBJECT_HEADER;
                 const bool fetch = streamType_ == StreamType::FETCH_HEADER;
                 auto& remaining = fetch ? currentFetchObjectHeader_.payloadLeft : currentObjectHeader_.payloadLeft;
-                left = writePos_ - readPos_;
                 const size_t size = std::min<uint64_t>(left, remaining);
                 remaining -= size;
                 const bool complete = remaining == 0;
                 const bool fin = endOfStream && complete && size == left;
                 if (mediaObserver_) {
-                    const auto* data = buffer_ + readPos_;
                     if (fetch)
                         mediaObserver_->onFetchObjectPayload(fetchRequestId_, streamId_, currentFetchObjectHeader_, data, size, complete, fin);
                     else if (begin)
@@ -235,24 +216,20 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
                     else
                         mediaObserver_->onObjectPayload(subgroupHeader_, currentObjectHeader_, data, size, complete, fin);
                 }
-                readPos_ += size;
+                data += size;
+                left -= size;
                 parseState_ = complete ? ParseState::MULTI_OBJECT_HEADER : ParseState::OBJECT_PAYLOAD;
                 if (endOfStream && !complete)
                     connError_ = ErrorCode::PROTOCOL_VIOLATION;
                 break;
             }
             case ParseState::STREAM_FIN_DELIVERED: {
-                // MOQ_LOG_INFO("{}[process] Bytes={} remaining in STREAM_FIN_DELIVERED", logPrefix_, readBuf_.size() - readBufProcessed_);
                 connError_ = ErrorCode::PROTOCOL_VIOLATION;
                 break;
             }
             case ParseState::FETCH_HEADER: {
-                ret = moq::readVi64(buffer_ + readPos_, writePos_ - readPos_, fetchRequestId_);
-                if (!ret) {
-                    connError_ = ErrorCode::PARSE_UNDERFLOW;
+                if (!readHeader(data, left))
                     break;
-                }
-                readPos_ += ret;
                 parseState_ = ParseState::MULTI_OBJECT_HEADER;
                 if (mediaObserver_) {
                     mediaObserver_->onFetchStreamBegin(fetchRequestId_, streamId_);
@@ -261,11 +238,13 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
             }
         }
     }
+    if (connError_ == ErrorCode::INTERNAL_ERROR)
+        return connError_;
     if (connError_ == ErrorCode::PROTOCOL_VIOLATION) {
         MOQ_LOG_ERROR("{}[process] process fail", logPrefix_);
     }
     if (endOfStream && parseState_ != ParseState::STREAM_FIN_DELIVERED) {
-        if (connError_ == ErrorCode::NO_ERROR && readPos_ == writePos_ && parseState_ == ParseState::MULTI_OBJECT_HEADER) {
+        if (connError_ == ErrorCode::NO_ERROR && !left && partialHeader_.empty() && parseState_ == ParseState::MULTI_OBJECT_HEADER) {
             if (mediaObserver_) {
                 if (streamType_ == StreamType::FETCH_HEADER) {
                     mediaObserver_->onFetchStreamEnd(fetchRequestId_, streamId_);
@@ -279,7 +258,7 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
         }
         else {
             MOQ_LOG_ERROR("{}[process] FIN before complete object boundary, state:{} unread:{} error:{}", logPrefix_, static_cast<int>(parseState_),
-                          writePos_ - readPos_, static_cast<int>(connError_));
+                          left + partialHeader_.size(), static_cast<int>(connError_));
             connError_ = ErrorCode::PROTOCOL_VIOLATION;
         }
     }
@@ -287,4 +266,71 @@ ErrorCode MoqMediaStream::process(const uint8_t* buf, size_t bufLen, uint8_t fin
         connError_ = ErrorCode::NO_ERROR;
     }
     return connError_;
+}
+
+// Decode complete headers in place. For a split header, take only bytes known to belong to it.
+// A properties block can be large, but its declared length lets us append it in one step.
+bool MoqMediaStream::readHeader(const uint8_t*& data, size_t& size)
+{
+    if (partialHeader_.empty()) {
+        const auto n = decodeHeader(data, std::min(size, kMaxHeaderBytes));
+        if (n) {
+            data += n;
+            size -= n;
+            return true;
+        }
+        if (connError_ != ErrorCode::PARSE_UNDERFLOW)
+            return false;
+        if (size >= kMaxHeaderBytes) {
+            connError_ = ErrorCode::INTERNAL_ERROR;
+            return false;
+        }
+        partialHeader_.assign(data, data + size);
+        data += size;
+        size = 0;
+    }
+
+    while (true) {
+        if (missing_ > kMaxHeaderBytes - partialHeader_.size()) {
+            connError_ = ErrorCode::INTERNAL_ERROR;
+            return false;
+        }
+        if (!size)
+            return false;
+        const auto take = std::min<size_t>(size, missing_);
+        if (partialHeader_.size() + take > kMaxHeaderBytes / 2)
+            partialHeader_.reserve(kMaxHeaderBytes);
+        partialHeader_.insert(partialHeader_.end(), data, data + take);
+        data += take;
+        size -= take;
+        missing_ -= take;
+        if (missing_) {
+            connError_ = ErrorCode::PARSE_UNDERFLOW;
+            return false;
+        }
+        if (decodeHeader(partialHeader_.data(), partialHeader_.size())) {
+            std::vector<uint8_t>().swap(partialHeader_);
+            return true;
+        }
+        if (connError_ != ErrorCode::PARSE_UNDERFLOW)
+            return false;
+    }
+}
+
+size_t MoqMediaStream::decodeHeader(const uint8_t* data, size_t size)
+{
+    missing_ = 1;
+    connError_ = ErrorCode::NO_ERROR;
+    if (parseState_ == ParseState::OBJECT_STREAM)
+        return subgroupDecoder_.parseSubgroupHeader(data, size, subgroupHeader_, subgroupOptions_, connError_);
+    if (parseState_ == ParseState::FETCH_HEADER) {
+        const auto n = moq::readVi64(data, size, fetchRequestId_);
+        if (!n)
+            connError_ = ErrorCode::PARSE_UNDERFLOW;
+        return n;
+    }
+    if (streamType_ == StreamType::FETCH_HEADER)
+        return fetchDecoder_.decode(data, size, currentFetchObjectHeader_, connError_, &missing_);
+    currentObjectHeader_.properties.clear();
+    return subgroupDecoder_.parseSubgroupObjectHeader(data, size, currentObjectHeader_, subgroupOptions_, connError_, &missing_);
 }

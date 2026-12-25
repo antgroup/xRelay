@@ -25,5 +25,6 @@ struct QueueTask
         return new Task(std::move(operation));
     }
 
-    bool lastInBatch = true;
+    enum class Drive { Immediate, None, Receive };
+    Drive drive = Drive::Immediate;
 };

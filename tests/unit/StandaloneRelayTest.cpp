@@ -3889,6 +3889,46 @@ TEST_F(StandaloneRelayTest, CompleteSubgroupWaitsForAliasThroughTransportClose)
     }
 }
 
+TEST_F(StandaloneRelayTest, AliasWaitLimitAppliesOnlyToUnreadBytes)
+{
+    struct Receiver : StandaloneTestService::Ingress
+    {
+        void onObjectBegin(MediaStreamContext,
+                           const SubgroupHeader&,
+                           const SubgroupObjectHeader&,
+                           const SharedPayload& payload,
+                           bool complete,
+                           bool fin) override
+        {
+            ASSERT_TRUE(complete && fin);
+            ASSERT_EQ(payload->size(), MoqMediaStream::kMaxWaitingBytes - 4);
+            EXPECT_EQ(payload->front(), 42);
+            EXPECT_EQ(payload->back(), 42);
+            ++objects;
+        }
+        size_t objects = 0;
+    } receiver;
+    for (const size_t extra : {0u, 1u}) {
+        StandaloneTestConnection conn(100);
+        conn.setIngressObserver(&receiver);
+        setupIngress(conn);
+        ASSERT_TRUE(conn.ingressStreamCreate(6, MCUniStream, CreateDir::Passive, 4));
+        // The four bytes before the object are the stream type and subgroup header.
+        std::vector<uint8_t> wire{0x10, 3, 2, 128, 0, 0, 0, 0};
+        const auto length = MoqMediaStream::kMaxWaitingBytes - 4 + extra;
+        ASSERT_EQ(moq::writeVi64(wire.data() + 5, 3, length), 3u);
+        wire.resize(8 + length, 42);
+        receiver.objects = 0;
+        ASSERT_TRUE(conn.ingressData(6, wire.data(), 8192, false, false));
+        ASSERT_TRUE(conn.ingressData(6, wire.data() + 8192, wire.size() - 8192, true, false));
+        std::fill(wire.begin(), wire.end(), 0);
+        EXPECT_EQ(receiver.objects, 0u);
+        conn.bindInboundAlias(3, 1);
+        EXPECT_EQ(receiver.objects, extra ? 0u : 1u);
+        EXPECT_FALSE(conn.isClosed());
+    }
+}
+
 TEST_F(StandaloneRelayTest, WebSocketControlFinStopsFurtherOwnerIngress)
 {
     struct Receiver : StandaloneTestService::Ingress

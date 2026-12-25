@@ -261,7 +261,7 @@ public:
     size_t encodeFetchHeader(uint8_t* data, size_t capacity, uint64_t requestId) const;
     size_t
     encodeFetchObjectHeader(uint8_t* data, size_t capacity, const FetchObjectHeader& object, const FetchHistory& previous, GroupOrder order) const;
-    size_t decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error) const;
+    size_t decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error, uint64_t* missing = nullptr) const;
 
 private:
     friend class MessageDecoder;
@@ -323,7 +323,8 @@ public:
                                   uint64_t bufLen,
                                   SubgroupObjectHeader& objectHeader,
                                   const SubgroupOptions& options,
-                                  ErrorCode& code);
+                                  ErrorCode& code,
+                                  uint64_t* missing = nullptr);
 
 private:
     int parseObjectStatusAndLength(const uint8_t* buf, uint64_t bufLen, SubgroupObjectHeader& objectHeader, ErrorCode& code);
@@ -335,7 +336,7 @@ class FetchDecoder {
 public:
     explicit FetchDecoder(Codec codec) : codec_(codec) {}
     // Commit delta state only after receiving the entire header.
-    size_t decode(const uint8_t* data, size_t size, FetchObjectHeader& object, ErrorCode& error);
+    size_t decode(const uint8_t* data, size_t size, FetchObjectHeader& object, ErrorCode& error, uint64_t* missing = nullptr);
 
     bool descending = false;
 

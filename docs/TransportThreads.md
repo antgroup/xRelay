@@ -95,12 +95,27 @@ xRelay does not authenticate clients.
 
 ## Queue limits and shutdown
 
-During each object header or payload callback, the application Reactor groups
-outgoing QUIC commands by owner. It submits each group in order with one queue
-notification before returning from the callback. Synchronous queries, stream
-opens and connection closes flush earlier commands for that owner first.
-UDP packets still enter the owner queue individually. Each producer signals its
-own submission even if the queue already contains work.
+The application Reactor groups outgoing QUIC commands from object header and
+payload callbacks by owner across the current queue batch. At the end of the
+batch it submits each remaining group in order with one queue notification.
+Other commands, including synchronous queries, stream opens and connection
+closes, flush earlier commands for that owner first.
+
+Raw QUIC stream writes use xquic's default send behavior. The owner drives
+the engine after each submitted fanout group for H3-backed writes.
+
+Consecutive receive tasks on an owner share a 32 KiB datagram budget.
+The owner calls `xqc_engine_finish_recv` before the next datagram would
+exceed that budget, before a non-receive task, or at the end of the queue
+turn. This also applies when draining on shutdown. Receive processing can
+drive other active connections on the same engine.
+Each producer signals its own submission even if the queue already contains work.
+
+Within one xquic send callback, the Linux server groups consecutive datagrams
+of the same size for the same peer using UDP GSO (`UDP_SEGMENT`). A group may
+end in one shorter datagram. Single datagrams and GSO groups share one
+`sendmmsg` call. The callback reports the accepted prefix in datagrams to
+xquic. No packets are held for the next callback.
 
 Each QUIC owner queue and the application queue charges payload bytes plus a
 task overhead against a 16 MiB budget. Connection teardown has separately

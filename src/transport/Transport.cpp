@@ -98,7 +98,7 @@ public:
         return reactor && reactor->enableQueue(this, this, type);
     }
     template <class Operation>
-    bool post(Operation operation, size_t bytes = 0, std::vector<void*>* batch = nullptr)
+    bool post(Operation operation, size_t bytes = 0, std::vector<void*>* batch = nullptr, QueueTask::Drive drive = QueueTask::Drive::Immediate)
     {
         const size_t charge = bytes + taskCharge;
         if (bytes > queueLimit || charge > queueLimit)
@@ -110,8 +110,8 @@ public:
         } while (!pendingBytes->compare_exchange_weak(used, used + charge));
         std::unique_ptr<QueueTask> task(
             QueueTask::create([ticket = TaskCharge(pendingBytes, charge), operation = std::move(operation)]() mutable { operation(); }));
+        task->drive = batch ? QueueTask::Drive::None : drive;
         if (batch) {
-            task->lastInBatch = false;
             batch->push_back(task.get());
         }
         else if (!reactor || reactor->pushQueue(task.get()) != 0)
@@ -129,6 +129,7 @@ public:
                 break;
             for (auto* task : tasks)
                 onQueueData(task, nullptr);
+            onQueueBatchEnd();
         }
     }
     bool onQueueData(void* data, void*) override
@@ -185,7 +186,8 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
     {
         if (fanoutTasks.empty())
             return;
-        static_cast<QueueTask*>(fanoutTasks.back())->lastInBatch = true;
+        // H3 writes need an engine turn after each submitted group, even if the last task skips a closed connection.
+        static_cast<QueueTask*>(fanoutTasks.back())->drive = QueueTask::Drive::Immediate;
         if (reactor->pushQueueBatch(fanoutTasks) != 0) {
             for (auto* task : fanoutTasks)
                 delete static_cast<QueueTask*>(task);
@@ -216,13 +218,18 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
     }
     bool onQueueData(void* data, void* context) override
     {
-        // Read the batch boundary before the task is destroyed. H3 writes need
-        // an engine turn even when the last command skips a closed connection.
-        const bool lastInBatch = !data || static_cast<QueueTask*>(data)->lastInBatch;
+        const auto drive = data ? static_cast<QueueTask*>(data)->drive : QueueTask::Drive::Immediate;
+        if (server && drive != QueueTask::Drive::Receive)
+            server->finishReceive();
         const bool keep = TaskQueue::onQueueData(data, context);
-        if (server && lastInBatch)
+        if (server && drive == QueueTask::Drive::Immediate)
             server->loop();
         return keep;
+    }
+    void onQueueBatchEnd() override
+    {
+        if (server)
+            server->finishReceive();
     }
     void onConnectionCreate(Connection*) override;
     void onConnectionDestroy(Connection*) override;
@@ -319,14 +326,13 @@ public:
             stop();
             return false;
         }
-        if (udp_ && !udp_->start(count, [this](unsigned shard, std::vector<uint8_t> bytes, const sockaddr_in& peer, uint64_t received) {
+        if (udp_ && !udp_->start(count, [this](unsigned shard, std::vector<UdpPacket> packets) {
                 auto* owner = owners_[shard].get();
-                const auto size = bytes.size();
-                owner->post(
-                    [owner, peer, received, bytes = std::move(bytes)] {
-                        owner->server->processPacket(bytes.data(), bytes.size(), reinterpret_cast<const sockaddr*>(&peer), sizeof(peer), received);
-                    },
-                    size);
+                size_t size = packets.capacity() * sizeof(UdpPacket);
+                for (const auto& packet : packets)
+                    size += packet.bytes.size();
+                owner->post([owner, packets = std::move(packets)] { owner->server->processPackets(packets); }, size, nullptr,
+                            QueueTask::Drive::Receive);
             })) {
             stop();
             return false;
@@ -1070,15 +1076,17 @@ private:
     {
         postIngress(
             [this, event = std::move(event)](ConnectionObserver& observer) {
-                // Group only the sends produced by this application callback.
                 inFanout_ = true;
                 event(observer);
                 inFanout_ = false;
-                std::lock_guard<std::mutex> lock(submitMutex_);
-                if (!stopping_)
-                    flushFanout();
             },
             bytes);
+    }
+    void onQueueBatchEnd() override
+    {
+        std::lock_guard<std::mutex> lock(submitMutex_);
+        if (!stopping_)
+            flushFanout();
     }
     void flushFanout()
     {

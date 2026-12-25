@@ -3,8 +3,10 @@
 #include "transport/TransportLog.h"
 #include "transport/io/Address.h"
 #include "transport/io/Socket.h"
+#include "transport/io/UdpServer.h"
 #include "transport/quic/QuicServer.h"
 #include "transport/quic/QuicStream.h"
+#include "transport/quic/QuicUdpBatch.h"
 #include "transport/quic/ShardCid.h"
 #include "transport/quic/XQuicConnection.h"
 #include "transport/quic/XQuicWtConnection.h"
@@ -29,6 +31,9 @@
 #include <unordered_map>
 
 class XquicServerImpl : public QuicServer, public ReactorObserver {
+    static constexpr size_t kStreamReadSize = 32 * 1024;
+    static constexpr size_t kReceiveBatchBytes = 32 * 1024;
+
 public:
 #define XQC_CALLBACK(method, ...) return static_cast<XquicServerImpl*>(userData)->method(__VA_ARGS__)
     XquicServerImpl(const QuicServerConfig& config) : config_(config) {}
@@ -77,6 +82,7 @@ public:
         tcbs_.server_accept = [](xqc_engine_t*, xqc_connection_t*, const xqc_cid_t*, void*) { return XQC_OK; };
         tcbs_.write_socket = writeSocket;
         tcbs_.write_socket_ex = writeSocketEx;
+        tcbs_.write_mmsg_ex = writeMmsgEx;
         tcbs_.save_token = saveToken;
         tcbs_.save_session_cb = saveSessionCb;
         tcbs_.save_tp_cb = saveTpCb;
@@ -88,6 +94,7 @@ public:
         }
         quicConfig.cid_len = ShardCid::kCidLen;
         quicConfig.cid_negotiate = 1;
+        quicConfig.sendmmsg_on = 1;
         quicConfig.cfg_log_level = (xqc_log_level_t)config_.logLevel;
         quicConfig.cfg_qlog_importance = EVENT_IMPORTANCE_SELECTED;
         /* create server engine */
@@ -193,8 +200,7 @@ public:
 
     bool loop() override
     {
-        // H3-backed stream writes queue active connections without driving transport.
-        // Cross-thread commands therefore need an explicit owner-thread engine turn.
+        // H3-backed stream writes need an explicit owner-thread engine turn.
         if (engine_)
             xqc_engine_main_logic(engine_);
         return true;
@@ -245,6 +251,21 @@ public:
     ssize_t onWriteSocketEx(uint64_t pathId, const unsigned char* buf, size_t size, const struct sockaddr* peerAddr, socklen_t peerAddrlen)
     {
         return onWriteSocket(buf, size, peerAddr, peerAddrlen);
+    }
+
+    ssize_t onWriteMmsg(const iovec* packets, unsigned int count, const sockaddr* peerAddr, socklen_t peerAddrlen)
+    {
+        if (!count || count > XQC_MAX_SEND_MSG_ONCE)
+            return XQC_SOCKET_ERROR;
+
+        QuicUdpBatch batch(packets, count, peerAddr, peerAddrlen);
+        int sent;
+        do {
+            sent = sendmmsg(fd_, batch.messages, batch.length, 0);
+        } while (sent < 0 && errno == EINTR);
+        if (sent < 0)
+            return errno == EAGAIN || errno == EWOULDBLOCK ? XQC_SOCKET_EAGAIN : XQC_SOCKET_ERROR;
+        return batch.sentPackets(sent);
     }
 
     void onWriteLog(xqc_log_level_t lvl, const void* buf, size_t count)
@@ -308,12 +329,25 @@ public:
     {
         return true;
     }
-    void processPacket(const uint8_t* data, size_t size, const sockaddr* peer, socklen_t peerLen, uint64_t receiveTime) override
+    void processPackets(const std::vector<UdpPacket>& packets) override
     {
         if (!engine_)
             return;
         sockaddr local = listenAddress_.getSockAddr();
-        xqc_engine_packet_process(engine_, data, size, &local, sizeof(local), peer, peerLen, receiveTime, this);
+        // Consecutive receive tasks share one datagram byte budget. Never split a datagram.
+        for (const auto& packet : packets) {
+            if (pendingReceiveBytes_ + packet.bytes.size() > kReceiveBatchBytes)
+                finishReceive();
+            xqc_engine_packet_process(engine_, packet.bytes.data(), packet.bytes.size(), &local, sizeof(local),
+                                      reinterpret_cast<const sockaddr*>(&packet.peer), sizeof(packet.peer), packet.received, this);
+            pendingReceiveBytes_ += packet.bytes.size();
+        }
+    }
+    void finishReceive() override
+    {
+        if (!pendingReceiveBytes_)
+            return;
+        pendingReceiveBytes_ = 0;
         xqc_engine_finish_recv(engine_);
     }
     bool onReadable(int, void*) override
@@ -477,6 +511,11 @@ public:
         XQC_CALLBACK(onWriteSocketEx, pathId, buf, size, peerAddr, peerAddrlen);
     }
 
+    static ssize_t writeMmsgEx(uint64_t, const iovec* packets, unsigned int count, const sockaddr* peerAddr, socklen_t peerAddrlen, void* userData)
+    {
+        XQC_CALLBACK(onWriteMmsg, packets, count, peerAddr, peerAddrlen);
+    }
+
     static void writeLog(xqc_log_level_t lvl, const void* buf, size_t count, void* userData)
     {
         XQC_CALLBACK(onWriteLog, lvl, buf, count);
@@ -624,7 +663,7 @@ public:
     static xqc_int_t xqcStreamReadNotify(xqc_stream_t* stream, void* strmUserData)
     {
         QuicStreamImpl* st = (QuicStreamImpl*)strmUserData;
-        unsigned char buff[4096] = {0};
+        unsigned char buff[kStreamReadSize] = {0};
         ssize_t read = 0;
         uint8_t fin = 0;
         do {
@@ -743,6 +782,7 @@ private:
     EVP_PKEY* parsedKey_ = nullptr;
     QuicServerConfig config_;
     xqc_engine_t* engine_ = nullptr;
+    size_t pendingReceiveBytes_ = 0;
     uint64_t nextWakeUs_ = 0;
     std::atomic<bool> running_{false};
     int fd_ = 0;

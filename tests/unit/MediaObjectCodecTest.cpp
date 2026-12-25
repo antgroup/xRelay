@@ -7,6 +7,7 @@
 
 #include "protocol/MoqCodec.h"
 #include "protocol/MoqStream.h"
+#include "util/Logger.h"
 
 namespace {
 constexpr moq::Codec kCodec{moq::Version::Draft22};
@@ -188,6 +189,123 @@ TEST(MediaObjectCodecTest, FirstObjectSubgroupIdIsResolvedBeforeCallbacks)
     ASSERT_EQ(1, callback.objectHeaders.size());
     EXPECT_EQ(128, callback.subgroupBegins.front().subgroupId);
     EXPECT_EQ(128, callback.objectHeaders.front().subgroupId);
+}
+
+TEST(MediaObjectCodecTest, SplitPropertiesLeaveThePayloadInTheInput)
+{
+    struct Receiver : CapturingMediaCallback
+    {
+        void onObjectBegin(const SubgroupHeader& group, const SubgroupObjectHeader& object, const uint8_t* data, size_t size, bool complete, bool fin)
+            override
+        {
+            EXPECT_EQ(expected, data);
+            CapturingMediaCallback::onObjectBegin(group, object, data, size, complete, fin);
+        }
+        const uint8_t* expected = nullptr;
+    } receiver;
+
+    SubgroupHeader subgroup{};
+    subgroup.type = 0x11;
+    SubgroupObjectHeader object{};
+    object.properties = {{1, std::string(50 * 1024, 'p')}};
+    object.payloadLength = 96 * 1024;
+    std::vector<uint8_t> wire{1, 2, 128};
+    wire.resize(3 + MoqMediaStream::kMaxHeaderBytes);
+    const auto header = kCodec.encodeObjectHeader(wire.data() + 3, wire.size() - 3, subgroup, object);
+    ASSERT_GT(header, 50u * 1024);
+    wire.resize(3 + header);
+    wire.resize(3 + header + object.payloadLength, 42);
+    receiver.expected = wire.data() + 3 + header;
+    MoqMediaStream stream(kCodec, 1, subgroup.type, &receiver, "[test]");
+    constexpr size_t split = 49 * 1024;
+    ASSERT_EQ(stream.process(wire.data(), split, false), ErrorCode::NO_ERROR);
+    EXPECT_TRUE(receiver.fragments.empty());
+    ASSERT_EQ(stream.process(wire.data() + split, wire.size() - split, true), ErrorCode::NO_ERROR);
+    ASSERT_EQ(receiver.fragments.size(), 1u);
+    EXPECT_EQ(receiver.fragments[0].size(), object.payloadLength);
+    EXPECT_TRUE(receiver.completed[0]);
+    EXPECT_TRUE(receiver.fins[0]);
+}
+
+TEST(MediaObjectCodecTest, HeaderLimitExcludesThePayloadAndTheNextObject)
+{
+    SubgroupHeader subgroup{};
+    subgroup.type = 0x11;
+    SubgroupObjectHeader object{};
+    object.payloadLength = 1;
+    constexpr size_t limit = MoqMediaStream::kMaxHeaderBytes;
+    // One delta, two three-byte lengths, a property key and the payload length.
+    for (size_t extra : {0u, 1u}) {
+        object.properties = {{1, std::string(limit - 9 + extra, 'p')}};
+        std::vector<uint8_t> wire{1, 2, 128};
+        wire.resize(3 + limit + extra);
+        ASSERT_EQ(kCodec.encodeObjectHeader(wire.data() + 3, wire.size() - 3, subgroup, object), limit + extra);
+        wire.insert(wire.end(), {'a', 0, 0, 1, 'b'});
+        for (const size_t split : {size_t{0}, size_t{4096}, limit - 1}) {
+            CapturingMediaCallback callback;
+            MoqMediaStream stream(kCodec, 1, subgroup.type, &callback, "[test]");
+            ASSERT_EQ(stream.process(wire.data(), split, false), ErrorCode::NO_ERROR);
+            const auto result = stream.process(wire.data() + split, wire.size() - split, false);
+            if (extra) {
+                EXPECT_EQ(result, ErrorCode::INTERNAL_ERROR);
+                EXPECT_TRUE(callback.fragments.empty());
+            }
+            else {
+                EXPECT_EQ(result, ErrorCode::NO_ERROR);
+                EXPECT_EQ(callback.fragments, (std::vector<std::vector<uint8_t>>{{'a'}, {'b'}}));
+                EXPECT_EQ(stream.process(nullptr, 0, true), ErrorCode::NO_ERROR);
+            }
+        }
+    }
+}
+
+TEST(MediaObjectCodecTest, FinRejectsAnIncompleteHeaderOrPayload)
+{
+    Logger::instance().init(spdlog::level::off, "_media_test", "/tmp");
+    const uint8_t bytes[] = {1, 2, 128, 0, 3, 'a', 'b', 'c'};
+    for (size_t end : {1u, 2u, 4u, 5u, 6u, 7u}) {
+        MoqMediaStream stream(kCodec, 1, 0x10, nullptr, "[test]");
+        ASSERT_EQ(stream.process(bytes, end, false), ErrorCode::NO_ERROR);
+        EXPECT_EQ(stream.process(nullptr, 0, true), ErrorCode::PROTOCOL_VIOLATION);
+    }
+}
+
+TEST(MediaObjectCodecTest, FetchResumesSplitHeadersAndCommitsHistoryOnce)
+{
+    struct Receiver : MediaCallback
+    {
+        void onFetchStreamBegin(uint64_t request, uint64_t) override
+        {
+            EXPECT_EQ(request, 128u);
+        }
+        void onFetchObjectHeader(uint64_t, uint64_t, const FetchObjectHeader& object) override
+        {
+            ids.push_back(object.objectId);
+        }
+        void onFetchObjectPayload(uint64_t, uint64_t, const FetchObjectHeader&, const uint8_t* data, size_t size, bool complete, bool fin) override
+        {
+            bytes.append(reinterpret_cast<const char*>(data), size);
+            if (complete)
+                ends.push_back(fin);
+        }
+        void onFetchStreamEnd(uint64_t, uint64_t) override
+        {
+            ++closed;
+        }
+        std::vector<uint64_t> ids;
+        std::string bytes;
+        std::vector<bool> ends;
+        int closed = 0;
+    } receiver;
+    // Request 128, group 1, object 128 with one property, then implicit delta +1.
+    const uint8_t wire[] = {0x80, 0x80, 0x3c, 1, 0x80, 0x80, 42, 4, 1, 2, 'p', 'q', 2, 'a', 'b', 0, 1, 'c'};
+    MoqMediaStream stream(kCodec, 1, static_cast<uint64_t>(StreamType::FETCH_HEADER), &receiver, "[test]");
+    for (size_t i = 0; i < sizeof(wire); ++i)
+        ASSERT_EQ(stream.process(wire + i, 1, i + 1 == sizeof(wire)), ErrorCode::NO_ERROR);
+    EXPECT_EQ(receiver.ids, (std::vector<uint64_t>{128, 129}));
+    EXPECT_EQ(receiver.bytes, "abc");
+    EXPECT_EQ(receiver.ends, (std::vector<bool>{false, true}));
+    EXPECT_EQ(receiver.closed, 1);
 }
 
 }  // namespace

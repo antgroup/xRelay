@@ -443,14 +443,17 @@ bool Connection::ingressMedia(StreamId id, const uint8_t* bytes, size_t size, bo
     if (!media.parser)
         return ingressAccepted_;
     const auto now = std::chrono::steady_clock::now();
-    if (waitingSubgroups_.count(id) &&
-        (now >= media.aliasDeadline || size > MEDIA_BUFFER_NAX_LEN - (media.parser->writePos_ - media.parser->readPos_))) {
+    if (waitingSubgroups_.count(id) && now >= media.aliasDeadline) {
         discardWaitingSubgroup(id);
         return ingressAccepted_;
     }
     media.lastActive = now;
     activeMedia_ = {id, before};
     const auto code = media.parser->process(bytes, size, fin);
+    if (media.parser->parseState_ == MoqMediaStream::ParseState::WAIT_ALIAS && code == ErrorCode::INTERNAL_ERROR) {
+        discardWaitingSubgroup(id);
+        return ingressAccepted_;
+    }
     if (media.parser->parseState_ == MoqMediaStream::ParseState::WAIT_ALIAS && !waitingSubgroups_.count(id)) {
         if (waitingSubgroups_.size() == kMaxWaitingSubgroups)
             expireWaitingSubgroups(now);
@@ -741,7 +744,7 @@ ssize_t Connection::relaySubgroupObject(const SubgroupHeader& subgroup, Subgroup
     std::vector<uint8_t> expanded;
     int encoded = codec_.encodeObjectHeader(bytes, sizeof(bytes), subgroup, object);
     if (!encoded && !object.properties.empty()) {
-        expanded.resize(MEDIA_BUFFER_NAX_LEN + 16);
+        expanded.resize(MoqMediaStream::kMaxHeaderBytes + 16);
         encoded = codec_.encodeObjectHeader(expanded.data(), expanded.size(), subgroup, object);
     }
     // Keep the first fragment intact so a separate write can share it without an offset.
@@ -852,7 +855,7 @@ ssize_t Connection::relayFetchObjectHeader(uint64_t requestId, const FetchObject
     std::vector<uint8_t> expanded;
     auto encoded = codec_.encodeFetchObjectHeader(bytes, sizeof(bytes), object, stream.previous, stream.order);
     if (!encoded && !object.properties.empty()) {
-        expanded.resize(MEDIA_BUFFER_NAX_LEN + 48);
+        expanded.resize(MoqMediaStream::kMaxHeaderBytes + 48);
         encoded = codec_.encodeFetchObjectHeader(expanded.data(), expanded.size(), object, stream.previous, stream.order);
     }
     if (!encoded)

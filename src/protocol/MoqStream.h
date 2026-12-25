@@ -7,6 +7,7 @@
 #include <functional>
 #include <optional>
 #include <variant>
+#include <vector>
 
 using MoqMessageCallback = std::function<bool(moq::Message&&, size_t)>;
 
@@ -61,9 +62,11 @@ private:
     bool goAwayReceived_ = false;
 };
 
-#define MEDIA_BUFFER_NAX_LEN (1024 * 64)
 class MoqMediaStream {
 public:
+    static constexpr size_t kMaxHeaderBytes = 64 * 1024;
+    static constexpr size_t kMaxWaitingBytes = 64 * 1024;
+
     MoqMediaStream(moq::Codec codec, uint64_t streamId, uint64_t type, MediaCallback* cbk, const std::string& logPrefix);
     virtual ~MoqMediaStream();
     ErrorCode process(const uint8_t* buf, size_t bufLen, uint8_t fin);
@@ -94,8 +97,12 @@ public:
     FetchObjectHeader currentFetchObjectHeader_{};
     uint64_t fetchRequestId_ = 0;
 
-    uint8_t buffer_[MEDIA_BUFFER_NAX_LEN] = {0};
-    uint32_t readPos_ = 0;
-    uint32_t writePos_ = 0;
+private:
+    bool readHeader(const uint8_t*& data, size_t& size);
+    size_t decodeHeader(const uint8_t* data, size_t size);
+
+    std::vector<uint8_t> partialHeader_;
+    uint64_t missing_ = 1;
+    std::vector<uint8_t> waitingData_;
     ErrorCode connError_ = ErrorCode::NO_ERROR;
 };

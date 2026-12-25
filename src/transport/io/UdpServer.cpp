@@ -5,6 +5,7 @@
 #include "util/Util.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <unistd.h>
 #include <utility>
 #include <xquic/xquic.h>
@@ -33,7 +34,16 @@ UdpServer::~UdpServer()
 bool UdpServer::init(const std::string& addr, int port)
 {
     fd_ = Socket::createUdpSocket();
-    return fd_ >= 0 && Socket::bind(fd_, Address(addr, port, fd_));
+    if (fd_ < 0)
+        return false;
+
+    // Linux doubles the requested size for socket accounting, yielding 416 KiB per direction.
+    constexpr int kBufferRequest = 208 * 1024;
+    if (::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &kBufferRequest, sizeof(kBufferRequest)) < 0)
+        std::perror("setsockopt SO_RCVBUF");
+    if (::setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &kBufferRequest, sizeof(kBufferRequest)) < 0)
+        std::perror("setsockopt SO_SNDBUF");
+    return Socket::bind(fd_, Address(addr, port, fd_));
 }
 
 bool UdpServer::start(unsigned shardCount, Deliver deliver)
@@ -41,6 +51,7 @@ bool UdpServer::start(unsigned shardCount, Deliver deliver)
     if (fd_ < 0 || shardCount == 0 || shardCount > ShardCid::kMaxShardCount || !deliver)
         return false;
     shardCount_ = shardCount;
+    batches_.resize(shardCount);
     deliver_ = std::move(deliver);
     reactor_.reset(Reactor::create());
     if (!reactor_ || !reactor_->addReadable(fd_, this, nullptr))
@@ -80,14 +91,17 @@ bool UdpServer::onReadable(int fd, void*)
         if (count <= 0)
             break;
         for (int i = 0; i < count; ++i)
-            dispatch(i);
+            enqueue(i);
+        for (auto shard : activeShards_)
+            deliver_(shard, std::exchange(batches_[shard], {}));
+        activeShards_.clear();
         if (count < kBatchSize)
             break;
     }
     return true;
 }
 
-void UdpServer::dispatch(int slot)
+void UdpServer::enqueue(int slot)
 {
     const auto& message = messages_[slot];
     if (message.msg_len == 0 || (message.msg_hdr.msg_flags & MSG_TRUNC))
@@ -101,5 +115,8 @@ void UdpServer::dispatch(int slot)
     int shard;
     if (!ShardCid::DecodeShard(dcid.cid_buf, dcid.cid_len, ShardCid::kCidLen, shardCount_, shard))
         shard = hashPeer(peer) % shardCount_;
-    deliver_(shard, std::vector<uint8_t>(buffer, buffer + message.msg_len), peer, Util::timeMicro());
+    auto& batch = batches_[shard];
+    if (batch.empty())
+        activeShards_.push_back(shard);
+    batch.push_back({std::vector<uint8_t>(buffer, buffer + message.msg_len), peer, Util::timeMicro()});
 }

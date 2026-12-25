@@ -621,6 +621,7 @@ private:
             }
             for (void* item : batch)
                 qobs_->onQueueData(item, qctx_);
+            qobs_->onQueueBatchEnd();
             batch.clear();
         }
     }
@@ -630,17 +631,20 @@ private:
         if (!qobs_)
             return;
         // Yield between bounded batches so active producers cannot starve fd IO or stop.
-        for (size_t count = 0; count < 256 && !stopRequested_; ++count) {
+        size_t count = 0;
+        for (; count < 256 && !stopRequested_; ++count) {
             void* item;
             {
                 std::lock_guard<std::mutex> lock(qmtx_);
                 if (q_.empty())
-                    return;
+                    break;
                 item = q_.front();
                 q_.pop_front();
             }
             qobs_->onQueueData(item, qctx_);
         }
+        if (count)
+            qobs_->onQueueBatchEnd();
         {
             std::lock_guard<std::mutex> lock(qmtx_);
             if (q_.empty())
