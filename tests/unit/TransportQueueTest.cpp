@@ -730,11 +730,16 @@ TEST_F(NativeQuicTest, NativeTrackOffersAndNamespaceChangesOverQuic)
     ASSERT_TRUE(pub->expect(ns, {7, 0, 1, 0}));
     ASSERT_TRUE(sub->expect(discovery, {7, 0, 1, 0, 8, 0, 3, 1, 1, 'a'}));
     const auto stream = pub->request({0x1d, 0, 8, 2, 1, 1, 'a', 1, 'v', 12, 0});
-    ASSERT_TRUE(pub->expect(stream, {7, 0, 1, 0}));
+    // REQUEST_OK and the initial Forward=0 update can arrive in the same read.
+    ASSERT_TRUE(pub->expect(stream, {7, 0, 1, 0, 2, 0, 4, 1, 1, 0x10, 0}));
+    pub->send(stream, {7, 0, 1, 0});
     const auto offer = sub->receiveRequest({0x1d, 0, 8, 1, 1, 1, 'a', 1, 'v', 0, 0});
     ASSERT_NE(offer, 0u);
     sub->send(offer, {7, 0, 1, 0, 2, 0, 4, 4, 1, 0x10, 1});
     ASSERT_TRUE(sub->expect(offer, {0x1d, 0, 8, 1, 1, 1, 'a', 1, 'v', 0, 0, 7, 0, 1, 0}));
+    // Wait for Forward=1 before publishing media on a separate stream.
+    ASSERT_TRUE(pub->expect(stream, {7, 0, 1, 0, 2, 0, 4, 1, 1, 0x10, 0, 2, 0, 4, 3, 1, 0x10, 1}));
+    pub->send(stream, {7, 0, 1, 0});
     pub->send(pub->endpoint->openStream(pub->conn, MCUniStream), {0x14, 12, 5, 0, 128, 0, 1, 'x'}, true);
     ASSERT_TRUE(sub->wait([&] {
         return std::any_of(sub->finished.begin(), sub->finished.end(),
