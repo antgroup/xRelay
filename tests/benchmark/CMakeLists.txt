@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.13)
+project(relay_benchmark C CXX)
+include(../common/MoqTestClient.cmake)
+add_executable(benchmark_client BenchmarkClient.cpp)
+target_link_libraries(benchmark_client PRIVATE moq_test_client)
