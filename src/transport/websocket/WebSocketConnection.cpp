@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "transport/websocket/WebSocketConnection.h"
 #include "transport/TransportLog.h"
+#include "transport/reactor/QueueTask.h"
 #include "transport/reactor/Reactor.h"
 #include <algorithm>
 #include <chrono>
@@ -38,9 +39,9 @@ public:
         }
         return true;
     }
-    ssize_t send(const uint8_t* data, size_t size, bool fin) override
+    ssize_t send(const StreamData& data, bool fin) override
     {
-        return connection_.sendBytes(streamId_, data, size, fin);
+        return connection_.sendBytes(streamId_, data.data, data.size, fin);
     }
     size_t bufferedBytes() const override
     {
@@ -107,7 +108,7 @@ bool WebSocketConnection::doActivateStream(Stream* shell)
     // Defer the first STREAM so a same-turn send can include data and FIN.
     // Cancellation before this task runs consumes no wire ID.
     auto weak = weak_from_this();
-    auto* task = new std::function<void()>([weak, id = stream->getStreamId()] {
+    auto* task = QueueTask::create([weak, id = stream->getStreamId()] {
         if (auto connection = weak.lock()) {
             auto pending = connection->findOwnedStream(id);
             if (pending && !pending->wireOpened_ && !connection->isClosed())

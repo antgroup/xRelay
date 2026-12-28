@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include "protocol/MediaCallback.h"
 #include "protocol/MoqTypes.h"
 #include "transport/Connection.h"
 #include "util/Logger.h"
@@ -201,7 +200,7 @@ struct FetcherRemoveEvent
     std::string reasonPhrase;
 };
 
-class Track : public MediaCallback, public std::enable_shared_from_this<Track> {
+class Track : public std::enable_shared_from_this<Track> {
 public:
     Track();
     virtual ~Track();
@@ -228,17 +227,20 @@ public:
     // Combine subscribers' forward and newGroup requests into a single REQUEST_UPDATE when needed.
     void sendUpdateToPublisher();
 
-    virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options) override;
-    virtual void onObjectHeader(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader) override;
-    virtual void onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader) override;
+    virtual void onSubgroupBegin(const SubgroupHeader& header, const SubgroupOptions& options);
+    virtual void onObjectBegin(const SubgroupHeader& subGroupHeader,
+                               const SubgroupObjectHeader& objectHeader,
+                               const SharedPayload& payload,
+                               bool complete,
+                               bool fin);
+    virtual void onObjectStatus(const SubgroupHeader& subGroupHeader, const SubgroupObjectHeader& objectHeader);
     virtual void onObjectPayload(const SubgroupHeader& subGroupHeader,
                                  const SubgroupObjectHeader& header,
-                                 const uint8_t* payload,
-                                 size_t size,
+                                 const SharedPayload& payload,
                                  bool objectComplete,
-                                 bool streamEof) override;
-    virtual void onEndOfStream(const SubgroupHeader& subGroupHeader) override;
-    virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size) override;
+                                 bool streamEof);
+    virtual void onEndOfStream(const SubgroupHeader& subGroupHeader);
+    virtual void onDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
 
     bool addFetcher(Session* session, const moq::Fetch& fetch, moq::Filters filters, std::optional<uint64_t> fillSubscription = std::nullopt);
     void startPendingFetches(Session* session);

@@ -5,9 +5,11 @@
 #include <atomic>
 #include <string>
 #include <sys/socket.h>
+#include <vector>
 
 class Connection;
 class Reactor;
+struct UdpPacket;
 
 /**
  * @brief Server event observer (callback interface).
@@ -165,7 +167,8 @@ public:
      * - Implementations with internal threads may provide Loop() only for compatibility or as a no-op.
      */
     virtual bool loop() = 0;
-    virtual void processPacket(const uint8_t* data, size_t size, const sockaddr* peer, socklen_t peerLen, uint64_t receiveTime) = 0;
+    virtual void processPackets(const std::vector<UdpPacket>& packets) = 0;
+    virtual void finishReceive() = 0;
 
     /**
      * @brief Stop the server: stop listening and release resources.

@@ -11,10 +11,17 @@
 #include <sys/socket.h>
 #include <vector>
 
+struct UdpPacket
+{
+    std::vector<uint8_t> bytes;
+    sockaddr_in peer;
+    uint64_t received;
+};
+
 class UdpServer final : private ReactorObserver {
 public:
-    // Runs on the UDP reactor and transfers the packet to the destination shard.
-    using Deliver = std::function<void(unsigned, std::vector<uint8_t>, const sockaddr_in&, uint64_t)>;
+    // One ordered batch per destination shard in a recvmmsg call.
+    using Deliver = std::function<void(unsigned, std::vector<UdpPacket>)>;
 
     ~UdpServer() override;
     bool init(const std::string& addr, int port);
@@ -40,7 +47,7 @@ private:
     {
         return true;
     }
-    void dispatch(int slot);
+    void enqueue(int slot);
 
     static constexpr int kBatchSize = 32;
     // Keep the whole IPv4 UDP datagram, including coalesced QUIC packets.
@@ -53,5 +60,7 @@ private:
     std::unique_ptr<Reactor> reactor_;
     std::atomic<bool> receiving_{false};
     unsigned shardCount_ = 0;
+    std::vector<std::vector<UdpPacket>> batches_;
+    std::vector<unsigned> activeShards_;
     Deliver deliver_;
 };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "transport/websocket/WebSocketServer.h"
 #include "transport/TransportLog.h"
+#include "transport/reactor/QueueTask.h"
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -117,7 +118,7 @@ bool WebSocketServer::post(Owner& owner, std::function<void()> task)
     std::lock_guard<std::mutex> lock(postMutex_);
     if (stopping_)
         return false;
-    auto* queued = new std::function<void()>(std::move(task));
+    auto* queued = QueueTask::create(std::move(task));
     if (owner.reactor->pushQueue(queued) == 0)
         return true;
     delete queued;
@@ -446,8 +447,8 @@ int WebSocketServer::callback(lws* wsi, lws_callback_reasons reason, void* user,
 }
 bool WebSocketServer::onQueueData(void* data, void* owner)
 {
-    std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(data));
-    (*task)();
+    std::unique_ptr<QueueTask> task(static_cast<QueueTask*>(data));
+    task->run();
     static_cast<Owner*>(owner)->adapter->service();
     return true;
 }
@@ -528,7 +529,7 @@ void WebSocketServer::stop()
     for (auto& owner : owners_) {
         owner->adapter->detach();
         for (void* item : owner->reactor->takePendingQueueItems())
-            delete static_cast<std::function<void()>*>(item);
+            delete static_cast<QueueTask*>(item);
     }
     {
         std::lock_guard<std::mutex> lock(connectionsMutex_);

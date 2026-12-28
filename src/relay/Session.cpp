@@ -1715,11 +1715,16 @@ void Session::onSubgroupBegin(MediaStreamContext context, const SubgroupHeader& 
         finishPublishIfReady(alias, publicationId);
 }
 
-void Session::onObjectHeader(MediaStreamContext context, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+void Session::onObjectBegin(MediaStreamContext context,
+                            const SubgroupHeader& subgroup,
+                            const SubgroupObjectHeader& object,
+                            const SharedPayload& payload,
+                            bool complete,
+                            bool fin)
 {
     const auto* stream = acceptMediaStream(context);
     if (auto track = findTrackByAlias(subgroup.trackAlias, stream))
-        track->onObjectHeader(subgroup, object);
+        track->onObjectBegin(subgroup, object, payload, complete, fin);
 }
 
 void Session::onObjectStatus(MediaStreamContext context, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
@@ -1732,14 +1737,13 @@ void Session::onObjectStatus(MediaStreamContext context, const SubgroupHeader& s
 void Session::onObjectPayload(MediaStreamContext context,
                               const SubgroupHeader& subgroup,
                               const SubgroupObjectHeader& object,
-                              const uint8_t* data,
-                              size_t size,
+                              const SharedPayload& payload,
                               bool complete,
                               bool fin)
 {
     const auto* stream = acceptMediaStream(context);
     if (auto track = findTrackByAlias(subgroup.trackAlias, stream))
-        track->onObjectPayload(subgroup, object, data, size, complete, fin);
+        track->onObjectPayload(subgroup, object, payload, complete, fin);
 }
 
 void Session::onEndOfStream(MediaStreamContext context, const SubgroupHeader& subgroup)
@@ -1805,33 +1809,33 @@ void Session::finishPublishIfReady(uint64_t alias, uint64_t publicationId)
 
 int Session::relaySubgroupBegin(const SubgroupHeader& subgroup)
 {
-    return hasConnection() ? std::max<ssize_t>(0, transport_->relaySubgroupBegin(connId_, subgroup)) : 0;
+    return isAttached() ? std::max<ssize_t>(0, transport_->relaySubgroupBegin(connId_, subgroup)) : 0;
 }
 
-int Session::relayObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
+int Session::relayObjectBegin(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, const SharedPayload& payload, bool fin)
 {
-    return hasConnection() ? std::max<ssize_t>(0, transport_->relayObjectHeader(connId_, subgroup, object)) : 0;
+    return isAttached() ? std::max<ssize_t>(0, transport_->relayObjectBegin(connId_, subgroup, object, payload, fin)) : 0;
 }
 
 int Session::relayObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object)
 {
-    return hasConnection() ? std::max<ssize_t>(0, transport_->relayObjectStatus(connId_, subgroup, object)) : 0;
+    return isAttached() ? std::max<ssize_t>(0, transport_->relayObjectStatus(connId_, subgroup, object)) : 0;
 }
 
-int Session::relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* bytes, size_t size, bool fin)
+int Session::relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin)
 {
-    return hasConnection() ? std::max<ssize_t>(0, transport_->relayObjectPayload(connId_, subgroup, bytes, size, fin)) : 0;
+    return isAttached() ? std::max<ssize_t>(0, transport_->relayObjectPayload(connId_, subgroup, payload, fin)) : 0;
 }
 
 int Session::relayEndOfStream(const SubgroupHeader& subgroup)
 {
-    if (!hasConnection())
+    if (!isAttached())
         return 0;
     const auto sent = transport_->relayEndOfStream(connId_, subgroup);
     if (subgroup.deadline != moq::Clock::time_point::max()) {
         const auto delay = std::chrono::ceil<std::chrono::milliseconds>(subgroup.deadline - moq::Clock::now());
         const auto expire = [subgroup](Session& session) {
-            if (session.hasConnection())
+            if (session.isAttached())
                 session.transport_->expireSubgroup(session.connId_, subgroup);
         };
         if (delay.count() <= 0 || !scheduleOnReactor(delay, expire))
@@ -1842,7 +1846,7 @@ int Session::relayEndOfStream(const SubgroupHeader& subgroup)
 
 int Session::relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size)
 {
-    return hasConnection() && transport_->relayDatagram(connId_, header, payload, size) > 0 ? size : 0;
+    return isAttached() && transport_->relayDatagram(connId_, header, payload, size) > 0 ? size : 0;
 }
 
 bool Session::bindFetchTrack(uint64_t requestId, const FullTrackName& name, std::weak_ptr<Track> track, FetchDirection direction)
@@ -1956,7 +1960,7 @@ void Session::onFetchSendResult(uint64_t requestId, bool success)
 
 bool Session::relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillSubscription)
 {
-    if (!hasConnection() || !findFetchContext(requestId, FetchDirection::Send))
+    if (!isAttached() || !findFetchContext(requestId, FetchDirection::Send))
         return false;
     std::optional<uint64_t> fillAlias;
     if (fillSubscription) {
@@ -1970,17 +1974,17 @@ bool Session::relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::o
 
 int Session::relayFetchObjectHeader(uint64_t requestId, const FetchObjectHeader& objectHeader)
 {
-    return hasConnection() ? transport_->relayFetchObjectHeader(connId_, requestId, objectHeader) : -1;
+    return isAttached() ? transport_->relayFetchObjectHeader(connId_, requestId, objectHeader) : -1;
 }
 
 int Session::relayFetchObjectPayload(uint64_t requestId, const FetchObjectHeader&, const uint8_t* payload, size_t size, bool, bool streamEof)
 {
-    return hasConnection() ? transport_->relayFetchObjectPayload(connId_, requestId, payload, size, streamEof) : -1;
+    return isAttached() ? transport_->relayFetchObjectPayload(connId_, requestId, payload, size, streamEof) : -1;
 }
 
 bool Session::relayFetchStreamEnd(uint64_t requestId)
 {
-    return hasConnection() && transport_->relayFetchStreamEnd(connId_, requestId) > 0;
+    return isAttached() && transport_->relayFetchStreamEnd(connId_, requestId) > 0;
 }
 
 void Session::abortFetchStream(uint64_t requestId, std::optional<RequestErrorCode> error)

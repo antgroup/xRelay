@@ -5,6 +5,18 @@
 #include "protocol/MoqTypes.h"
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <vector>
+
+// A single immutable fragment of a subgroup object. An empty fragment can carry FIN.
+using SharedPayload = std::shared_ptr<const std::vector<uint8_t>>;
+
+inline SharedPayload copyObjectPayload(const uint8_t* data, size_t size)
+{
+    if (!size)
+        return std::make_shared<const std::vector<uint8_t>>();
+    return std::make_shared<const std::vector<uint8_t>>(data, data + size);
+}
 
 // One MoQT version, with distinct identifiers for QUIC/WT and the WS adapter.
 struct MoqProtocol

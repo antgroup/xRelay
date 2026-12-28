@@ -134,30 +134,21 @@ public:
      *
      * Do not call wake_(); timerfd expiration automatically triggers an epoll event.
      */
-    bool setTimerOnce(uint64_t wakeTimeUs, ReactorObserver* obs, void* userData) override
+    bool setTimerOnce(uint64_t wakeTimeUs, ReactorObserver* obs, void* userData, uint64_t deadlineUs = 0) override
     {
         if (!obs)
             return false;
         if (!ensureEpoll())
             return false;
 
-        // Enforce a minimum delay to avoid excessive CPU usage from very short timers.
-        // xquic may supply zero or very small delays, causing repeated immediate timerfd wakeups.
-        const uint64_t kMinWakeTimeUs = 1000;  // Minimum delay: 1ms.
-        if (wakeTimeUs < kMinWakeTimeUs) {
-            // Silently handle excessively short timers to avoid flooding the logs.
+        if (wakeTimeUs < kMinWakeTimeUs)
             wakeTimeUs = kMinWakeTimeUs;
-        }
 
+        // An absolute deadline may already have passed while waiting to arm the timer.
+        const uint64_t timerUs = deadlineUs ? deadlineUs : wakeTimeUs;
         itimerspec its{};
-        its.it_value.tv_sec = wakeTimeUs / 1000000ULL;
-        its.it_value.tv_nsec = (wakeTimeUs % 1000000ULL) * 1000ULL;  // us -> ns
-        // one-shot: it_interval = 0
-
-        // A zero timerfd it_value means cancel, so it cannot represent an immediate trigger.
-        if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
-            its.it_value.tv_nsec = 1;  // Minimum 1ns: trigger as soon as possible.
-        }
+        its.it_value.tv_sec = timerUs / 1000000ULL;
+        its.it_value.tv_nsec = (timerUs % 1000000ULL) * 1000ULL;
 
         // Dispatch takes the same lock before reading the timerfd or its registration.
         std::lock_guard<std::mutex> lk(timerMtx_);
@@ -181,7 +172,7 @@ public:
             tfd = it->second.tfd;
         }
 
-        if (timerfd_settime(tfd, 0, &its, nullptr) != 0) {
+        if (timerfd_settime(tfd, deadlineUs ? TFD_TIMER_ABSTIME : 0, &its, nullptr) != 0) {
             if (isNewTimer) {
                 epoll_ctl(epfd_, EPOLL_CTL_DEL, tfd, nullptr);
                 close(tfd);
@@ -322,13 +313,22 @@ public:
             q_.push_back(data);
         }
 
-        if (queueOnly_) {
-            queueReady_.notify_one();
+        notifyQueue();
+        return 0;
+    }
+
+    int pushQueueBatch(const std::vector<void*>& items) override
+    {
+        if (!queueEnabled_)
+            return -1;
+        if (items.empty())
+            return 0;
+        {
+            std::lock_guard<std::mutex> lock(qmtx_);
+            q_.insert(q_.end(), items.begin(), items.end());
         }
-        else {
-            uint64_t one = 1;
-            (void)write(qeventfd_, &one, sizeof(one));  // ignore EAGAIN
-        }
+        // A previous producer may still be between unlocking and notifying.
+        notifyQueue();
         return 0;
     }
 
@@ -568,22 +568,31 @@ private:
 
     void wake()
     {
-        if (wakeEventfd_ < 0)
-            return;
-        uint64_t one = 1;
-        (void)write(wakeEventfd_, &one, sizeof(one));
+        if (wakeEventfd_ >= 0)
+            signalEventfd(wakeEventfd_);
+    }
+
+    void notifyQueue()
+    {
+        if (queueOnly_)
+            queueReady_.notify_one();
+        else
+            signalEventfd(qeventfd_);
+    }
+
+    static void signalEventfd(int efd)
+    {
+        // EAGAIN means the counter is already readable. EINTR leaves no notification.
+        int result;
+        do {
+            result = eventfd_write(efd, 1);
+        } while (result < 0 && errno == EINTR);
     }
 
     static void drainEventfd(int efd)
     {
-        uint64_t v;
-        while (true) {
-            ssize_t n = read(efd, &v, sizeof(v));
-            if (n == (ssize_t)sizeof(v))
-                continue;
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                break;
-            break;
+        eventfd_t value;
+        while (eventfd_read(efd, &value) == 0 || errno == EINTR) {
         }
     }
 
@@ -612,6 +621,7 @@ private:
             }
             for (void* item : batch)
                 qobs_->onQueueData(item, qctx_);
+            qobs_->onQueueBatchEnd();
             batch.clear();
         }
     }
@@ -621,22 +631,26 @@ private:
         if (!qobs_)
             return;
         // Yield between bounded batches so active producers cannot starve fd IO or stop.
-        for (size_t count = 0; count < 256 && !stopRequested_; ++count) {
+        size_t count = 0;
+        for (; count < 256 && !stopRequested_; ++count) {
             void* item;
             {
                 std::lock_guard<std::mutex> lock(qmtx_);
                 if (q_.empty())
-                    return;
+                    break;
                 item = q_.front();
                 q_.pop_front();
             }
             qobs_->onQueueData(item, qctx_);
         }
-        std::lock_guard<std::mutex> lock(qmtx_);
-        if (!q_.empty()) {
-            uint64_t one = 1;
-            (void)write(qeventfd_, &one, sizeof(one));
+        if (count)
+            qobs_->onQueueBatchEnd();
+        {
+            std::lock_guard<std::mutex> lock(qmtx_);
+            if (q_.empty())
+                return;
         }
+        signalEventfd(qeventfd_);
     }
 
     static uint32_t epollEvents(uint32_t events)

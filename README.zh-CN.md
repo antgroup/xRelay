@@ -37,7 +37,6 @@ xRelay 将网络 I/O 与 MoQ 路由逻辑分离。传输线程负责收发数据
 ## 路线图
 
 - **发布容器镜像。** 将带版本标签的 xRelay 镜像发布到 GitHub Container Registry（GHCR），方便用户直接用 Docker 启动 xRelay。
-- **公开性能基准。** 提供可复现的基准测试，衡量不同订阅者规模下的对象转发吞吐量和资源占用。
 - **支持大规模组网。** 通过共享控制面发现发布源所在的 Relay，由多个 xRelay 节点协同转发 MoQ 对象。
 
 ## 文档
@@ -54,6 +53,7 @@ xRelay 将网络 I/O 与 MoQ 路由逻辑分离。传输线程负责收发数据
 
 **测试**
 
+- [查看原生 QUIC 转发性能和复现步骤](docs/Performance.zh-CN.md)
 - [使用自带客户端验证对象转发](tests/integration/README.md)
 - [与其他 MoQ 实现进行互通测试](tests/interop/README.zh-CN.md)
 

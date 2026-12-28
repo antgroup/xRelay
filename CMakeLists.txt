@@ -129,6 +129,8 @@ if(BUILD_TESTING)
     add_dependencies(relay_lifecycle_tests generate_version)
     get_target_property(RELAY_LIFECYCLE_LIBRARIES relay LINK_LIBRARIES)
     target_link_libraries(relay_lifecycle_tests ${RELAY_LIFECYCLE_LIBRARIES} GTest::gtest_main)
+    # Inject EINTR on a selected eventfd without adding a production test hook.
+    target_link_options(relay_lifecycle_tests PRIVATE -Wl,--wrap=eventfd_write)
     # Inspect callback and timer state without adding test-only APIs.
     set_source_files_properties(tests/unit/StandaloneRelayTest.cpp tests/unit/ReactorTimerTest.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-access-control")

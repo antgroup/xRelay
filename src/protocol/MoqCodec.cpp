@@ -987,7 +987,8 @@ int SubgroupDecoder::parseSubgroupObjectHeader(const uint8_t* buf,
                                                uint64_t bufLen,
                                                SubgroupObjectHeader& objectHeader,
                                                const SubgroupOptions& options,
-                                               ErrorCode& code)
+                                               ErrorCode& code,
+                                               uint64_t* missing)
 {
     if (!buf || bufLen == 0) {
         code = ErrorCode::PARSE_UNDERFLOW;
@@ -1013,7 +1014,7 @@ int SubgroupDecoder::parseSubgroupObjectHeader(const uint8_t* buf,
         objectHeader.objectId = objectHeader.objectIdDelta;
     }
     if (options.hasProperties) {
-        ret = codec_.decodeProperties(buf + processed, bufLen - processed, objectHeader.properties, code);
+        ret = codec_.decodeProperties(buf + processed, bufLen - processed, objectHeader.properties, code, missing);
         if (ret <= 0) {
             return 0;
         }
@@ -1132,7 +1133,7 @@ namespace {
     constexpr uint64_t kEndOfTimedOutRange = 0x20c;
 }  // namespace
 
-size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader& object, ErrorCode& error)
+size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader& object, ErrorCode& error, uint64_t* missing)
 {
     Reader in{data, size};
     error = ErrorCode::PARSE_UNDERFLOW;
@@ -1200,7 +1201,7 @@ size_t FetchDecoder::decode(const uint8_t* data, size_t size, FetchObjectHeader&
     if ((flags & 16) && !in.byte(next.priority))
         return 0;
     if (flags & 32) {
-        auto n = codec_.decodeProperties(in.data, in.left, next.properties, error);
+        auto n = codec_.decodeProperties(in.data, in.left, next.properties, error, missing);
         if (!n)
             return 0;
         in.left -= n;
@@ -1273,11 +1274,13 @@ Codec::encodeFetchObjectHeader(uint8_t* data, size_t capacity, const FetchObject
     return capacity - out.left;
 }
 
-size_t Codec::decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error) const
+size_t Codec::decodeProperties(const uint8_t* data, size_t size, Properties& properties, ErrorCode& error, uint64_t* missing) const
 {
     uint64_t length;
     const auto prefix = readVi64(data, size, length);
     if (!prefix || length > size - prefix) {
+        if (prefix && missing)
+            *missing = length - (size - prefix);
         error = ErrorCode::PARSE_UNDERFLOW;
         return 0;
     }

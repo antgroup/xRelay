@@ -54,9 +54,14 @@ The first buffered request starts a 30-second deadline for the batch. The
 idle scan resets any requests still waiting when it observes expiry.
 
 Media streams use `SubgroupDecoder` or `FetchDecoder`. `Connection` decodes object
-datagrams directly. `TransportImpl` queues
-each decoded message with its stream ID and copies borrowed payloads. The
-queue charges each event against its budget.
+datagrams directly. `Connection` copies each accepted subgroup object fragment
+into a read-only `SharedPayload`. `TransportImpl` queues a reference with the
+event. Each downstream write retains that same payload and charges its full
+size against the destination queue until the task runs or is discarded.
+QUIC streams use one FIFO for writes before activation and during flow control.
+A partially written shared fragment keeps its own per-stream offset and counts
+in full against the stream and connection limits until it leaves the FIFO.
+Borrowed data is copied only if the stream must retain it.
 
 On the application Reactor, `Session::onMoqMessage` dispatches SETUP,
 GOAWAY and request messages. `Session` uses `RequestManager` to match
@@ -108,7 +113,7 @@ Transport locks its weak reference when the queued event runs. An empty or
 expired reference skips the event. `TransportObserver` still receives
 `onConnectionDestroy(connId)` before the ID can be reused.
 
-Send calls copy and enqueue the data. A successful call confirms queue
+Send calls copy borrowed data or retain a shared subgroup payload. Success confirms queue
 admission. Handle return values and closure callbacks, and verify delivery at
 the receiver. Keep the `TransportObserver` alive until `stop()` returns.
 

@@ -87,13 +87,19 @@ public:
     virtual void onProtocolViolation(uint64_t, StreamId, bool beforeSetup, const char* reason, uint16_t closeCode) {}
 
     virtual void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publicationId) {}
-    virtual void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
+    virtual void onObjectBegin(MediaStreamContext stream,
+                               const SubgroupHeader& subgroup,
+                               const SubgroupObjectHeader& object,
+                               const SharedPayload& payload,
+                               bool complete,
+                               bool fin)
+    {
+    }
     virtual void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) {}
     virtual void onObjectPayload(MediaStreamContext stream,
                                  const SubgroupHeader& subgroup,
                                  const SubgroupObjectHeader& object,
-                                 const uint8_t* data,
-                                 size_t size,
+                                 const SharedPayload& payload,
                                  bool complete,
                                  bool fin)
     {
@@ -239,9 +245,9 @@ public:
     uint64_t subscriptionStreamCount(uint64_t alias) const;
     void releaseSubgroups(uint64_t alias);
     ssize_t relaySubgroupBegin(SubgroupHeader header);
-    ssize_t relayObjectHeader(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
+    ssize_t relayObjectBegin(const SubgroupHeader& subgroup, SubgroupObjectHeader object, const SharedPayload& payload, bool fin);
     ssize_t relayObjectStatus(const SubgroupHeader& subgroup, SubgroupObjectHeader object);
-    ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin);
+    ssize_t relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin);
     ssize_t relayEndOfStream(const SubgroupHeader& subgroup);
 
     ssize_t relayFetchStreamBegin(uint64_t requestId, GroupOrder order, std::optional<uint64_t> fillAlias = std::nullopt);
@@ -340,7 +346,8 @@ private:
     void discardWaitingSubgroup(StreamId id);
 
     void onSubgroupBegin(const SubgroupHeader& subgroup, const SubgroupOptions& options) override;
-    void onObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
+    void onObjectBegin(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, const uint8_t* data, size_t size, bool complete, bool fin)
+        override;
     void onObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
     void onObjectPayload(const SubgroupHeader& subgroup,
                          const SubgroupObjectHeader& object,
@@ -360,12 +367,12 @@ private:
                               bool fin) override;
     void onFetchStreamEnd(uint64_t request, uint64_t streamId) override;
 
-    ssize_t relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin);
+    ssize_t relaySubgroupObject(const SubgroupHeader& subgroup, SubgroupObjectHeader& object, bool fin, const SharedPayload& initial = {});
 
     // Execute CloseStream on the Reactor thread.
     void closeStreamOnReactor(StreamId streamId, uint64_t reason = 0);
     // Execute SendStream on the Reactor thread.
-    ssize_t sendStreamOnReactor(StreamId streamId, const uint8_t* data, size_t len, bool end);
+    ssize_t sendStreamOnReactor(Stream* stream, const StreamData& data, bool end);
     // Execute SetStreamObserver on the Reactor thread.
     void setObserverOnReactor(StreamId streamId, QuicStreamObserver* observer);
 

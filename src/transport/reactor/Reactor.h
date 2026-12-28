@@ -87,6 +87,9 @@ public:
      */
     virtual bool onQueueData(void* data, void* arg) = 0;
 
+    // Called after a nonempty queue turn, including a yield with more work pending.
+    virtual void onQueueBatchEnd() {}
+
     /**
      * @brief One-shot timer callback for timers created by SetTimerOnce.
      *
@@ -142,21 +145,25 @@ public:
      */
     virtual void delTimer(int id) = 0;
 
+    static constexpr uint64_t kMinWakeTimeUs = 1000;
+
     /**
-     * @brief Set a one-shot timer that invokes onTimerOnce after the specified delay.
+     * @brief Set a one-shot timer that invokes onTimerOnce.
      *
-     * @param wakeTimeUs Delay in microseconds.
+     * @param wakeTimeUs Requested delay in microseconds, clamped to kMinWakeTimeUs for the callback.
      * @param obs Callback receiver; each observer has its own independent timerfd.
-     * @param user_data Application data passed through to onTimerOnce.
+     * @param userData Application data passed through to onTimerOnce.
+     * @param deadlineUs Absolute CLOCK_MONOTONIC deadline in microseconds, including the minimum delay.
+     *                   Zero selects a relative timer using the clamped wakeTimeUs.
      * @return true on success; false on failure.
      *
      * Notes:
      * - Each observer automatically reuses its timerfd; no manual management is required.
-     * - After firing, the timer is automatically rearmed to wait for the next setting.
+     * - After firing, the timer stays disarmed until the next setting.
      * - May be called from any thread; internally thread-safe.
      * - Call CancelTimerOnce to clean up the timerfd when destroying the observer.
      */
-    virtual bool setTimerOnce(uint64_t wakeTimeUs, ReactorObserver* obs, void* userData) = 0;
+    virtual bool setTimerOnce(uint64_t wakeTimeUs, ReactorObserver* obs, void* userData, uint64_t deadlineUs = 0) = 0;
 
     /**
      * @brief Cancel an observer's one-shot timer and release its resources.
@@ -215,6 +222,9 @@ public:
      * - Define who releases data; typically onQueueData releases it or returns it to an object pool after consumption.
      */
     virtual int pushQueue(void* data) = 0;
+
+    // Append all items in order and notify once. Ownership transfers only on success.
+    virtual int pushQueueBatch(const std::vector<void*>& items) = 0;
 
     /**
      * @brief Start the Reactor.

@@ -3,6 +3,7 @@
 #include "relay/Relay.h"
 #include "transport/Transport.h"
 #include "transport/io/UdpServer.h"
+#include "transport/quic/QuicUdpBatch.h"
 #include "transport/quic/ShardCid.h"
 #include "transport/websocket/ConnIdPool.h"
 #include "util/Logger.h"
@@ -89,7 +90,12 @@ public:
         {
             subgroup = stream;
         }
-        void onObjectHeader(MediaStreamContext stream, const SubgroupHeader&, const SubgroupObjectHeader&) override
+        void onObjectBegin(MediaStreamContext stream,
+                           const SubgroupHeader& group,
+                           const SubgroupObjectHeader& object,
+                           const SharedPayload& payload,
+                           bool complete,
+                           bool fin) override
         {
             auto* gate = peer.mediaGate.load();
             if (gate->executed.fetch_add(1) == 0) {
@@ -101,24 +107,20 @@ public:
                 gate->entered.set_value();
                 gate->gate.wait_for(12s);
             }
+            onObjectPayload(stream, group, object, payload, complete, fin);
         }
-        void onObjectPayload(MediaStreamContext stream,
-                             const SubgroupHeader&,
-                             const SubgroupObjectHeader&,
-                             const uint8_t* data,
-                             size_t size,
-                             bool,
-                             bool) override
+        void onObjectPayload(MediaStreamContext stream, const SubgroupHeader&, const SubgroupObjectHeader&, const SharedPayload& payload, bool, bool)
+            override
         {
             auto* gate = peer.mediaGate.load();
-            if (size && !gate->sawPayload.exchange(true)) {
+            if (!payload->empty() && !gate->sawPayload.exchange(true)) {
                 // The owner has already closed the saturated peer before the application resumes.
                 EXPECT_EQ(connection, gate->connectionId);
                 ASSERT_TRUE(subgroup);
                 EXPECT_EQ(stream.id, subgroup->id);
                 EXPECT_EQ(stream.beforeSetup, subgroup->beforeSetup);
-                ASSERT_EQ(size, 1u);
-                EXPECT_EQ(data[0], 42u);
+                ASSERT_EQ(payload->size(), 1u);
+                EXPECT_EQ(payload->front(), 42u);
             }
         }
         void onStreamData(uint64_t id, StreamId stream, const uint8_t* data, size_t size, bool end, bool) override
@@ -728,11 +730,16 @@ TEST_F(NativeQuicTest, NativeTrackOffersAndNamespaceChangesOverQuic)
     ASSERT_TRUE(pub->expect(ns, {7, 0, 1, 0}));
     ASSERT_TRUE(sub->expect(discovery, {7, 0, 1, 0, 8, 0, 3, 1, 1, 'a'}));
     const auto stream = pub->request({0x1d, 0, 8, 2, 1, 1, 'a', 1, 'v', 12, 0});
-    ASSERT_TRUE(pub->expect(stream, {7, 0, 1, 0}));
+    // REQUEST_OK and the initial Forward=0 update can arrive in the same read.
+    ASSERT_TRUE(pub->expect(stream, {7, 0, 1, 0, 2, 0, 4, 1, 1, 0x10, 0}));
+    pub->send(stream, {7, 0, 1, 0});
     const auto offer = sub->receiveRequest({0x1d, 0, 8, 1, 1, 1, 'a', 1, 'v', 0, 0});
     ASSERT_NE(offer, 0u);
     sub->send(offer, {7, 0, 1, 0, 2, 0, 4, 4, 1, 0x10, 1});
     ASSERT_TRUE(sub->expect(offer, {0x1d, 0, 8, 1, 1, 1, 'a', 1, 'v', 0, 0, 7, 0, 1, 0}));
+    // Wait for Forward=1 before publishing media on a separate stream.
+    ASSERT_TRUE(pub->expect(stream, {7, 0, 1, 0, 2, 0, 4, 1, 1, 0x10, 0, 2, 0, 4, 3, 1, 0x10, 1}));
+    pub->send(stream, {7, 0, 1, 0});
     pub->send(pub->endpoint->openStream(pub->conn, MCUniStream), {0x14, 12, 5, 0, 128, 0, 1, 'x'}, true);
     ASSERT_TRUE(sub->wait([&] {
         return std::any_of(sub->finished.begin(), sub->finished.end(),
@@ -1019,11 +1026,67 @@ TEST(ConnIdPoolTest, ShardsOwnIndependentSlotsAndReleaseOnlyTheirOwnIds)
     EXPECT_EQ(first.acquire(), firstId);
 }
 
+TEST(QuicUdpBatchTest, MapsPartialSendToPacketPrefix)
+{
+    iovec packets[] = {{nullptr, 1200}, {nullptr, 1200}, {nullptr, 700}, {nullptr, 1180}, {nullptr, 1180}, {nullptr, 1250}};
+    QuicUdpBatch batch(packets, 6, nullptr, 0);
+    ASSERT_EQ(batch.length, 3u);
+    EXPECT_EQ(batch.sentPackets(0), 0u);
+    EXPECT_EQ(batch.sentPackets(1), 3u);
+    EXPECT_EQ(batch.sentPackets(2), 5u);
+    EXPECT_EQ(batch.sentPackets(3), 6u);
+    EXPECT_EQ(batch.messages[2].msg_hdr.msg_control, nullptr);
+}
+
+TEST(QuicUdpBatchTest, RespectsPayloadLimitAndEmptyDatagrams)
+{
+    iovec packets[] = {{nullptr, 32754}, {nullptr, 32754}, {nullptr, 32753}, {nullptr, 0}, {nullptr, 1200}};
+    QuicUdpBatch batch(packets, 5, nullptr, 0);
+    ASSERT_EQ(batch.length, 4u);
+    EXPECT_EQ(batch.sentPackets(1), 1u);
+    EXPECT_EQ(batch.sentPackets(2), 3u);
+    EXPECT_EQ(batch.messages[2].msg_hdr.msg_control, nullptr);
+}
+
+TEST(QuicUdpBatchTest, PreservesDatagramBoundariesOnLoopback)
+{
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    struct CloseSocket
+    {
+        int fd;
+        ~CloseSocket()
+        {
+            close(fd);
+        }
+    } guard{fd};
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto* peer = reinterpret_cast<sockaddr*>(&address);
+    socklen_t length = sizeof(address);
+    ASSERT_EQ(bind(fd, peer, length), 0);
+    ASSERT_EQ(getsockname(fd, peer, &length), 0);
+    std::string payloads[] = {"abcd", "efgh", "ij", "klmnop", "qrstu", "vwxyz!"};
+    iovec packets[6];
+    for (size_t i = 0; i < 6; ++i)
+        packets[i] = {payloads[i].data(), payloads[i].size()};
+    QuicUdpBatch batch(packets, 6, peer, length);
+    ASSERT_EQ(batch.length, 3u);
+    ASSERT_EQ(sendmmsg(fd, batch.messages, batch.length, 0), 3);
+    for (const auto& payload : payloads) {
+        char buffer[32];
+        auto received = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        ASSERT_EQ(received, static_cast<ssize_t>(payload.size()));
+        EXPECT_EQ(std::string(buffer, received), payload);
+    }
+}
+
 TEST(UdpServerTest, DispatchesFullDatagramByCidAcrossReceiveBatches)
 {
     constexpr unsigned shard = 17;
     constexpr unsigned packets = 33;
-    std::vector<uint8_t> datagram(4096, 0x3c);
+    std::vector<uint8_t> datagram(4097, 0x3c);
     datagram.front() = 0x40;
     ASSERT_TRUE(ShardCid::EncodePrefix(datagram.data() + 1, ShardCid::kCidLen, shard));
     ASSERT_EQ(datagram[1], 0x91);
@@ -1039,26 +1102,35 @@ TEST(UdpServerTest, DispatchesFullDatagramByCidAcrossReceiveBatches)
 
     const int fd = socket(AF_INET, SOCK_DGRAM, 0);
     ASSERT_GE(fd, 0);
-    unsigned sent = 0;
+    std::vector<std::vector<uint8_t>> expected[18];
     for (unsigned i = 0; i < packets; ++i) {
+        const unsigned target = i == 1 ? 16 : shard;
+        ASSERT_TRUE(ShardCid::EncodePrefix(datagram.data() + 1, ShardCid::kCidLen, target));
+        datagram[63] = static_cast<uint8_t>(i);
         const size_t sizeToSend = i == 0 ? datagram.size() : 64;
         const auto size = sendto(fd, datagram.data(), sizeToSend, 0, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
         if (size == static_cast<ssize_t>(sizeToSend))
-            ++sent;
+            expected[target].emplace_back(datagram.begin(), datagram.begin() + sizeToSend);
     }
     close(fd);
-    ASSERT_EQ(sent, packets);
+    ASSERT_EQ(expected[shard].size() + expected[16].size(), packets);
 
-    ASSERT_TRUE(udp->start(18, [&](unsigned target, std::vector<uint8_t> data, const sockaddr_in&, uint64_t) {
-        EXPECT_EQ(target, shard);
-        const size_t expectedSize = delivered == 0 ? datagram.size() : 64;
-        EXPECT_EQ(data.size(), expectedSize);
-        if (data.size() == expectedSize) {
-            EXPECT_TRUE(std::equal(data.begin(), data.end(), datagram.begin()));
+    unsigned batches = 0;
+    unsigned next[18]{};
+    ASSERT_TRUE(udp->start(18, [&](unsigned target, std::vector<UdpPacket> batch) {
+        ASSERT_LT(target, 18u);
+        ++batches;
+        for (const auto& packet : batch) {
+            ASSERT_LT(next[target], expected[target].size());
+            EXPECT_EQ(packet.bytes, expected[target][next[target]++]);
+            EXPECT_GT(packet.received, 0u);
+            ++delivered;
         }
-        if (++delivered == packets)
+        if (delivered == packets)
             complete.set_value();
     }));
     EXPECT_EQ(received.wait_for(4s), std::future_status::ready);
+    udp->stopReceiving();
+    EXPECT_EQ(batches, 3u);  // Two shards in the first 32 datagrams, one in the final batch.
 }
 }  // namespace

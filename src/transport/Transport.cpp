@@ -4,6 +4,7 @@
 #include "transport/io/UdpServer.h"
 #include "transport/quic/QuicClient.h"
 #include "transport/quic/QuicServer.h"
+#include "transport/reactor/QueueTask.h"
 #include "transport/reactor/Reactor.h"
 #include "transport/websocket/WebSocketServer.h"
 #include "util/Util.h"
@@ -72,6 +73,20 @@ private:
     ReceiveScope* previous;
 };
 
+struct TaskCharge
+{
+    TaskCharge(const std::shared_ptr<std::atomic<size_t>>& counter, size_t bytes) : counter(counter), bytes(bytes) {}
+    TaskCharge(TaskCharge&&) = default;
+    ~TaskCharge()
+    {
+        if (counter)
+            counter->fetch_sub(bytes);
+    }
+
+    std::shared_ptr<std::atomic<size_t>> counter;
+    size_t bytes;
+};
+
 // Every cross-thread payload and task slot stays charged until execution or discard.
 class TaskQueue : public ReactorObserver {
 public:
@@ -82,7 +97,8 @@ public:
         reactor.reset(Reactor::create());
         return reactor && reactor->enableQueue(this, this, type);
     }
-    bool post(std::function<void()> operation, size_t bytes = 0)
+    template <class Operation>
+    bool post(Operation operation, size_t bytes = 0, std::vector<void*>* batch = nullptr, QueueTask::Drive drive = QueueTask::Drive::Immediate)
     {
         const size_t charge = bytes + taskCharge;
         if (bytes > queueLimit || charge > queueLimit)
@@ -92,12 +108,15 @@ public:
             if (used > queueLimit - charge)
                 return false;
         } while (!pendingBytes->compare_exchange_weak(used, used + charge));
-        auto ticket = std::shared_ptr<void>(nullptr, [counter = pendingBytes, charge](void*) { counter->fetch_sub(charge); });
-        auto* task = new std::function<void()>([ticket, operation = std::move(operation)] { operation(); });
-        if (!reactor || reactor->pushQueue(task) != 0) {
-            delete task;
-            return false;
+        std::unique_ptr<QueueTask> task(
+            QueueTask::create([ticket = TaskCharge(pendingBytes, charge), operation = std::move(operation)]() mutable { operation(); }));
+        task->drive = batch ? QueueTask::Drive::None : drive;
+        if (batch) {
+            batch->push_back(task.get());
         }
+        else if (!reactor || reactor->pushQueue(task.get()) != 0)
+            return false;
+        task.release();
         return true;
     }
     void drain()
@@ -110,13 +129,14 @@ public:
                 break;
             for (auto* task : tasks)
                 onQueueData(task, nullptr);
+            onQueueBatchEnd();
         }
     }
     bool onQueueData(void* data, void*) override
     {
-        std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(data));
-        if (task && *task)
-            (*task)();
+        std::unique_ptr<QueueTask> task(static_cast<QueueTask*>(data));
+        if (task)
+            task->run();
         return true;
     }
     bool onReadable(int, void*) override
@@ -159,6 +179,21 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
     std::unique_ptr<QuicServer> server;
     std::unique_ptr<QuicClient> client;
 
+    // Protected by TransportImpl::submitMutex_. Each task already holds its own budget.
+    std::vector<void*> fanoutTasks;
+
+    void flushFanout()
+    {
+        if (fanoutTasks.empty())
+            return;
+        // H3 writes need an engine turn after each submitted group, even if the last task skips a closed connection.
+        static_cast<QueueTask*>(fanoutTasks.back())->drive = QueueTask::Drive::Immediate;
+        if (reactor->pushQueueBatch(fanoutTasks) != 0) {
+            for (auto* task : fanoutTasks)
+                delete static_cast<QueueTask*>(task);
+        }
+        fanoutTasks.clear();
+    }
     std::shared_ptr<ConnectionEntry> find(uint64_t id)
     {
         std::lock_guard<std::mutex> lock(registryMutex);
@@ -183,12 +218,18 @@ struct Owner final : TaskQueue, QuicServerObserver, QuicClientObserver, Transpor
     }
     bool onQueueData(void* data, void* context) override
     {
+        const auto drive = data ? static_cast<QueueTask*>(data)->drive : QueueTask::Drive::Immediate;
+        if (server && drive != QueueTask::Drive::Receive)
+            server->finishReceive();
         const bool keep = TaskQueue::onQueueData(data, context);
-        // WT writes use raw H3 transport streams: xqc_stream_send intentionally
-        // leaves engine dispatch to its caller. Commands run outside packet receive.
-        if (server)
+        if (server && drive == QueueTask::Drive::Immediate)
             server->loop();
         return keep;
+    }
+    void onQueueBatchEnd() override
+    {
+        if (server)
+            server->finishReceive();
     }
     void onConnectionCreate(Connection*) override;
     void onConnectionDestroy(Connection*) override;
@@ -285,14 +326,13 @@ public:
             stop();
             return false;
         }
-        if (udp_ && !udp_->start(count, [this](unsigned shard, std::vector<uint8_t> bytes, const sockaddr_in& peer, uint64_t received) {
+        if (udp_ && !udp_->start(count, [this](unsigned shard, std::vector<UdpPacket> packets) {
                 auto* owner = owners_[shard].get();
-                const auto size = bytes.size();
-                owner->post(
-                    [owner, peer, received, bytes = std::move(bytes)] {
-                        owner->server->processPacket(bytes.data(), bytes.size(), reinterpret_cast<const sockaddr*>(&peer), sizeof(peer), received);
-                    },
-                    size);
+                size_t size = packets.capacity() * sizeof(UdpPacket);
+                for (const auto& packet : packets)
+                    size += packet.bytes.size();
+                owner->post([owner, packets = std::move(packets)] { owner->server->processPackets(packets); }, size, nullptr,
+                            QueueTask::Drive::Receive);
             })) {
             stop();
             return false;
@@ -313,6 +353,7 @@ public:
         const auto id = owner->ids.acquire();
         if (!id)
             return 0;
+        owner->flushFanout();
         bool accepted = owner->post(
             [owner, id, config, token = std::move(token)] {
                 QuicClientConnConfig cfg;
@@ -344,8 +385,9 @@ public:
         auto entry = owner ? owner->find(id) : nullptr;
         if (!entry || entry->closed || entry->closeQueued.exchange(true))
             return;
+        owner->flushFanout();
         // Coalesce close and use its lifetime reservation, so a full data queue cannot lose it.
-        auto* task = new std::function<void()>([entry, code] {
+        auto* task = QueueTask::create([entry, code] {
             if (entry->conn && !entry->closed) {
                 if (code == 1000)
                     entry->conn->close();
@@ -425,6 +467,7 @@ public:
         auto* owner = ownerOf(id);
         if (!owner)
             return 0;
+        owner->flushFanout();
         std::shared_ptr<ConnectionEntry> entry;
         StreamId streamId;
         {
@@ -499,33 +542,39 @@ public:
     }
     ssize_t relaySubgroupBegin(uint64_t id, const SubgroupHeader& subgroup) override
     {
-        return writeSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relaySubgroupBegin(subgroup); });
+        return writeSubgroup(id, [subgroup](Connection& conn) { return conn.relaySubgroupBegin(subgroup); });
     }
-    ssize_t relayObjectHeader(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
+    ssize_t
+    relayObjectBegin(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, const SharedPayload& payload, bool fin) override
     {
+        if (!payload || (payload->size() > static_cast<size_t>(config_.websocket.maxPendingBytes) && webSocket(id)))
+            return -1;
         return writeSubgroup(
-            id, nullptr, 0, [subgroup, object](Connection& conn, const auto&) { return conn.relayObjectHeader(subgroup, object); },
-            propertyBytes(object.properties));
+            id, [subgroup, object, payload, fin](Connection& conn) { return conn.relayObjectBegin(subgroup, object, payload, fin); },
+            propertyBytes(object.properties) + payload->size());
     }
     ssize_t relayObjectStatus(uint64_t id, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
         return writeSubgroup(
-            id, nullptr, 0, [subgroup, object](Connection& conn, const auto&) { return conn.relayObjectStatus(subgroup, object); },
-            propertyBytes(object.properties));
+            id, [subgroup, object](Connection& conn) { return conn.relayObjectStatus(subgroup, object); }, propertyBytes(object.properties));
     }
-    ssize_t relayObjectPayload(uint64_t id, const SubgroupHeader& subgroup, const uint8_t* data, size_t size, bool fin) override
+    ssize_t relayObjectPayload(uint64_t id, const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin) override
     {
+        if (!payload)
+            return -1;
+        const auto size = payload->size();
         if (!size && !fin)
             return 0;
         if (size > static_cast<size_t>(config_.websocket.maxPendingBytes) && webSocket(id))
             return -1;
-        return writeSubgroup(id, data, size, [subgroup, fin](Connection& conn, const auto& bytes) {
-            return conn.relayObjectPayload(subgroup, bytes.data(), bytes.size(), fin);
-        });
+        // Charge every subscriber for the full fragment even though the task only captures a reference.
+        const auto admitted =
+            writeSubgroup(id, [subgroup, payload = payload, fin](Connection& conn) { return conn.relayObjectPayload(subgroup, payload, fin); }, size);
+        return admitted > 0 && size ? static_cast<ssize_t>(size) : admitted;
     }
     ssize_t relayEndOfStream(uint64_t id, const SubgroupHeader& subgroup) override
     {
-        return writeSubgroup(id, nullptr, 0, [subgroup](Connection& conn, const auto&) { return conn.relayEndOfStream(subgroup); });
+        return writeSubgroup(id, [subgroup](Connection& conn) { return conn.relayEndOfStream(subgroup); });
     }
 
     void setFetchDescending(uint64_t id, uint64_t request, bool enabled) override
@@ -587,12 +636,12 @@ public:
     }
 
     template <class Write>
-    ssize_t writeSubgroup(uint64_t id, const uint8_t* data, size_t size, Write write, size_t extra = 0)
+    ssize_t writeSubgroup(uint64_t id, Write write, size_t extra = 0)
     {
         const auto ret = postWrite(
-            id, 0, data, size,
-            [write = std::move(write)](Connection& conn, const auto& bytes) {
-                if (write(conn, bytes) == -ENOSPC) {
+            id, 0, nullptr, 0,
+            [write = std::move(write)](Connection& conn, const auto&) {
+                if (write(conn) == -ENOSPC) {
                     if (conn.transType() == QuicConnTypeWebSocket)
                         static_cast<WebSocketConnection&>(conn).close(4003);
                     else
@@ -684,6 +733,7 @@ public:
         if (stopping_)
             return;
         config_.setLogLevel(level);
+        flushFanout();
         for (auto& owner : owners_) {
             owner->post([server = owner->server.get(), mapped = config_.logLevel] { server->setLogLevel(mapped); });
         }
@@ -696,6 +746,7 @@ public:
             std::lock_guard<std::mutex> lock(submitMutex_);
             if (stopping_.exchange(true))
                 return;
+            flushFanout();
         }
         if (udp_)
             udp_->stopReceiving();
@@ -812,7 +863,7 @@ public:
     void onConnectFailed(Owner* owner, uint64_t id, const std::string& error)
     {
         // The reserved client ID bounds this terminal notification even if the data queue is full.
-        auto* task = new std::function<void()>([this, owner, id, error] {
+        auto* task = QueueTask::create([this, owner, id, error] {
             if (config_.obs)
                 config_.obs->onError(error, id);
             owner->ids.release(id);
@@ -873,10 +924,15 @@ public:
     {
         postIngress([=](ConnectionObserver& observer) { observer.onSubgroupBegin(stream, subgroup, options, publicationId); });
     }
-    void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
+    void onObjectBegin(MediaStreamContext stream,
+                       const SubgroupHeader& subgroup,
+                       const SubgroupObjectHeader& object,
+                       const SharedPayload& payload,
+                       bool complete,
+                       bool fin) override
     {
-        postIngress([=](ConnectionObserver& observer) { observer.onObjectHeader(stream, subgroup, object); },
-                    sizeof(object) + propertyBytes(object.properties));
+        postFanout([=](ConnectionObserver& observer) { observer.onObjectBegin(stream, subgroup, object, payload, complete, fin); },
+                   sizeof(object) + propertyBytes(object.properties) + payload->size());
     }
     void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override
     {
@@ -886,19 +942,12 @@ public:
     void onObjectPayload(MediaStreamContext stream,
                          const SubgroupHeader& subgroup,
                          const SubgroupObjectHeader& object,
-                         const uint8_t* data,
-                         size_t size,
+                         const SharedPayload& payload,
                          bool complete,
                          bool fin) override
     {
-        std::vector<uint8_t> bytes;
-        if (size)
-            bytes.assign(data, data + size);
-        postIngress(
-            [=, bytes = std::move(bytes)](ConnectionObserver& observer) {
-                observer.onObjectPayload(stream, subgroup, object, bytes.data(), bytes.size(), complete, fin);
-            },
-            sizeof(object) + propertyBytes(object.properties) + size);
+        postFanout([=](ConnectionObserver& observer) { observer.onObjectPayload(stream, subgroup, object, payload, complete, fin); },
+                   sizeof(object) + propertyBytes(object.properties) + payload->size());
     }
     void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) override
     {
@@ -999,7 +1048,7 @@ private:
             return;  // creation was never admitted to the application
         }
         // This slot was reserved at connection creation; data saturation cannot lose teardown.
-        auto* task = new std::function<void()>([this, id, ticket, socket, owner] {
+        auto* task = QueueTask::create([this, id, ticket, socket, owner] {
             connectionObservers_.erase(id);
             if (config_.obs)
                 config_.obs->onConnectionDestroy(id);
@@ -1023,7 +1072,32 @@ private:
         std::lock_guard<std::mutex> admission(submitMutex_);
         return !stopping_ && websocket_ && ConnShardId(id) == websocket_->getShardId() ? websocket_ : nullptr;
     }
-    bool submit(uint64_t id, std::function<void(Connection&)> operation, size_t bytes = 0)
+    template <class Event>
+    void postFanout(Event event, size_t bytes)
+    {
+        postIngress(
+            [this, event = std::move(event)](ConnectionObserver& observer) {
+                inFanout_ = true;
+                event(observer);
+                inFanout_ = false;
+            },
+            bytes);
+    }
+    void onQueueBatchEnd() override
+    {
+        std::lock_guard<std::mutex> lock(submitMutex_);
+        if (!stopping_)
+            flushFanout();
+    }
+    void flushFanout()
+    {
+        for (auto& owner : owners_)
+            owner->flushFanout();
+        if (clientOwner_)
+            clientOwner_->flushFanout();
+    }
+    template <class Operation>
+    bool submit(uint64_t id, Operation operation, size_t bytes = 0)
     {
         std::lock_guard<std::mutex> lock(submitMutex_);
         if (stopping_)
@@ -1032,12 +1106,15 @@ private:
         auto entry = owner ? owner->find(id) : nullptr;
         if (!entry || entry->closed || entry->closeQueued)
             return false;
+        const bool batch = reactor->isOnReactorThread() && inFanout_;
+        if (!batch)
+            owner->flushFanout();
         return owner->post(
-            [entry, operation = std::move(operation)] {
+            [entry, operation = std::move(operation)]() mutable {
                 if (entry->conn && !entry->closed)
                     operation(*entry->conn);
             },
-            bytes);
+            bytes, batch ? &owner->fanoutTasks : nullptr);
     }
     template <class Result, class Operation>
     Result query(uint64_t id, Operation operation, Result fallback)
@@ -1052,6 +1129,7 @@ private:
             auto entry = owner ? owner->find(id) : nullptr;
             if (!entry || entry->closed || entry->closeQueued)
                 return fallback;
+            owner->flushFanout();
             if (owner->reactor->isOnReactorThread())
                 return entry->conn ? operation(*entry->conn) : fallback;
             if (!owner->post(
@@ -1075,6 +1153,7 @@ private:
     // Only the application queue accesses these bindings. The owner cannot
     // reuse an ID until its terminal callback has erased the binding.
     std::unordered_map<uint64_t, std::weak_ptr<ConnectionObserver>> connectionObservers_;
+    bool inFanout_ = false;  // Application thread only.
     std::shared_ptr<std::atomic<size_t>> lifecycleBytes_ = std::make_shared<std::atomic<size_t>>(0);
 
     std::mutex registryMutex_;

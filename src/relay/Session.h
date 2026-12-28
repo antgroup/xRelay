@@ -119,7 +119,7 @@ public:
 
     bool hasConnection() const
     {
-        return connectionAlive_ && transport_ && !transport_->isConnectionClosed(connId_);
+        return isAttached() && !transport_->isConnectionClosed(connId_);
     }
 
     void onMoqMessage(StreamId stream, const moq::Message& message) override;
@@ -172,13 +172,17 @@ public:
     bool sendRequestUpdate(const SubscribeUpdate& subscribeUpdate);
 
     void onSubgroupBegin(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupOptions& options, uint64_t publicationId) override;
-    void onObjectHeader(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
+    void onObjectBegin(MediaStreamContext stream,
+                       const SubgroupHeader& subgroup,
+                       const SubgroupObjectHeader& object,
+                       const SharedPayload& payload,
+                       bool complete,
+                       bool fin) override;
     void onObjectStatus(MediaStreamContext stream, const SubgroupHeader& subgroup, const SubgroupObjectHeader& object) override;
     void onObjectPayload(MediaStreamContext stream,
                          const SubgroupHeader& subgroup,
                          const SubgroupObjectHeader& object,
-                         const uint8_t* data,
-                         size_t size,
+                         const SharedPayload& payload,
                          bool complete,
                          bool fin) override;
     void onEndOfStream(MediaStreamContext stream, const SubgroupHeader& subgroup) override;
@@ -189,9 +193,9 @@ public:
                           bool before) override;
     // from relay
     int relaySubgroupBegin(const SubgroupHeader& header);
-    int relayObjectHeader(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
+    int relayObjectBegin(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object, const SharedPayload& payload, bool fin);
     int relayObjectStatus(const SubgroupHeader& subgroup, const SubgroupObjectHeader& object);
-    int relayObjectPayload(const SubgroupHeader& subgroup, const uint8_t* payload, size_t size, bool fin);
+    int relayObjectPayload(const SubgroupHeader& subgroup, const SharedPayload& payload, bool fin);
     int relayEndOfStream(const SubgroupHeader& subgroup);
     int relayDatagram(const DatagramObjectHeader& header, const uint8_t* payload, size_t size);
 
@@ -312,6 +316,12 @@ private:
     };
 
     using RejectRequest = std::function<void(moq::RequestErrorCode)>;
+
+    // Media writes check the connection on submission. A separate WebSocket query waits for the owner thread.
+    bool isAttached() const
+    {
+        return connectionAlive_ && transport_;
+    }
 
     void updateLogPrefix();
     void handleRequest(StreamId stream, const moq::Message& message);

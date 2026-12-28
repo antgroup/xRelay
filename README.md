@@ -37,7 +37,6 @@ xRelay separates network I/O from MoQ routing. Transport workers send and receiv
 ## Roadmap
 
 - **Container images.** Publish versioned xRelay images to GitHub Container Registry (GHCR) so users can start xRelay directly with Docker.
-- **Performance benchmarks.** Publish reproducible benchmarks that measure object forwarding throughput and resource usage at different subscriber counts.
 - **Large-scale relay networking.** Discover source relays through a shared control plane and forward MoQ objects between xRelay nodes.
 
 ## Documentation
@@ -54,6 +53,7 @@ xRelay separates network I/O from MoQ routing. Transport workers send and receiv
 
 **Testing**
 
+- [Explore native QUIC forwarding performance and reproduce the benchmark](docs/Performance.md)
 - [Verify object forwarding with the bundled test client](tests/integration/README.md)
 - [Test interoperability with other MoQ implementations](tests/interop/README.md)
 
